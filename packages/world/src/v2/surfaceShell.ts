@@ -1,5 +1,5 @@
 // Live exposed-surface shell (spec §5.1-2). One instance per dimension; membership is
-// authoritative (server exposed-only scans), faces are best-effort because the frozen
+// authoritative (server exposed-only scans). Faces are best-effort because the frozen
 // observation port never reveals buried occupancy.
 
 import type { Box, Face, Vec3 } from '@mc-agent/schema';
@@ -24,10 +24,12 @@ export class SurfaceShell {
   private valid = false;
   private tick = 0;
   private generation = 0;
+  private syncChain: Promise<unknown> = Promise.resolve();
 
   private pending: Vec3[] = [];
   private scheduled = false;
   private flushing = false;
+  private flushSeq = 0;
   private idleWaiters: Array<() => void> = [];
 
   constructor(
@@ -85,13 +87,42 @@ export class SurfaceShell {
     return inBox(box.min, this.coverage) && inBox(box.max, this.coverage);
   }
 
-  async refresh(center: Vec3): Promise<boolean> {
+  refresh(center: Vec3): Promise<boolean> {
+    const run = this.syncChain.then(() => this.doRefresh(center));
+    this.syncChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Follows the player on every feet-cell change. The frontier is computed from the
+   * actual filled coverage, not from the previous desired window, so walking within a
+   * chunk cannot leave a hole that is nevertheless reported as covered.
+   */
+  recenter(center: Vec3): Promise<boolean> {
+    const run = this.syncChain.then(() => this.doRecenter(center));
+    this.syncChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Resolves after queued sync work and block patches have settled. */
+  async whenIdle(): Promise<void> {
+    await this.syncChain;
+    if (!this.scheduled && !this.flushing && this.pending.length === 0) return;
+    await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  private async doRefresh(center: Vec3): Promise<boolean> {
     this.generation += 1;
+    this.flushSeq += 1;
+    this.flushing = false;
+    this.scheduled = false;
     this.pending = [];
+    this.releaseIdle();
     const window = this.windowBox(center);
-    const res = await this.source.snapshotBox(expandBox(window, 1), { includeProps: true });
+    const res = await this.source.snapshotBox(this.dimension, expandBox(window, 1), { includeProps: true });
     if (isUnknown(res) || res.value.truncated) {
       this.valid = false;
+      this.coverage = null;
       this.cells.clear();
       return false;
     }
@@ -108,104 +139,16 @@ export class SurfaceShell {
     return true;
   }
 
-  /** Authoritative 3x3x3 (coalesced) patch driven by block_changed. */
-  patch(pos: Vec3): void {
-    if (!this.valid || !this.coverage) return;
-    if (!inBox(pos, this.coverage)) return;
-    this.pending.push(pos);
-    if (this.scheduled || this.flushing) return;
-    this.scheduled = true;
-    queueMicrotask(() => {
-      void this.flush();
-    });
-  }
-
-  /** Resolves when all queued patches have been applied (tests and resync sequencing). */
-  whenIdle(): Promise<void> {
-    if (!this.scheduled && !this.flushing && this.pending.length === 0) return Promise.resolve();
-    return new Promise((resolve) => this.idleWaiters.push(resolve));
-  }
-
-  private async flush(): Promise<void> {
-    this.scheduled = false;
-    this.flushing = true;
-    const positions = this.pending;
-    this.pending = [];
-    const generation = this.generation;
-    if (!this.valid) {
-      this.flushing = false;
-      this.releaseIdle();
-      return;
-    }
-    for (const group of groupPositions(positions)) {
-      // A change can expose or hide its six neighbours: replace the full 3x3x3 region.
-      const region = expandBox(group, 1);
-      const res = await this.source.snapshotBox(expandBox(region, 1), { includeProps: true });
-      if (generation !== this.generation) {
-        this.flushing = false;
-        return;
-      }
-      if (isUnknown(res) || res.value.truncated) {
-        // A failed/partial patch cannot be served as fresh memory; the next self_tick
-        // refreshes the shell (reads fall back to scanExtended in the meantime).
-        this.valid = false;
-        this.flushing = false;
-        this.releaseIdle();
-        return;
-      }
-      this.tick = Math.max(this.tick, res.value.tick);
-      this.replace(region, res.value, this.generation === generation);
-    }
-    this.flushing = false;
-    if (this.pending.length > 0) {
-      this.scheduled = true;
-      queueMicrotask(() => {
-        void this.flush();
-      });
-      return;
-    }
-    this.releaseIdle();
-  }
-
-  private releaseIdle(): void {
-    const waiters = this.idleWaiters;
-    this.idleWaiters = [];
-    for (const resolve of waiters) resolve();
-  }
-
-  /** Replaces the cells of `box` from an authoritative exposed scan (skirt used for faces). */
-  private replace(box: Box, snapshot: ShellSnapshot, current: boolean): void {
-    if (!current) return;
-    const present = new Set(snapshot.cells.map((c) => key(c.pos)));
-    for (const [k, cell] of this.cells) {
-      if (inBox(cell.pos, box)) this.cells.delete(k);
-    }
-    for (const cell of snapshot.cells) {
-      if (!inBox(cell.pos, box)) continue;
-      this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
-    }
-  }
-
-  /**
-   * Sliding the window on a chunk boundary. Adds the frontier first, then prunes the
-   * trailing edge, so reads never observe a half-empty seam.
-   */
-  async recenter(center: Vec3): Promise<boolean> {
-    if (!this.valid || !this.centerPos) return this.refresh(center);
-    const prev = this.centerPos;
-    const sameChunk =
-      Math.floor(prev[0] / 16) === Math.floor(center[0] / 16) &&
-      Math.floor(prev[2] / 16) === Math.floor(center[2] / 16);
-    if (sameChunk) {
-      // The filled coverage stays put until the next chunk boundary; reads beyond it
-      // fall back to scanExtended instead of silently serving a missing frontier.
+  private async doRecenter(center: Vec3): Promise<boolean> {
+    if (!this.valid || !this.centerPos || !this.coverage) return this.doRefresh(center);
+    const next = this.windowBox(center);
+    const additions = boxDiff(next, this.coverage);
+    if (additions.length === 0) {
       this.centerPos = center;
       return true;
     }
-    const next = this.windowBox(center);
-    const additions = boxDiff(next, this.windowBox(prev));
     for (const addition of additions) {
-      const res = await this.source.snapshotBox(expandBox(addition, 1), { includeProps: true });
+      const res = await this.source.snapshotBox(this.dimension, expandBox(addition, 1), { includeProps: true });
       if (isUnknown(res) || res.value.truncated) {
         this.valid = false;
         return false;
@@ -223,6 +166,77 @@ export class SurfaceShell {
     this.centerPos = center;
     this.coverage = next;
     return true;
+  }
+
+  /** Authoritative 3x3x3 (coalesced) patch driven by block_changed. */
+  patch(pos: Vec3): void {
+    if (!this.valid || !this.coverage) return;
+    if (!inBox(pos, this.coverage)) return;
+    this.pending.push(pos);
+    if (this.scheduled || this.flushing) return;
+    this.scheduled = true;
+    queueMicrotask(() => {
+      void this.flush();
+    });
+  }
+
+  private async flush(): Promise<void> {
+    if (this.flushing) return;
+    this.scheduled = false;
+    const token = ++this.flushSeq;
+    this.flushing = true;
+    const positions = this.pending;
+    this.pending = [];
+    const generation = this.generation;
+    if (!this.valid) {
+      this.finish(token);
+      return;
+    }
+    for (const group of groupPositions(positions)) {
+      // A change can expose or hide its six neighbours: replace the full 3x3x3 region.
+      const region = expandBox(group, 1);
+      const res = await this.source.snapshotBox(this.dimension, expandBox(region, 1), { includeProps: true });
+      if (generation !== this.generation || token !== this.flushSeq) {
+        this.finish(token);
+        return;
+      }
+      if (isUnknown(res) || res.value.truncated) {
+        // A failed/partial patch cannot be served as fresh memory; the next self_tick
+        // refreshes the shell (reads fall back to scanExtended in the meantime).
+        this.valid = false;
+        this.finish(token);
+        return;
+      }
+      this.tick = Math.max(this.tick, res.value.tick);
+      const present = new Set(res.value.cells.map((c) => key(c.pos)));
+      for (const [k, cell] of this.cells) {
+        if (inBox(cell.pos, region)) this.cells.delete(k);
+      }
+      for (const cell of res.value.cells) {
+        if (!inBox(cell.pos, region)) continue;
+        this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+      }
+    }
+    this.finish(token);
+  }
+
+  private finish(token: number): void {
+    if (token !== this.flushSeq) return;
+    this.flushing = false;
+    if (this.pending.length > 0) {
+      this.scheduled = true;
+      queueMicrotask(() => {
+        void this.flush();
+      });
+      return;
+    }
+    this.releaseIdle();
+  }
+
+  private releaseIdle(): void {
+    const waiters = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const resolve of waiters) resolve();
   }
 }
 

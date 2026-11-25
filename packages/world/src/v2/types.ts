@@ -35,7 +35,7 @@ export interface ShellSnapshot {
 
 /** The shell's only read dependency: an authoritative exposed-only block scan. */
 export interface ShellSource {
-  snapshotBox(box: Box, opts?: { includeProps?: boolean }): Promise<MaybeFact<ShellSnapshot>>;
+  snapshotBox(dimension: string, box: Box, opts?: { includeProps?: boolean }): Promise<MaybeFact<ShellSnapshot>>;
 }
 
 export interface BlockChangeRecord {
@@ -98,6 +98,7 @@ export interface VoxelProjection {
   stateOverrides: VoxelStateOverride[];
 }
 
+/** The single tool-facing content form: a budgeted text projection plus small metadata. */
 export interface LookResult {
   detail: LookDetail;
   tick: number;
@@ -106,10 +107,7 @@ export interface LookResult {
   extended: boolean;
   cells: number;
   text: string;
-  objects?: WorldObject[];
-  backgroundSummary?: string;
   omittedCount?: number;
-  voxel?: VoxelProjection;
 }
 
 export interface ToolSummary {
@@ -149,7 +147,7 @@ export interface StateCheckpoint {
   tick: number;
   wallMs: number;
   self: SelfState | null;
-  inventory: Map<number, { item: string; count: number }>;
+  inventory: Map<number, import('@mc-agent/schema').ItemStackData>;
   window: WindowState | null;
   entities: Map<number, { type: string; hp?: number; pos: Vec3 }>;
   dropsNear: Map<number, CheckpointDrop>;

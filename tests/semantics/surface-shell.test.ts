@@ -12,7 +12,7 @@ class FakeSource implements ShellSource {
     this.cells = cells;
   }
 
-  async snapshotBox(box: Box): Promise<MaybeFact<ShellSnapshot>> {
+  async snapshotBox(_dimension: string, box: Box): Promise<MaybeFact<ShellSnapshot>> {
     this.requests.push(box);
     const out = [...this.cells.values()].filter(
       (c) =>
@@ -26,6 +26,15 @@ class FakeSource implements ShellSource {
       observedTick: 10,
       coverage: { loaded: true, truncated: false },
     };
+  }
+}
+
+class GatedSource extends FakeSource {
+  gate?: Promise<void>;
+
+  override async snapshotBox(dimension: string, box: Box): Promise<MaybeFact<ShellSnapshot>> {
+    if (this.gate) await this.gate;
+    return super.snapshotBox(dimension, box);
   }
 }
 
@@ -58,6 +67,38 @@ describe('SurfaceShell', () => {
     expect(shell.get([0, 64, 0])).toBeUndefined();
     expect(shell.get([0, 65, 0])?.spec.id).toBe('minecraft:diamond_ore');
     expect(source.requests.at(-1)).toBeDefined();
+  });
+
+  it('fills the frontier for every feet-cell move and never trusts the desired window', async () => {
+    const source = new FakeSource(floor());
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
+    await shell.refresh([0, 64, 0]);
+    await shell.recenter([15, 64, 0]);
+    await shell.recenter([16, 64, 0]);
+    expect(shell.covers({ min: [6, 64, -5], max: [26, 64, 5] })).toBe(true);
+    expect(shell.get([25, 64, 6])?.spec.id).toBe('minecraft:stone');
+    const before = source.requests.length;
+    expect(shell.get([25, 64, 6])).toBeDefined();
+    expect(source.requests.length).toBe(before);
+  });
+
+  it('resolves whenIdle after a refresh abandons a hanging patch', async () => {
+    const source = new GatedSource(floor());
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
+    expect(await shell.refresh([0, 64, 0])).toBe(true);
+    let release!: () => void;
+    source.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    shell.patch([0, 64, 0]);
+    await new Promise((r) => setTimeout(r, 20)); // the patch is now awaiting the gate
+    source.gate = undefined;
+    expect(await shell.refresh([0, 64, 0])).toBe(true);
+    await Promise.race([
+      shell.whenIdle(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('whenIdle hung')), 500)),
+    ]);
+    release();
   });
 
   it('slides the window on a chunk boundary without a half-empty seam', async () => {

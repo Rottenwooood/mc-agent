@@ -129,21 +129,19 @@ describe('ObservationProjector', () => {
     expect(isUnknown(standard)).toBe(false);
     if (isUnknown(standard)) return;
     expect(standard.value.text.length).toBeLessThanOrEqual(3200);
-    expect(standard.value.backgroundSummary).toContain('stone');
-    const ore = standard.value.objects?.find((o) => o.kind === 'ore');
-    expect(ore).toBeDefined();
-    expect(ore?.needTool).toBe('pickaxe');
-    expect(ore?.haveTool).toBe(true);
-    expect(ore?.bbox[1][1]).toBe(64);
-    const stairs = standard.value.objects?.find((o) => o.label.includes('oak_stairs'));
-    expect(stairs?.stateSummary).toContain('facing=north');
-    const log = standard.value.objects?.find((o) => o.kind === 'log');
-    expect(log?.size).toBe(2);
+    expect(JSON.stringify(standard.value).length).toBeLessThanOrEqual(3456);
+    expect(standard.value.text).toContain('background:');
+    expect(standard.value.text).toContain('diamond_ore');
+    expect(standard.value.text).toContain('tool=pickaxe(have)');
+    expect(standard.value.text).toContain('state=facing=north');
+    expect(standard.value.text).toContain('obj:log:');
+    expect(standard.value.text).toContain('n=2');
 
     const tight = await projector.projectLook({ detail: 'standard', maxChars: 180 });
     expect(isUnknown(tight)).toBe(false);
     if (!isUnknown(tight)) {
       expect(tight.value.text.length).toBeLessThanOrEqual(180);
+      expect(JSON.stringify(tight.value).length).toBeLessThanOrEqual(436);
       expect(tight.value.omittedCount ?? 0).toBeGreaterThan(0);
     }
     bus.stop();
@@ -155,11 +153,24 @@ describe('ObservationProjector', () => {
     const voxel = await projector.projectLook({ detail: 'voxel', radius: 5, height: 3 });
     expect(isUnknown(voxel)).toBe(false);
     if (isUnknown(voxel)) return;
-    expect(voxel.value.voxel?.layers).toHaveLength(3);
-    expect(voxel.value.voxel?.stateOverrides.some((o) => o.props.facing === 'north')).toBe(true);
-    expect(voxel.value.voxel?.stateOverrides.some((o) => o.fluid !== undefined)).toBe(true);
+    expect(voxel.value.text.split('\n').filter((line) => line.startsWith('y='))).toHaveLength(3);
     expect(voxel.value.text).toContain('legend:');
+    expect(voxel.value.text).toContain('#');
+    expect(voxel.value.text).toContain('stateOverrides:');
+    expect(voxel.value.text).toContain('facing=north');
+    expect(voxel.value.text).toContain('fluid=');
     expect(voxel.value.text).toContain('@');
+    bus.stop();
+    store.stop();
+  });
+
+  it('keeps the whole HUD within budget even with one long alert', async () => {
+    const { bus, store, projector } = await make();
+    const hud = projector.buildHud([
+      { watchId: 'w', tick: 1, policy: 'notify', reason: 'A'.repeat(2000), data: { big: 'B'.repeat(2000) } },
+    ]);
+    expect(JSON.stringify(hud).length).toBeLessThanOrEqual(600);
+    expect(hud.alerts.every((a) => a.reason.length <= 140)).toBe(true);
     bus.stop();
     store.stop();
   });

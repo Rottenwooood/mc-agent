@@ -9,6 +9,7 @@ import type {
   EventCursor,
   Fact,
   InvItemStack,
+  ItemStackData,
   MaybeFact,
   RaycastResult,
   RecipesResponse,
@@ -29,17 +30,24 @@ import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, Sh
 import { expandBox, inBox, key } from './util.js';
 
 export interface WorldStoreOptions {
-  /** Shell window radius (horizontal); reads inside it stay in memory. */
   shellRadius?: number;
-  /** Shell window half-height. */
   shellHalfHeight?: number;
-  /** Bootstrap entity snapshot radius. */
   entityRadius?: number;
   maxBlockLog?: number;
+  /** Facts older than this are not readable (§3.6: >10 ticks without self_tick = Unknown). */
+  freshnessMs?: number;
   onError?: (e: unknown) => void;
 }
 
 const FACT_COVERAGE = { loaded: true, truncated: false } as const;
+const EMPTY_ENTITIES: ReadonlyMap<number, EntityFact> = new Map();
+const DEFAULT_FRESHNESS_MS = 500;
+
+export interface RemovedEntity {
+  type: string;
+  pos: Vec3;
+  hp?: number;
+}
 
 export class WorldStore implements ShellSource {
   private selfFact: Fact<SelfState> | undefined;
@@ -47,7 +55,8 @@ export class WorldStore implements ShellSource {
   private windowFact: Fact<WindowState> | undefined;
   private tagsFact: Fact<TagTable> | undefined;
   private readonly entityMap = new Map<number, EntityFact>();
-  private readonly inventoryMap = new Map<number, { item: string; count: number; meta?: InvItemStack['meta'] }>();
+  private readonly removed = new Map<number, RemovedEntity>();
+  private readonly inventoryMap = new Map<number, ItemStackData>();
   private readonly blockLog: BlockChangeRecord[] = [];
   private readonly unsubs: Array<() => void> = [];
 
@@ -63,6 +72,9 @@ export class WorldStore implements ShellSource {
   private resyncPromise: Promise<void> | null = null;
   private resyncAgain = false;
   private stopped = false;
+  private lastObservationWall = 0;
+  /** Cursor of the reset that triggered the in-flight resync; the bus cursor may be ahead. */
+  private boundary: EventCursor | null = null;
 
   constructor(
     private readonly port: WorldPort,
@@ -74,19 +86,34 @@ export class WorldStore implements ShellSource {
     this.unsubs.push(this.bus.on('inventory_changed', (f) => this.onFrame(f)));
     this.unsubs.push(this.bus.on('window_changed', (f) => this.onFrame(f)));
     this.unsubs.push(this.bus.on('entity_delta', (f) => this.onFrame(f)));
-    this.unsubs.push(this.bus.on('stream_reset', () => void this.resync()));
+    this.unsubs.push(
+      this.bus.on('stream_reset', (f) => {
+        this.boundary = { epoch: f.epoch, seq: f.seq };
+        if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
+          // The server could not replay this gap: evidence before this point is incomplete.
+          this.droppedThroughSeq = Math.max(this.droppedThroughSeq, f.seq);
+        }
+        void this.resync();
+      }),
+    );
+  }
+
+  /** The single freshness judgement every higher layer should reuse. */
+  isFresh(now = Date.now()): boolean {
+    if (this.stopped || this.buffer !== null) return false;
+    return this.selfFact !== undefined && now - this.lastObservationWall <= (this.opts.freshnessMs ?? DEFAULT_FRESHNESS_MS);
   }
 
   get self(): Fact<SelfState> | undefined {
-    return this.selfFact;
+    return this.isFresh() ? this.selfFact : undefined;
   }
 
   get inventory(): Fact<InvItemStack[]> | undefined {
-    return this.inventoryFact;
+    return this.isFresh() ? this.inventoryFact : undefined;
   }
 
   get window(): Fact<WindowState> | undefined {
-    return this.windowFact;
+    return this.isFresh() ? this.windowFact : undefined;
   }
 
   get tags(): Fact<TagTable> | undefined {
@@ -94,7 +121,11 @@ export class WorldStore implements ShellSource {
   }
 
   get entities(): ReadonlyMap<number, EntityFact> {
-    return this.entityMap;
+    return this.isFresh() ? this.entityMap : EMPTY_ENTITIES;
+  }
+
+  get removedEntities(): ReadonlyMap<number, RemovedEntity> {
+    return this.removed;
   }
 
   get eventSeq(): number {
@@ -159,15 +190,18 @@ export class WorldStore implements ShellSource {
       await sleep(200);
     }
     if (!snap || isUnknown(snap) || snap.value.self === undefined) {
-      // The snapshot failed: keep live frames alive against the previous state.
+      // The snapshot failed: keep live frames alive against the previous state but make
+      // the store stale until a self_tick or a successful resync supplies fresh facts.
+      this.lastObservationWall = 0;
       const buffered = this.buffer ?? [];
       this.buffer = null;
       for (const frame of buffered) this.applyFrame(frame);
-      this.opts.onError?.(isUnknown(snap ?? unknown('snapshot failed')) ? snap : 'snapshot without self');
+      this.opts.onError?.('snapshot failed');
       return;
     }
     this.applySnapshot(snap.value);
-    const cursor = this.bus.streamCursor;
+    const cursor = this.boundary ?? this.bus.streamCursor;
+    this.boundary = null;
     if (cursor) {
       if (cursor.epoch !== this.epoch) {
         // A new epoch invalidates every old sequence number: restart the log at the boundary.
@@ -191,20 +225,23 @@ export class WorldStore implements ShellSource {
     for (const frame of buffered) {
       if (frame.kind === 'stream_reset') continue;
       const t = frameTick(frame);
+      if (frame.kind === 'block_changed') {
+        // The snapshot covers the state at cutTick but not the evidence history. A
+        // replayed block change at or before cutTick is still recorded for the diff.
+        if (frame.seq > this.seq) this.recordBlock(frame, t !== undefined && t > cutTick);
+        continue;
+      }
       if (t !== undefined && t <= cutTick) continue;
       this.applyFrame(frame);
     }
   }
 
   private applySnapshot(snap: WorldSnapshot): void {
-    this.tick = Math.max(this.tick, snap.serverTick);
+    // The snapshot tick is authoritative, including after an epoch change with a lower tick.
+    this.tick = snap.serverTick;
+    this.lastObservationWall = Date.now();
     const coverage = snap.coverage;
-    this.selfFact = {
-      value: snap.self!,
-      source: 'authoritative',
-      observedTick: snap.serverTick,
-      coverage,
-    };
+    this.selfFact = { value: snap.self!, source: 'authoritative', observedTick: snap.serverTick, coverage };
     this.inventoryMap.clear();
     for (const stack of snap.inventory ?? []) {
       this.inventoryMap.set(stack.invSlot, { item: stack.item, count: stack.count, ...(stack.meta ? { meta: stack.meta } : {}) });
@@ -214,6 +251,7 @@ export class WorldStore implements ShellSource {
       ? { value: snap.window, source: 'authoritative', observedTick: snap.serverTick, coverage }
       : undefined;
     this.entityMap.clear();
+    this.removed.clear();
     for (const entity of snap.entities ?? []) this.entityMap.set(entity.id, entity);
   }
 
@@ -232,6 +270,7 @@ export class WorldStore implements ShellSource {
     switch (frame.kind) {
       case 'self_tick': {
         this.tick = Math.max(this.tick, frame.tick);
+        this.lastObservationWall = Date.now();
         this.selfFact = {
           value: frame.self,
           source: 'authoritative',
@@ -241,26 +280,9 @@ export class WorldStore implements ShellSource {
         this.touchShell(frame.self);
         return;
       }
-      case 'block_changed': {
-        this.tick = Math.max(this.tick, frame.tick);
-        this.seq = Math.max(this.seq, frame.seq);
-        const record: BlockChangeRecord = {
-          seq: frame.seq,
-          tick: frame.tick,
-          dimension: frame.dimension,
-          pos: frame.pos,
-          before: frame.before,
-          after: frame.after,
-          ...(frame.actor !== undefined ? { actor: frame.actor } : {}),
-        };
-        this.blockLog.push(record);
-        while (this.blockLog.length > (this.opts.maxBlockLog ?? 1024)) {
-          const dropped = this.blockLog.shift();
-          if (dropped) this.droppedThroughSeq = Math.max(this.droppedThroughSeq, dropped.seq);
-        }
-        this.shells.get(frame.dimension)?.patch(frame.pos);
+      case 'block_changed':
+        if (frame.seq > this.seq) this.recordBlock(frame, true);
         return;
-      }
       case 'inventory_changed': {
         this.tick = Math.max(this.tick, frame.tick);
         this.seq = Math.max(this.seq, frame.seq);
@@ -287,12 +309,46 @@ export class WorldStore implements ShellSource {
         this.seq = Math.max(this.seq, frame.seq);
         for (const entity of frame.spawned) this.entityMap.set(entity.id, entity);
         for (const entity of frame.updated) this.entityMap.set(entity.id, entity);
-        for (const id of frame.removed) this.entityMap.delete(id);
+        for (const id of frame.removed) {
+          const before = this.entityMap.get(id);
+          if (before) {
+            this.removed.set(id, {
+              type: before.type,
+              pos: before.pos,
+              ...(before.hp !== undefined ? { hp: before.hp } : {}),
+            });
+            while (this.removed.size > 256) {
+              const first = this.removed.keys().next().value;
+              if (first === undefined) break;
+              this.removed.delete(first);
+            }
+          }
+          this.entityMap.delete(id);
+        }
         return;
       }
       case 'stream_reset':
         return;
     }
+  }
+
+  private recordBlock(frame: Extract<StreamFrame, { kind: 'block_changed' }>, patchShell: boolean): void {
+    this.tick = Math.max(this.tick, frame.tick);
+    this.seq = Math.max(this.seq, frame.seq);
+    this.blockLog.push({
+      seq: frame.seq,
+      tick: frame.tick,
+      dimension: frame.dimension,
+      pos: frame.pos,
+      before: frame.before,
+      after: frame.after,
+      ...(frame.actor !== undefined ? { actor: frame.actor } : {}),
+    });
+    while (this.blockLog.length > (this.opts.maxBlockLog ?? 1024)) {
+      const dropped = this.blockLog.shift();
+      if (dropped) this.droppedThroughSeq = Math.max(this.droppedThroughSeq, dropped.seq);
+    }
+    if (patchShell) this.shells.get(frame.dimension)?.patch(frame.pos);
   }
 
   private touchShell(self: SelfState): void {
@@ -339,8 +395,9 @@ export class WorldStore implements ShellSource {
 
   // ---- read exits (the only three; L2 may not touch WorldPort) ----
 
-  async snapshotBox(box: Box, opts: { includeProps?: boolean } = {}): Promise<MaybeFact<ShellSnapshot>> {
+  async snapshotBox(dimension: string, box: Box, opts: { includeProps?: boolean } = {}): Promise<MaybeFact<ShellSnapshot>> {
     const res = await this.port.snapshot({
+      dimension,
       scope: { kind: 'box', min: box.min, max: box.max },
       want: ['blocks'],
       exposedOnly: true,
@@ -359,30 +416,39 @@ export class WorldStore implements ShellSource {
   }
 
   /**
-   * Memory-first read. A box fully inside the active shell window is served without HTTP;
-   * anything larger goes through one exposed-only snapshot and is marked extended.
+   * Memory-first read. Radius <= the shell window must be served without HTTP; a coverage
+   * gap is Unknown. Only an explicit `allowExtended` (radius beyond the shell) scans.
    */
-  async readCells(box: Box): Promise<MaybeFact<ReadCellsResult>> {
+  async readCells(box: Box, opts: { allowExtended?: boolean } = {}): Promise<MaybeFact<ReadCellsResult>> {
+    if (!this.isFresh()) return unknown('observation stale');
     const shell = this.activeShell;
-    if (shell?.ready && shell.covers(box)) {
-      return {
-        value: {
-          tick: Math.max(shell.observedTick, this.tick),
-          cells: shell.cellsIn(box),
-          extended: false,
-          truncated: false,
-        },
-        source: 'observed',
-        observedTick: Math.max(shell.observedTick, this.tick),
-        coverage: FACT_COVERAGE,
-      };
+    const memory = shell?.ready && shell.covers(box) ? this.memoryResult(shell, box) : undefined;
+    if (memory) return memory;
+    if (!opts.allowExtended) {
+      if (!shell) return unknown('shell not ready');
+      await shell.whenIdle();
+      if (shell.ready && shell.covers(box)) return this.memoryResult(shell, box);
+      return unknown('shell coverage gap');
     }
     return this.scanExtended(box);
   }
 
+  private memoryResult(shell: SurfaceShell, box: Box): MaybeFact<ReadCellsResult> {
+    const tick = Math.max(shell.observedTick, this.tick);
+    return {
+      value: { tick, cells: shell.cellsIn(box), extended: false, truncated: false },
+      source: 'observed',
+      observedTick: tick,
+      coverage: FACT_COVERAGE,
+    };
+  }
+
   async scanExtended(box: Box): Promise<MaybeFact<ReadCellsResult>> {
+    if (!this.isFresh()) return unknown('observation stale');
+    const dimension = this.selfFact?.value.dimension;
+    if (!dimension) return unknown('self not observed');
     const expanded = expandBox(box, 1);
-    const res = await this.snapshotBox(expanded, { includeProps: true });
+    const res = await this.snapshotBox(dimension, expanded, { includeProps: true });
     if (isUnknown(res)) return res;
     if (res.value.truncated) return unknown('extended scan truncated');
     const present = new Set(res.value.cells.map((c) => key(c.pos)));
@@ -408,17 +474,22 @@ export class WorldStore implements ShellSource {
   // ---- reads used by the projector/diff ----
 
   getCell(pos: Vec3): ExposedCell | undefined {
-    return this.activeShell?.get(pos);
+    return this.isFresh() ? this.activeShell?.get(pos) : undefined;
   }
 
-  /** The shell, then the recent change log; otherwise Unknown (never fabricate air). */
+  /** The shell lexically, then the recent change log; both bounded by dimension and coverage. */
   blockAt(pos: Vec3): MaybeFact<BlockSpec> {
-    const cell = this.activeShell?.get(pos);
+    if (!this.isFresh()) return unknown('observation stale');
+    const shell = this.activeShell;
+    if (!shell?.ready || !shell.covers({ min: pos, max: pos })) return unknown('outside shell coverage');
+    const cell = shell.get(pos);
     if (cell) {
       return { value: cell.spec, source: 'observed', observedTick: this.tick, coverage: FACT_COVERAGE };
     }
+    const dimension = this.selfFact?.value.dimension;
     for (let i = this.blockLog.length - 1; i >= 0; i -= 1) {
       const entry = this.blockLog[i]!;
+      if (entry.dimension !== dimension) continue;
       if (entry.pos[0] === pos[0] && entry.pos[1] === pos[1] && entry.pos[2] === pos[2]) {
         return { value: entry.after, source: 'observed', observedTick: entry.tick, coverage: FACT_COVERAGE };
       }
@@ -428,6 +499,7 @@ export class WorldStore implements ShellSource {
 
   inventoryCounts(): Map<string, number> {
     const out = new Map<string, number>();
+    if (!this.isFresh()) return out;
     for (const stack of this.inventoryMap.values()) {
       out.set(stack.item, (out.get(stack.item) ?? 0) + stack.count);
     }
@@ -450,7 +522,7 @@ export class WorldStore implements ShellSource {
   }
 
   entityList(): EntityFact[] {
-    return [...this.entityMap.values()];
+    return this.isFresh() ? [...this.entityMap.values()] : [];
   }
 
   playerCursor(): EventCursor | undefined {

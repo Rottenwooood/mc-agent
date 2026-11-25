@@ -13,9 +13,13 @@ export class StateDiffEngine {
 
   checkpoint(): StateCheckpoint {
     const self = this.store.self?.value ?? null;
-    const inventory = new Map<number, { item: string; count: number }>();
+    const inventory = new Map<number, ItemStackData>();
     for (const stack of this.store.inventory?.value ?? []) {
-      inventory.set(stack.invSlot, { item: stack.item, count: stack.count });
+      inventory.set(stack.invSlot, {
+        item: stack.item,
+        count: stack.count,
+        ...(stack.meta ? { meta: stack.meta } : {}),
+      });
     }
     const entities = new Map<number, { type: string; hp?: number; pos: Vec3 }>();
     for (const entity of this.store.entities.values()) {
@@ -91,21 +95,21 @@ export class StateDiffEngine {
 
   private _inventoryDiff(cp: StateCheckpoint): WorldDelta['inventory'] {
     const before = cp.inventory;
-    const after = new Map<number, { item: string; count: number }>();
+    const after = new Map<number, ItemStackData>();
     for (const stack of this.store.inventory?.value ?? []) {
-      after.set(stack.invSlot, { item: stack.item, count: stack.count });
+      after.set(stack.invSlot, {
+        item: stack.item,
+        count: stack.count,
+        ...(stack.meta ? { meta: stack.meta } : {}),
+      });
     }
     const slotDiffs: WorldDelta['inventory']['slotDiffs'] = [];
     const slots = new Set([...before.keys(), ...after.keys()]);
     for (const slot of [...slots].sort((a, b) => a - b)) {
       const a = before.get(slot);
       const b = after.get(slot);
-      if (a?.item === b?.item && a?.count === b?.count) continue;
-      slotDiffs.push({
-        invSlot: slot,
-        before: a ? ({ item: a.item, count: a.count } satisfies ItemStackData) : null,
-        after: b ? ({ item: b.item, count: b.count } satisfies ItemStackData) : null,
-      });
+      if (sameStack(a ?? null, b ?? null)) continue;
+      slotDiffs.push({ invSlot: slot, before: a ?? null, after: b ?? null });
     }
     const netBefore = new Map<string, number>();
     for (const stack of before.values()) netBefore.set(stack.item, (netBefore.get(stack.item) ?? 0) + stack.count);
@@ -152,7 +156,9 @@ export class StateDiffEngine {
       if (d <= DROP_RADIUS) {
         remainingNearby.push({ id: entity.id, item: entity.itemDrop.item, count: entity.itemDrop.count, pos: entity.pos, dist: d });
       }
-      if (!cp.dropsNear.has(entity.id) && d <= DROP_RADIUS) {
+      // A drop that was already known at the checkpoint but merely walked into 8 blocks
+      // is not a spawn: compare against the whole known entity baseline, not dropsNear.
+      if (!cp.entities.has(entity.id) && d <= DROP_RADIUS) {
         spawned.push({ id: entity.id, item: entity.itemDrop.item, count: entity.itemDrop.count, pos: entity.pos });
       }
     }
@@ -173,7 +179,13 @@ export class StateDiffEngine {
     for (const [id, before] of cp.entities) {
       if (before.type === 'minecraft:item') continue;
       const now = this.store.entities.get(id);
-      if (!now) killed.push({ id, type: before.type, pos: before.pos });
+      if (now) continue;
+      // Range exit and death are indistinguishable in entity_delta.removed; only a
+      // removal whose last known hp was already <= 0 is reported as a kill.
+      const gone = this.store.removedEntities.get(id);
+      if (gone?.hp !== undefined && gone.hp <= 0) {
+        killed.push({ id, type: gone.type, pos: gone.pos });
+      }
     }
     return { damaged, killed };
   }

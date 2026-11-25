@@ -118,7 +118,8 @@ export class ObservationProjector {
       min: [center[0] - radius, center[1] - vertical, center[2] - radius],
       max: [center[0] + radius, center[1] + vertical, center[2] + radius],
     };
-    const fact = await this.store.readCells(box);
+    const shellRadius = this.store.activeShell?.radius ?? 24;
+    const fact = await this.store.readCells(box, { allowExtended: radius > shellRadius });
     if (isUnknown(fact)) return fact;
     const selector = this._selector(params.filter);
     const cells = fact.value.cells.filter((c) => selector(c.spec));
@@ -171,11 +172,32 @@ export class ObservationProjector {
 
   /** Keeps the serialized HUD inside the budget by dropping the lowest-priority tail. */
   private _fitHud(hud: AmbientHud, maxChars: number): AmbientHud {
+    for (const alert of hud.alerts) {
+      if (alert.reason.length > 120) alert.reason = alert.reason.slice(0, 117) + '...';
+      if (alert.data !== undefined) {
+        const data = JSON.stringify(alert.data);
+        if (data.length > 120) alert.reason = `${alert.reason} (data omitted)`.slice(0, 140);
+        delete alert.data;
+      }
+    }
+    let omitted = 0;
     while (JSON.stringify(hud).length > maxChars) {
       if (hud.threats.length > 0) hud.threats.pop();
       else if (hud.dropsNear.length > 0) hud.dropsNear.pop();
-      else if (hud.alerts.length > 1) hud.alerts.pop();
+      else if (hud.alerts.length > 0) hud.alerts.pop();
       else break;
+      omitted += 1;
+    }
+    if (omitted > 0) {
+      const marker: WatchAlert = {
+        watchId: '_hud_omitted',
+        tick: hud.tick,
+        policy: 'notify',
+        reason: `${omitted} HUD entries omitted`,
+      };
+      if (JSON.stringify({ ...hud, alerts: [...hud.alerts, marker] }).length <= maxChars) {
+        hud.alerts.push(marker);
+      }
     }
     return hud;
   }
@@ -259,8 +281,6 @@ export class ObservationProjector {
     return {
       ...base,
       text: fitted.text,
-      objects,
-      ...(backgroundSummary ? { backgroundSummary } : {}),
       ...(omitted > 0 || fitted.truncated ? { omittedCount: Math.max(omitted, fitted.truncated ? 1 : 0) } : {}),
     };
   }
@@ -336,7 +356,7 @@ export class ObservationProjector {
 
   private _voxel(self: SelfState, cells: ExposedCell[], box: Box, radius: number, height: number, base: Omit<LookResult, 'text'>): LookResult {
     const byKey = new Map(cells.map((c) => [key(c.pos), c]));
-    const legend: Record<string, string> = { '.': 'air/未暴露', '@': 'self', '#': 'buried/unknown' };
+    const legend: Record<string, string> = { '@': 'self', '#': 'unexposed/unknown (may be solid)', '.': 'air (reserved)' };
     const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     const idToLetter = new Map<string, string>();
     const stateOverrides: VoxelStateOverride[] = [];
@@ -355,7 +375,9 @@ export class ObservationProjector {
           }
           const cell = byKey.get(key(pos));
           if (!cell) {
-            row += '.';
+            // Missing from the exposed shell means air OR unexposed occupancy; the frozen
+            // port cannot distinguish them, so never render it as known air.
+            row += '#';
             continue;
           }
           const id = normalizeId(cell.spec.id);
@@ -389,9 +411,19 @@ export class ObservationProjector {
       `origin=${fmt(origin)} width=${voxel.width} y=${yTop}..${yBottom}`,
       ...layers.flatMap((l) => [`y=${l.y}`, ...l.rows.map((row) => `  ${row}`)]),
       `legend: ${Object.entries(legend).map(([k, v]) => `${k}=${v}`).join(' ')}`,
-      ...(stateOverrides.length > 0 ? [`stateOverrides: ${stateOverrides.slice(0, 12).map((o) => `${fmt(o.pos)} ${JSON.stringify(o.props)}${o.fluid ? ` fluid=${JSON.stringify(o.fluid)}` : ''}`).join(' | ')}`] : []),
+      ...(stateOverrides.length > 0
+        ? [
+            `stateOverrides: ${stateOverrides
+              .slice(0, 12)
+              .map((o) => {
+                const props = Object.entries(o.props).map(([k, v]) => `${k}=${v}`).join(',');
+                return `${fmt(o.pos)} ${props}${o.fluid ? ` fluid=${JSON.stringify(o.fluid)}` : ''}`;
+              })
+              .join(' | ')}`,
+          ]
+        : []),
     ];
-    return { ...base, text: lines.join('\n'), voxel };
+    return { ...base, text: lines.join('\n') };
   }
 
   private _selector(filter: TagSelector | undefined): (spec: BlockSpec) => boolean {
@@ -471,6 +503,7 @@ function objectLine(obj: WorldObject): string {
   return [
     `- ${obj.handle}`,
     `${obj.kind}`,
+    obj.label,
     `n=${obj.size}`,
     `anchor=${fmt(obj.anchor)}`,
     `bbox=${fmt(obj.bbox[0])}..${fmt(obj.bbox[1])}`,

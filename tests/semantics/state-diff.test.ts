@@ -171,6 +171,86 @@ describe('StateDiffEngine', () => {
     store.stop();
   });
 
+  it('separates range churn from kills/spawns and keeps slot metadata', async () => {
+    const port = new FakeWorldPort();
+    port.snapshotHandler = (req) =>
+      req.want.includes('blocks')
+        ? blockFact(req)
+        : fact(
+            emptySnapshot({
+              serverTick: 100,
+              self: selfState(),
+              inventory: [
+                { invSlot: 0, item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 10, maxDamage: 1561 } },
+                { invSlot: 9, item: 'minecraft:stone', count: 12 },
+              ],
+              window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+              entities: [
+                { id: 10, type: 'minecraft:pig', pos: [3, 64, 0], vel: [0, 0, 0], yaw: 0, pitch: 0, hp: 20, hostile: false, projectile: false, onGround: true },
+                { id: 11, type: 'minecraft:cow', pos: [4, 64, 0], vel: [0, 0, 0], yaw: 0, pitch: 0, hp: 20, hostile: false, projectile: false, onGround: true },
+                { id: 12, type: 'minecraft:item', pos: [20, 64, 20], vel: [0, 0, 0], yaw: 0, pitch: 0, hostile: false, projectile: false, onGround: true, itemDrop: { item: 'minecraft:dirt', count: 2 } },
+                { id: 13, type: 'minecraft:item', pos: [1, 64, 1], vel: [0, 0, 0], yaw: 0, pitch: 0, hostile: false, projectile: false, onGround: true, itemDrop: { item: 'minecraft:sand', count: 1 } },
+              ],
+            }),
+          );
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus);
+    await store.bootstrap();
+    bus.start();
+    const engine = new StateDiffEngine(store);
+    const cp = engine.checkpoint();
+
+    port.frames.push(frame({
+      kind: 'self_tick',
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      self: selfState({ pos: [20.5, 64, 20.5], feetCell: [20, 64, 20] }),
+    }));
+    port.frames.push(frame({
+      kind: 'inventory_changed',
+      seq: 6,
+      tick: 101,
+      slotDiffs: [
+        {
+          invSlot: 0,
+          before: { item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 10, maxDamage: 1561 } },
+          after: { item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 11, maxDamage: 1561 } },
+        },
+      ],
+    }));
+    port.frames.push(frame({
+      kind: 'entity_delta',
+      seq: 7,
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      updated: [
+        { id: 11, type: 'minecraft:cow', pos: [4, 64, 0], vel: [0, 0, 0], yaw: 0, pitch: 0, hp: 0, hostile: false, projectile: false, onGround: true },
+      ],
+      spawned: [
+        { id: 14, type: 'minecraft:item', pos: [20, 64, 21], vel: [0, 0, 0], yaw: 0, pitch: 0, hostile: false, projectile: false, onGround: true, itemDrop: { item: 'minecraft:cobblestone', count: 1 } },
+      ],
+      removed: [10, 11, 13],
+    }));
+    await settle(80);
+
+    const delta = engine.diff(cp);
+    // Pig 10 walked out of range (last hp 20) and must not be reported as killed.
+    // Cow 11 was updated to hp 0 before removal and is a confirmed kill.
+    expect(delta.entities.killed).toEqual([{ id: 11, type: 'minecraft:cow', pos: [4, 64, 0] }]);
+    // Known drop 12 merely walked into 8 blocks; only truly new 14 is a spawn.
+    expect(delta.drops.spawned.map((d) => d.id)).toEqual([14]);
+    expect(delta.drops.remainingNearby.map((d) => d.id).sort()).toEqual([12, 14]);
+    expect(delta.inventory.slotDiffs).toEqual([
+      {
+        invSlot: 0,
+        before: { item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 10, maxDamage: 1561 } },
+        after: { item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 11, maxDamage: 1561 } },
+      },
+    ]);
+    bus.stop();
+    store.stop();
+  });
+
   it('keeps checkpoints and diffs instance-local', async () => {
     const a = makeStore(12);
     const b = makeStore(3);

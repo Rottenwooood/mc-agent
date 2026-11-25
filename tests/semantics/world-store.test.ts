@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EventBus, WorldStore } from '@mc-agent/world/v2';
+import { EventBus, StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
 import type { SnapshotRequest, StreamFrame, WorldSnapshot } from '@mc-agent/schema';
 import { isUnknown } from '@mc-agent/schema';
 import { FakeWorldPort, emptySnapshot, fact, floorCells, selfState } from '../helpers/fakePort.js';
@@ -52,7 +52,7 @@ function resyncFact(snap: Partial<WorldSnapshot>): ReturnType<typeof fact<WorldS
   );
 }
 
-function makeStore(cells = floorCells(-30, 30, 64, -30, 30)) {
+function makeStore(cells = floorCells(-30, 30, 64, -30, 30), opts: { freshnessMs?: number } = {}) {
   const port = new FakeWorldPort();
   let blockCalls = 0;
   port.snapshotHandler = (req) => {
@@ -63,7 +63,7 @@ function makeStore(cells = floorCells(-30, 30, 64, -30, 30)) {
     return resyncFact({});
   };
   const bus = new EventBus(port, { retryMs: 5 });
-  const store = new WorldStore(port, bus, { shellRadius: 24, shellHalfHeight: 16 });
+  const store = new WorldStore(port, bus, { shellRadius: 24, shellHalfHeight: 16, ...opts });
   return { port, bus, store, blockCalls: () => blockCalls };
 }
 
@@ -147,6 +147,7 @@ describe('WorldStore', () => {
     const { port, bus, store } = makeStore();
     await store.bootstrap();
     bus.start();
+    const checkpoint = new StateDiffEngine(store).checkpoint();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -168,8 +169,18 @@ describe('WorldStore', () => {
     await settle(10);
     // Buffered while the snapshot is in flight: tick <= 200 must be dropped, > 200 applied.
     port.frames.push({
-      kind: 'inventory_changed',
+      kind: 'block_changed',
       seq: 51,
+      tick: 100,
+      dimension: 'minecraft:overworld',
+      pos: [0, 64, 0],
+      before: { id: 'minecraft:stone' },
+      after: { id: 'minecraft:air' },
+      actor: 'Agent',
+    });
+    port.frames.push({
+      kind: 'inventory_changed',
+      seq: 52,
       tick: 100,
       slotDiffs: [{ invSlot: 9, before: { item: 'minecraft:stone', count: 12 }, after: { item: 'minecraft:dirt', count: 5 } }],
     });
@@ -177,12 +188,29 @@ describe('WorldStore', () => {
     await settle(60);
     port.frames.push({
       kind: 'inventory_changed',
-      seq: 52,
+      seq: 53,
       tick: 201,
       slotDiffs: [{ invSlot: 9, before: { item: 'minecraft:stone', count: 3 }, after: { item: 'minecraft:dirt', count: 1 } }],
     });
     await settle(30);
     expect(store.inventory?.value).toEqual([{ invSlot: 9, item: 'minecraft:dirt', count: 1 }]);
+    // The snapshot carries state, not evidence history: the replayed block at tick<=snapshot
+    // still appears in the diff for a checkpoint taken before the reconnect.
+    const delta = new StateDiffEngine(store).diff(checkpoint);
+    expect(delta.blocks.changes.some((c) => c.pos[0] === 0 && c.pos[1] === 64 && c.pos[2] === 0)).toBe(true);
+    bus.stop();
+    store.stop();
+  });
+
+  it('marks evidence incomplete when the server could not replay the gap', async () => {
+    const { port, bus, store } = makeStore();
+    await store.bootstrap();
+    bus.start();
+    const checkpoint = new StateDiffEngine(store).checkpoint();
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 50, reason: 'slow_consumer' });
+    await settle(80);
+    const delta = new StateDiffEngine(store).diff(checkpoint);
+    expect(delta.blocks.truncated).toBeDefined();
     bus.stop();
     store.stop();
   });
@@ -234,7 +262,7 @@ describe('WorldStore', () => {
     }
     expect(blockCalls()).toBe(before);
 
-    const ext = await store.readCells({ min: [-30, 60, -30], max: [30, 68, 30] });
+    const ext = await store.readCells({ min: [-30, 60, -30], max: [30, 68, 30] }, { allowExtended: true });
     expect(isUnknown(ext)).toBe(false);
     if (!isUnknown(ext)) expect(ext.value.extended).toBe(true);
     expect(blockCalls()).toBeGreaterThan(before);
@@ -250,6 +278,115 @@ describe('WorldStore', () => {
     };
     const missing = await store.readCells({ min: [100, 60, 100], max: [101, 61, 101] });
     expect(isUnknown(missing)).toBe(true);
+    bus.stop();
+    store.stop();
+  });
+});
+
+describe('WorldStore dimension and freshness boundaries', () => {
+  it('serves a default brief box from memory after walking and reports a gap without HTTP', async () => {
+    const { port, bus, store, blockCalls } = makeStore();
+    await store.bootstrap();
+    bus.start();
+    port.frames.push({
+      kind: 'self_tick',
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      self: selfState({ pos: [15.5, 64, 0.5], feetCell: [15, 64, 0] }),
+    });
+    await settle(80);
+    await store.activeShell?.whenIdle();
+    const before = blockCalls();
+    const res = await store.readCells({ min: [-9, 52, -24], max: [39, 76, 24] });
+    expect(isUnknown(res)).toBe(false);
+    if (!isUnknown(res)) expect(res.value.extended).toBe(false);
+    expect(blockCalls()).toBe(before);
+    const gap = await store.readCells({ min: [200, 60, 200], max: [201, 61, 201] });
+    expect(isUnknown(gap)).toBe(true);
+    expect(blockCalls()).toBe(before);
+    bus.stop();
+    store.stop();
+  });
+
+  it('isolates same-coordinate blocks by dimension on shells and blockAt', async () => {
+    const port = new FakeWorldPort();
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) {
+        const dimension = req.dimension ?? 'minecraft:overworld';
+        const id = dimension === 'minecraft:the_nether' ? 'minecraft:netherrack' : 'minecraft:stone';
+        const box = req.scope.kind === 'box' ? req.scope : { min: [-24, 48, -24] as const, max: [24, 80, 24] as const };
+        const blocks = [];
+        for (let x = Math.max(-30, box.min[0]); x <= Math.min(30, box.max[0]); x++) {
+          for (let z = Math.max(-30, box.min[2]); z <= Math.min(30, box.max[2]); z++) {
+            if (64 >= box.min[1] && 64 <= box.max[1]) blocks.push({ pos: [x, 64, z], spec: { id }, exposed: true });
+          }
+        }
+        return fact(emptySnapshot({ serverTick: 100, dimension, blocks }));
+      }
+      return resyncFact({});
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus);
+    await store.bootstrap();
+    bus.start();
+    port.frames.push({
+      kind: 'self_tick',
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      self: selfState({ pos: [0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+    });
+    await settle(40);
+    expect(store.blockAt([0, 64, 0]).value).toEqual({ id: 'minecraft:stone' });
+
+    port.frames.push({
+      kind: 'self_tick',
+      tick: 102,
+      dimension: 'minecraft:the_nether',
+      self: selfState({ dimension: 'minecraft:the_nether', pos: [0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+    });
+    await settle(80);
+    expect(store.blockAt([0, 64, 0]).value).toEqual({ id: 'minecraft:netherrack' });
+
+    // A late overworld frame must patch the overworld shell with overworld data only.
+    port.frames.push({
+      kind: 'block_changed',
+      seq: 30,
+      tick: 103,
+      dimension: 'minecraft:overworld',
+      pos: [1, 64, 0],
+      before: { id: 'minecraft:stone' },
+      after: { id: 'minecraft:air' },
+      actor: 'world',
+    });
+    await settle(60);
+    const overworld = store.shells.get('minecraft:overworld');
+    const nether = store.shells.get('minecraft:the_nether');
+    expect(overworld?.get([1, 64, 0])?.spec.id ?? 'minecraft:air').not.toBe('minecraft:netherrack');
+    expect(nether?.get([0, 64, 0])?.spec.id).toBe('minecraft:netherrack');
+    bus.stop();
+    store.stop();
+  });
+
+  it('makes stale facts unreadable and accepts a lower tick in a new epoch', async () => {
+    const { port, bus, store } = makeStore(floorCells(-30, 30, 64, -30, 30), { freshnessMs: 80 });
+    await store.bootstrap();
+    bus.start();
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
+    await settle(20);
+    expect(store.self).toBeDefined();
+    await settle(120);
+    expect(store.self).toBeUndefined();
+    expect(isUnknown(store.blockAt([0, 64, 0]))).toBe(true);
+
+    // New epoch snapshot at a much lower tick must replace, not max with, the old tick.
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30), 10);
+      return resyncFact({ serverTick: 10 });
+    };
+    port.frames.push({ kind: 'stream_reset', epoch: 2, seq: 0, reason: 'epoch_changed' });
+    await settle(40);
+    expect(store.serverTick).toBe(10);
+    expect(store.self).toBeDefined();
     bus.stop();
     store.stop();
   });

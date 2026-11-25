@@ -160,6 +160,12 @@ const server = http.createServer((req, res) => {
     sse('inventory_changed', { seq: 2, tick: 101, slot_diffs: [{ inv_slot: 9, before: { item: 'minecraft:stone', count: 24 }, after: { item: 'minecraft:stone', count: 23 } }] });
     sse('window_changed', { seq: 3, tick: 101, window: { window_id: 3, type: 'minecraft:furnace', carried: null, slots: [], furnace: { lit_time: 100, lit_duration: 200, cooking_progress: 40, cooking_total_time: 200 } } });
     sse('entity_delta', { seq: 4, tick: 101, dimension: 'minecraft:overworld', spawned: [], updated: [], removed: [8] });
+    let liveTick = 101;
+    const heartbeat = setInterval(() => {
+      liveTick += 1;
+      sse('self_tick', { tick: liveTick, dimension: 'minecraft:overworld', self: wireSelf() });
+    }, 50);
+    req.on('close', () => clearInterval(heartbeat));
     setTimeout(() => {
       removed.add(removedKey([1, 64, 0]));
       sse('block_changed', { seq: 5, tick: 102, dimension: 'minecraft:overworld', pos: [1, 64, 0], before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Agent' });
@@ -215,13 +221,15 @@ try {
   const standard = await projector.projectLook();
   if (isUnknown(standard)) fail('standard look unknown', standard);
   if (standard.value.text.length > 3200) fail('standard text over budget');
-  if (!standard.value.objects?.some((o) => o.kind === 'ore')) fail('standard look missed the ore', standard.value.objects);
-  ok(`look standard: ${standard.value.objects?.length} objects, ${standard.value.text.length} chars`);
+  if (!standard.value.text.includes('diamond_ore')) fail('standard look missed the ore', standard.value.text);
+  if (!standard.value.text.includes('tool=pickaxe')) fail('standard look missed tool affordance');
+  ok(`look standard: ${standard.value.text.length} chars`);
 
   const voxel = await projector.projectLook({ detail: 'voxel' });
   if (isUnknown(voxel)) fail('voxel look unknown', voxel);
-  if (voxel.value.voxel?.layers.length !== 3) fail('voxel layer count', voxel.value.voxel?.layers.length);
-  ok(`look voxel: ${voxel.value.voxel?.layers.length} layers`);
+  if (voxel.value.text.split('\n').filter((line) => line.startsWith('y=')).length !== 3) fail('voxel layer count');
+  if (!voxel.value.text.includes('legend:')) fail('voxel legend missing');
+  ok('look voxel: 3 layers');
 
   const inv = projector.projectInventory();
   if (isUnknown(inv) || inv.value.detail !== 'summary') fail('inventory summary missing');
