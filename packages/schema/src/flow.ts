@@ -1,0 +1,106 @@
+// Flow IR AST (spec §3.5) plus the closed ParamSchema (spec §3.6).
+
+/** pos = precise feet floats; feet_cell = integer cell; time_of_day is the 'day'/'night' string derived from dayTime. */
+export type SelfField =
+  | 'pos' | 'feet_cell' | 'hp' | 'food' | 'air_ticks' | 'air_pct' | 'on_ground' | 'attack_cooldown'
+  | 'window_id' | 'held_item' | 'held_durability_left'
+  | 'tick' | 'yaw' | 'pitch' | 'facing'
+  | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
+  | 'dimension' | 'weather' | 'time_of_day';
+
+export type ExprOp =
+  | '+' | '-' | '*' | '/' | '%'
+  | 'floor' | 'ceil' | 'min' | 'max' | 'abs'
+  | '==' | '!=' | '<' | '<=' | '>' | '>=' | 'and' | 'or' | 'not' | 'coalesce'
+  | 'vec_add' | 'vec_sub' | 'vec_scale' | 'dist' | 'offset' | 'basis'
+  | 'len' | 'at' | 'range' | 'sum' | 'concat' | 'contains';
+
+export type QuerySpec =
+  | { kind: 'self'; field: SelfField }
+  | { kind: 'block'; pos: Expr }
+  | { kind: 'match_block'; pos: Expr; expect: Expr }
+  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' }
+  | { kind: 'crosshair'; maxDist?: Expr }
+  | { kind: 'inv_count'; item: Expr }
+  | { kind: 'inv_slot'; invSlot: Expr }
+  | { kind: 'window_slot'; menuSlot: Expr }
+  | { kind: 'cursor' }
+  | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr }
+  | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }
+  | { kind: 'area_cells'; anchor: Expr; size: Expr; offset?: Expr }
+  | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
+  | { kind: 'nearest_hostile_dist' }
+  | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' }
+  | { kind: 'entity_alive'; entityId: Expr };
+
+/**
+ * Objects may be written explicitly as `{ object: ... }` or as bare objects when they
+ * contain none of the reserved keys var/op/query/array/object. JSON is normalised to
+ * the explicit form before it reaches this type; hand-written IR should use it too.
+ */
+export type Expr =
+  | null | boolean | number | string
+  | { var: string }
+  | { array: Expr[] }
+  | { object: Record<string, Expr> }
+  | { op: ExprOp; args: Expr[] }
+  | { op: 'map' | 'filter' | 'sort_by'; source: Expr; as: string; expr: Expr; order?: 'asc' | 'desc' }
+  | { op: 'grid3d_expand'; origin: Expr; grid: Expr; order?: 'y_asc_nearest' | 'y_asc' | 'y_desc'; skipNull?: boolean }
+  | { op: 'grid2d_expand'; origin: Expr; facing: Expr; pattern: Expr; order?: 'numeric' | 'row_major' }
+  | { query: QuerySpec };
+
+export interface GuardSpec {
+  id: string;
+  /** Safety polarity: true = safe, false = preempt. unknown defaults to 'trip'. */
+  when: Expr;
+  onUnknown?: 'ignore' | 'trip';
+}
+
+export type Stmt =
+  | { op: 'let'; name: string; value: Expr }
+  | { op: 'call'; action: string; args?: Record<string, Expr>; save?: string; report?: 'detail' | 'compact' }
+  | { op: 'seq'; steps: Stmt[] }
+  /** onItemFail defaults to abort; maxRetries defaults to 0 and only applies to retry; hard cap 3. */
+  | { op: 'for_each'; source: Expr; as: string; indexAs?: string; body: Stmt[]; onItemFail?: 'abort' | 'continue' | 'retry'; maxRetries?: number }
+  | { op: 'loop'; maxIters: Expr; until?: Expr; body: Stmt[] }
+  /** onUnknown defaults to abort; 'skip' runs nothing. */
+  | { op: 'branch'; cond: Expr; then: Stmt[]; else?: Stmt[]; onUnknown?: 'abort' | 'skip' | 'else' | Stmt[] }
+  /** retries defaults to 0; onFail defaults to abort; recover must be non-empty when declared. */
+  | { op: 'assert'; predicate: Expr; message?: string; retries?: number; onFail?: 'abort' | 'recover'; recover?: Stmt[] }
+  | { op: 'guard'; invariants: GuardSpec[]; extraInvariants?: Expr; body: Stmt[]; onTrip?: Stmt[] }
+  | { op: 'try'; body: Stmt[]; catch?: Stmt[]; finally?: Stmt[] };
+
+export interface FlowBudget {
+  /** Default 1000: one per statement entered. */
+  maxSteps?: number;
+  /** Default 6000. */
+  maxTicks?: number;
+  /** Default 180000. */
+  maxWallMs?: number;
+}
+// Hard limits: 10000 steps / 24000 ticks / 600000 ms (ResidentConfig.flowHardLimit).
+
+/** Closed parameter schema: static validation, runtime arg check, MCP inputSchema. */
+export type ParamSchema =
+  | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean; nullable?: boolean }
+  | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean; nullable?: boolean }
+  | { kind: 'boolean'; description?: string; default?: boolean; required?: boolean; nullable?: boolean }
+  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean; nullable?: boolean }
+  | { kind: 'array'; items: ParamSchema; maxItems?: number; description?: string; default?: unknown[]; required?: boolean; nullable?: boolean }
+  | { kind: 'object'; properties: Record<string, ParamSchema>; description?: string; default?: Record<string, unknown>; required?: boolean; nullable?: boolean };
+
+export interface FlowProgram {
+  name?: string;
+  description?: string;
+  params?: Record<string, ParamSchema>;
+  preconditions?: Expr[];
+  steps: Stmt[];
+  postconditions?: Expr[];
+  budget?: FlowBudget;
+}
+
+export type WatchSpec =
+  | { kind: 'predicate'; predicate: Expr }
+  | { kind: 'timer'; afterTicks: number }
+  | { kind: 'at_tick'; serverTick: number }
+  | { kind: 'any_of'; branches: WatchSpec[] };

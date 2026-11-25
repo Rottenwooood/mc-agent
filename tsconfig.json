@@ -1,6 +1,7 @@
 {
   "files": [],
   "references": [
+    { "path": "packages/schema" },
     { "path": "packages/contracts" },
     { "path": "packages/foundation" },
     { "path": "packages/world" },

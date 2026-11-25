@@ -6,6 +6,7 @@ const pkg = (p: string) => path.resolve(import.meta.dirname, p);
 export default defineConfig({
   resolve: {
     alias: {
+      '@mc-agent/schema': pkg('packages/schema/src/index.ts'),
       '@mc-agent/contracts': pkg('packages/contracts/src/index.ts'),
       '@mc-agent/foundation': pkg('packages/foundation/src/index.ts'),
       '@mc-agent/world': pkg('packages/world/src/index.ts'),

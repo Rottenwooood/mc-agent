@@ -1,0 +1,149 @@
+// Frozen result envelope (spec §3.4). Effect and control axes stay independent.
+
+import type { BlockSpec, Direction, ItemStackData, Source, Vec3 } from './core.js';
+import type { WindowState } from './window.js';
+
+export type EffectStatus = 'pass' | 'fail' | 'no_op' | 'ambiguous' | 'unobservable';
+export type ControlStatus = 'completed' | 'blocked' | 'interrupted' | 'cancelled' | 'needs_replan';
+export type ReportMode = 'detail' | 'compact';
+export type Attribution = 'self_confirmed' | 'self_temporal' | 'foreign' | 'unattributed' | 'unknown';
+
+/** Closed failure set (spec §3.6). The strings are the wire values. */
+export const FAILURE_REASONS = Object.freeze([
+  'precondition_failed', 'effect_not_observed', 'insufficient_evidence',
+  'attribution_uncertain', 'blocked_by_obstacle', 'out_of_reach', 'no_path',
+  'stalled', 'guard_tripped', 'reflex_triggered', 'watch_preempted', 'stale_intent',
+  'budget_exceeded', 'cancelled', 'backend_error',
+] as const);
+export type FailureReason = (typeof FAILURE_REASONS)[number];
+
+export interface Evidence {
+  claim: string;
+  source: Source;
+  value?: unknown;
+}
+
+export interface StepTraceEntry {
+  phase: string;
+  action?: string;
+  status: EffectStatus;
+  control?: ControlStatus;
+  ticks: number;
+  detail?: string;
+}
+
+export interface WatchAlert {
+  watchId: string;
+  tick: number;
+  policy: 'notify' | 'preempt';
+  reason: string;
+  data?: unknown;
+}
+
+export interface AmbientHud {
+  tick: number;
+  timeOfDay: string;
+  weather: 'clear' | 'rain' | 'thunder';
+  self: {
+    /** Feet position; same meaning as SelfState.pos. */
+    pos: Vec3;
+    biome: string;
+    hp: number;
+    maxHp: number;
+    food: number;
+    airPct: number;
+    /** 0..15, already darkened by time of day and weather. */
+    light: number;
+    onGround: boolean;
+    /** e.g. "minecraft:iron_pickaxe(192/250)". */
+    held: string | null;
+    /** e.g. null or "minecraft:furnace#3". */
+    windowOpen: string | null;
+  };
+  threats: Array<{ id: number; type: string; dir: Direction; dist: number; hp?: number }>;
+  dropsNear: Array<{ id: number; item: string; count: number; dir: Direction; dist: number }>;
+  /** Consumed mailbox: cleared after the response that carried it is produced. */
+  alerts: WatchAlert[];
+}
+
+export interface WorldDelta {
+  span: { fromTick: number; toTick: number; elapsedMs: number };
+  blocks: {
+    changes: Array<{ pos: Vec3; before: BlockSpec; after: BlockSpec; actor?: string }>;
+    truncated?: { total: number; summary: Record<string, number> };
+  };
+  inventory: {
+    slotDiffs: Array<{ invSlot: number; before: ItemStackData | null; after: ItemStackData | null }>;
+    netCounts: Record<string, number>;
+  };
+  window?: {
+    windowId: number;
+    type: string;
+    slotDiffs: Array<{ menuSlot: number; before: ItemStackData | null; after: ItemStackData | null }>;
+    furnace?: WindowState['furnace'];
+  };
+  drops: {
+    spawned: Array<{ id: number; item: string; count: number; pos: Vec3 }>;
+    remainingNearby: Array<{ id: number; item: string; count: number; pos: Vec3; dist: number }>;
+  };
+  entities: {
+    damaged: Array<{ id: number; type: string; hpDelta: number }>;
+    killed: Array<{ id: number; type: string; pos: Vec3 }>;
+  };
+  self: {
+    movedFrom?: Vec3;
+    movedTo?: Vec3;
+    hpDelta: number;
+    foodDelta: number;
+    airTicksDelta: number;
+    heldChanged?: { before: string | null; after: string | null };
+  };
+}
+
+/** L1 (obs/body/watch) result: no report-related fields. */
+export interface ActionResult<T = unknown> {
+  tool: string;
+  effectStatus: EffectStatus;
+  controlStatus: ControlStatus;
+  controlOnly?: boolean;
+  reason?: FailureReason;
+  reasonDetail?: string;
+  evidence?: Evidence[];
+  attribution?: Attribution;
+  data?: T;
+  delta?: WorldDelta;
+  hud: AmbientHud;
+}
+
+/** L2/L3 (act/flow/lib) result: adds report folding and phase info. */
+export interface CompoundActionResult<T = unknown> extends ActionResult<T> {
+  reportMode: ReportMode;
+  escalatedFrom?: 'compact';
+  failedPhase?: string;
+  trace?: StepTraceEntry[];
+}
+
+/**
+ * Compaction keeps net counts and furnaces progress, drops per-cell detail.
+ * Returns a new object; the input is never mutated.
+ */
+export function compactDelta(delta: WorldDelta): WorldDelta {
+  return {
+    span: delta.span,
+    blocks: { changes: [], ...(delta.blocks.truncated ? { truncated: delta.blocks.truncated } : {}) },
+    inventory: { slotDiffs: [], netCounts: delta.inventory.netCounts },
+    ...(delta.window
+      ? {
+          window: {
+            windowId: delta.window.windowId,
+            type: delta.window.type,
+            slotDiffs: [],
+            ...(delta.window.furnace ? { furnace: delta.window.furnace } : {}),
+          },
+        }
+      : {}),
+    drops: delta.drops,
+    entities: delta.entities,
+    self: delta.self,
+  };
+}
