@@ -385,7 +385,7 @@ public final class HttpApi {
             j.addProperty("actor", e.actor());
             arr.add(j);
         }
-        boolean hasMore = !list.isEmpty() && list.get(list.size() - 1).seq() < ObserverMod.events.latestSeq();
+        boolean hasMore = !list.isEmpty() && list.get(list.size() - 1).seq() < ObserverMod.events.latestBlockSeq();
         JsonObject cursor = new JsonObject();
         cursor.addProperty("epoch", ObserverMod.events.epoch());
         cursor.addProperty("seq", list.isEmpty() ? since : list.get(list.size() - 1).seq());

@@ -81,6 +81,23 @@ async function main() {
   const p = bot.entity.position.floored();
   ok(`bot spawned at ${p.x},${p.y},${p.z}`);
 
+  // Regression: non-block frames consume seq, so a gap before the first block change must
+  // not be reported as an expired cursor while nothing has been evicted yet.
+  bot.chat(`/give ${USER} minecraft:stone 1`);
+  await sleep(500);
+  const gap = [p.x - 3, p.y + 2, p.z];
+  // Force a known state first: setblock on an already-stone cell is a no-op and emits nothing.
+  bot.chat(`/setblock ${gap[0]} ${gap[1]} ${gap[2]} minecraft:air`);
+  await sleep(300);
+  bot.chat(`/setblock ${gap[0]} ${gap[1]} ${gap[2]} minecraft:stone`);
+  await sleep(500);
+  const ev = await get(`/events?epoch=${health.event_epoch}&seq=0`);
+  if (ev.reset_required !== false) fail('/events reported reset for a seq gap with no eviction', ev);
+  if (!Array.isArray(ev.events) || ev.events.length === 0) fail('/events returned no block change after the gap', ev);
+  if (!(ev.events[0].seq > 1)) fail('no seq gap before the first block change; regression not exercised', ev.events[0]);
+  if (ev.has_more !== false) fail('/events has_more should ignore non-block seq numbers', ev);
+  ok(`events: gap before first block change (block seq ${ev.events[0].seq}) is not a reset`);
+
   // Clear a box above the feet so the raycast scene is deterministic, then place the slab.
   const [sx, sy, sz] = [p.x + 3, p.y, p.z];
   const [fx, fy, fz] = [p.x + 5, p.y, p.z];

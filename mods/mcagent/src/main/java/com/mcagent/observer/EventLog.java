@@ -28,6 +28,10 @@ public final class EventLog {
     private final Map<String, Pending> pending = new LinkedHashMap<>();
     private long seq = 0L;
     private long epoch = 0L;
+    /** Highest seq evicted from the ring; 0 means nothing was ever dropped. */
+    private long droppedThroughSeq = 0L;
+    /** Last seq assigned to a block change (the global seq also advances on other frames). */
+    private long latestBlockSeq = 0L;
 
     public EventLog(int capacity) {
         this.capacity = Math.max(1, capacity);
@@ -37,6 +41,8 @@ public final class EventLog {
     public synchronized long bumpEpoch() {
         epoch += 1L;
         seq = 0L;
+        droppedThroughSeq = 0L;
+        latestBlockSeq = 0L;
         buf.clear();
         pending.clear();
         return epoch;
@@ -60,10 +66,9 @@ public final class EventLog {
         return seq;
     }
 
-    /** Oldest committed seq still retained; if empty, one past the latest. */
-    public synchronized long earliestSeq() {
-        BlockChange first = buf.peekFirst();
-        return first == null ? seq + 1L : first.seq();
+    /** Last seq assigned to a block change; non-block frames can hold higher numbers. */
+    public synchronized long latestBlockSeq() {
+        return latestBlockSeq;
     }
 
     public synchronized void record(long tick, String dimension, int x, int y, int z,
@@ -93,11 +98,12 @@ public final class EventLog {
         List<BlockChange> out = new ArrayList<>(pending.size());
         for (Pending p : pending.values()) {
             long n = nextSeq();
+            latestBlockSeq = n;
             BlockChange e = new BlockChange(n, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
                     p.before(), p.after(), p.actor());
             buf.addLast(e);
             while (buf.size() > capacity) {
-                buf.removeFirst();
+                droppedThroughSeq = buf.removeFirst().seq();
             }
             out.add(e);
         }
@@ -105,9 +111,13 @@ public final class EventLog {
         return out;
     }
 
-    /** True when a consumer at {@code sinceSeq} can no longer be served continuously. */
+    /**
+     * True only when the ring actually evicted records past {@code sinceSeq}. Comparing
+     * against the oldest retained block seq would misfire now that non-block frames also
+     * consume numbers: gaps are normal, dropped history is not.
+     */
     public synchronized boolean requiresReset(long sinceSeq) {
-        return !buf.isEmpty() && sinceSeq < earliestSeq() - 1L;
+        return sinceSeq < droppedThroughSeq;
     }
 
     public synchronized List<BlockChange> since(long sinceSeq, int max) {
