@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Bounded, read-only ring of committed world events, with per-tick coalescing.
@@ -27,7 +28,11 @@ public final class EventLog {
     private final ArrayDeque<BlockChange> buf = new ArrayDeque<>();
     private final Map<String, Pending> pending = new LinkedHashMap<>();
     private long seq = 0L;
-    private long epoch = 0L;
+    /**
+     * Wall-clock seeded so a fresh JVM never reuses an epoch a client is still holding:
+     * after a restart the cursor must be rejected, not silently trusted.
+     */
+    private long epoch = System.currentTimeMillis();
     /** Highest seq evicted from the ring; 0 means nothing was ever dropped. */
     private long droppedThroughSeq = 0L;
     /** Last seq assigned to a block change (the global seq also advances on other frames). */
@@ -39,7 +44,7 @@ public final class EventLog {
 
     /** Starts a new epoch (server start): clears retained and pending events, resets seq. */
     public synchronized long bumpEpoch() {
-        epoch += 1L;
+        epoch = Math.max(epoch + 1L, System.currentTimeMillis());
         seq = 0L;
         droppedThroughSeq = 0L;
         latestBlockSeq = 0L;
@@ -90,13 +95,22 @@ public final class EventLog {
         pending.put(key, new Pending(tick, dimension, x, y, z, prev.before(), after, mergedActor));
     }
 
-    /** Commits every pending change in insertion order, assigning seq numbers. */
-    public synchronized List<BlockChange> flush() {
+    /**
+     * Commits every pending change in insertion order, assigning seq numbers only to the
+     * changes {@code keep} accepts. Observability is judged on the final state of the tick,
+     * so a transiently exposed cell in a multi-block fill never reaches the history.
+     */
+    public synchronized List<BlockChange> flush(Predicate<BlockChange> keep) {
         if (pending.isEmpty()) {
             return List.of();
         }
         List<BlockChange> out = new ArrayList<>(pending.size());
         for (Pending p : pending.values()) {
+            BlockChange candidate = new BlockChange(0L, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
+                    p.before(), p.after(), p.actor());
+            if (!keep.test(candidate)) {
+                continue;
+            }
             long n = nextSeq();
             latestBlockSeq = n;
             BlockChange e = new BlockChange(n, p.tick(), p.dimension(), p.x(), p.y(), p.z(),

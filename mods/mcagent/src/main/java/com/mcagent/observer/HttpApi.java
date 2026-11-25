@@ -277,8 +277,9 @@ public final class HttpApi {
         out.addProperty("revision", ObserverMod.events.latestSeq());
 
         JsonObject coverage = new JsonObject();
-        boolean loaded = level.isLoaded(new BlockPos(min[0], min[1], min[2]))
-                && level.isLoaded(new BlockPos(max[0], max[1], max[2]));
+        // Never force-load chunks from a read-only observation request. The loaded check also
+        // covers the one-block skirt needed by the exposure test at the box edge.
+        boolean loaded = chunksLoaded(level, min, max);
         coverage.addProperty("loaded", loaded);
         coverage.addProperty("truncated", false);
         JsonArray boxes = new JsonArray();
@@ -293,7 +294,7 @@ public final class HttpApi {
 
         int emitted = 0;
         boolean truncated = false;
-        if (want.contains("blocks")) {
+        if (loaded && want.contains("blocks")) {
             JsonArray blocks = new JsonArray();
             outer:
             for (BlockPos pos : BlockPos.betweenClosed(min[0], min[1], min[2], max[0], max[1], max[2])) {
@@ -323,7 +324,7 @@ public final class HttpApi {
             out.addProperty("block_count", emitted);
         }
 
-        if (want.contains("entities")) {
+        if (loaded && want.contains("entities")) {
             JsonArray ents = new JsonArray();
             AABB aabb = new AABB(min[0], min[1], min[2], max[0] + 1.0, max[1] + 1.0, max[2] + 1.0);
             List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb);
@@ -375,16 +376,7 @@ public final class HttpApi {
         List<EventLog.BlockChange> list = ObserverMod.events.since(since, max);
         JsonArray arr = new JsonArray();
         for (EventLog.BlockChange e : list) {
-            JsonObject j = new JsonObject();
-            j.addProperty("seq", e.seq());
-            j.addProperty("tick", e.tick());
-            j.addProperty("type", "block_changed");
-            j.addProperty("dimension", e.dimension());
-            j.add("pos", JsonViews.vec(e.x(), e.y(), e.z()));
-            j.add("before", JsonViews.spec(e.before(), true));
-            j.add("after", JsonViews.spec(e.after(), true));
-            j.addProperty("actor", e.actor());
-            arr.add(j);
+            arr.add(JsonViews.blockChange(e));
         }
         boolean hasMore = !list.isEmpty() && list.get(list.size() - 1).seq() < ObserverMod.events.latestBlockSeq();
         JsonObject cursor = new JsonObject();
@@ -704,7 +696,7 @@ public final class HttpApi {
         if (requestedEpoch >= 0 && requestedEpoch != epoch) {
             return new StreamHub.ReplayPlan(epoch, latest, "epoch_changed", List.of());
         }
-        if (sinceSeq >= 0 && ObserverMod.events.requiresReset(sinceSeq)) {
+        if (sinceSeq > latest || (sinceSeq >= 0 && ObserverMod.events.requiresReset(sinceSeq))) {
             return new StreamHub.ReplayPlan(epoch, latest, "cursor_expired", List.of());
         }
         if (sinceSeq < 0) {
@@ -716,22 +708,9 @@ public final class HttpApi {
         }
         List<String> frames = new java.util.ArrayList<>(missed.size());
         for (EventLog.BlockChange change : missed) {
-            frames.add(blockChangedFrame(change));
+            frames.add(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
         }
         return new StreamHub.ReplayPlan(epoch, latest, null, frames);
-    }
-
-    /** Canonical block_changed frame; the tick broadcast and reconnect replay share it. */
-    static String blockChangedFrame(EventLog.BlockChange change) {
-        JsonObject frame = new JsonObject();
-        frame.addProperty("seq", change.seq());
-        frame.addProperty("tick", change.tick());
-        frame.addProperty("dimension", change.dimension());
-        frame.add("pos", JsonViews.vec(change.x(), change.y(), change.z()));
-        frame.add("before", JsonViews.spec(change.before(), true));
-        frame.add("after", JsonViews.spec(change.after(), true));
-        frame.addProperty("actor", change.actor());
-        return StreamHub.frame("block_changed", frame.toString());
     }
 
     // ---- helpers ----
@@ -760,6 +739,27 @@ public final class HttpApi {
 
     private static String normalize(String id) {
         return id.contains(":") ? id : "minecraft:" + id;
+    }
+
+    /**
+     * True when every chunk touching the box (plus the one-block exposure skirt) is loaded.
+     * Reads use {@code level.isLoaded}, which never forces chunk generation.
+     */
+    private static boolean chunksLoaded(ServerLevel level, int[] min, int[] max) {
+        int y = Math.max(level.getMinBuildHeight(), Math.min(level.getMaxBuildHeight() - 1, min[1]));
+        int cx0 = (min[0] - 1) >> 4;
+        int cx1 = (max[0] + 1) >> 4;
+        int cz0 = (min[2] - 1) >> 4;
+        int cz1 = (max[2] + 1) >> 4;
+        BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+        for (int cx = cx0; cx <= cx1; cx++) {
+            for (int cz = cz0; cz <= cz1; cz++) {
+                if (!level.isLoaded(probe.set(cx << 4, y, cz << 4))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /** True when the block at pos touches air or a fluid on any face (surface). */

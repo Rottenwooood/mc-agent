@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -100,6 +101,8 @@ public class ObserverMod implements ModInitializer {
             double dx = p.getX() - (pos.getX() + 0.5);
             double dz = p.getZ() - (pos.getZ() + 0.5);
             if (dx * dx + dz * dz <= 48.0 * 48.0) {
+                // §1.1: events are observations too. Observability is checked on the final
+                // tick state in endTick, where a transient fill cannot leak a buried centre.
                 events.record(tick, level.dimension().location().toString(),
                         pos.getX(), pos.getY(), pos.getZ(), before, after, actor);
                 return;
@@ -107,15 +110,41 @@ public class ObserverMod implements ModInitializer {
         }
     }
 
+    private static ServerLevel levelOf(MinecraftServer server, String dimension) {
+        for (ServerLevel level : server.getAllLevels()) {
+            if (level.dimension().location().toString().equals(dimension)) {
+                return level;
+            }
+        }
+        return null;
+    }
+
+    /** True when the cell touches air or a fluid; never loads a neighbouring chunk to decide. */
+    private static boolean observable(ServerLevel level, BlockPos pos) {
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            if (!level.isLoaded(neighbour)) {
+                continue;
+            }
+            BlockState state = level.getBlockState(neighbour);
+            if (state.isAir() || !state.getFluidState().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void endTick(MinecraftServer s) {
         StreamHub h = hub;
         if (h == null) {
             return;
         }
-        List<EventLog.BlockChange> changes = events.flush();
+        List<EventLog.BlockChange> changes = events.flush(change -> {
+            ServerLevel level = levelOf(s, change.dimension());
+            return level != null && observable(level, new BlockPos(change.x(), change.y(), change.z()));
+        });
         for (EventLog.BlockChange change : changes) {
-            String frame = HttpApi.blockChangedFrame(change);
-            h.broadcastRaw(frame);
+            h.broadcastRaw(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
         }
         PlayerDiffTracker t = tracker;
         EntityDiffTracker et = entityTracker;

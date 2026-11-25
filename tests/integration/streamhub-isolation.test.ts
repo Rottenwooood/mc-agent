@@ -57,7 +57,15 @@ public final class StreamHubIsolation {
 
         @Override public void write(int b) throws IOException { waitForever(); }
         @Override public void write(byte[] b, int off, int len) throws IOException { waitForever(); }
-        @Override public void close() { blocked = false; }
+        /** A stopped peer makes even close() block while the response flushes. */
+        @Override public void close() {
+            try {
+                Thread.sleep(120_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            blocked = false;
+        }
     }
 
     static final class CountingStream extends OutputStream {
@@ -73,24 +81,35 @@ public final class StreamHubIsolation {
         StreamHub hub = new StreamHub();
         hub.cursor(1L, 0L);
         BlockingStream blocked = new BlockingStream();
-        StreamHub.Client slow = hub.register(blocked, "bot", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
+        StreamHub.Client slow = hub.register(blocked, "slow", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
         CountingStream fast = new CountingStream();
-        StreamHub.Client healthy = hub.register(fast, "bot", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
+        StreamHub.Client healthy = hub.register(fast, "healthy", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
+
+        // Put the slow writer inside a blocking socket write before the disconnect callback runs.
+        hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":0}\\n\\n");
+        Thread.sleep(200L);
+
+        long closeStart = System.nanoTime();
+        hub.closeFor("slow");
+        long closeMs = (System.nanoTime() - closeStart) / 1_000_000L;
+        if (closeMs > 200L) {
+            System.out.println("FAIL closeFor_blocked_ms=" + closeMs);
+            System.exit(1);
+        }
 
         long start = System.nanoTime();
         for (int i = 1; i <= 40; i++) {
             hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":" + i + "}\\n\\n");
         }
-        while (fast.writes.get() < 40 && (System.nanoTime() - start) / 1_000_000L < 3000L) {
+        while (fast.writes.get() < 41 && (System.nanoTime() - start) / 1_000_000L < 3000L) {
             Thread.sleep(5L);
         }
         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
         hub.unregister(healthy);
-        hub.unregister(slow);
         hub.close();
         blocked.blocked = false;
 
-        if (fast.writes.get() < 40) {
+        if (fast.writes.get() < 41) {
             System.out.println("FAIL healthy_received=" + fast.writes.get() + " while_peer_blocked");
             System.exit(1);
         }
@@ -98,7 +117,7 @@ public final class StreamHubIsolation {
             System.out.println("FAIL healthy_delivery_ms=" + elapsedMs);
             System.exit(1);
         }
-        System.out.println("PASS healthy_received=" + fast.writes.get() + " elapsed_ms=" + elapsedMs);
+        System.out.println("PASS healthy_received=" + fast.writes.get() + " closeFor_ms=" + closeMs + " elapsed_ms=" + elapsedMs);
     }
 }
 `;
@@ -122,6 +141,7 @@ describe('StreamHub slow-subscriber isolation', () => {
 
     const run = spawnSync(java as string, ['-cp', classes, 'StreamHubIsolation'], { encoding: 'utf8', timeout: 20_000 });
     expect(run.status, run.stderr).toBe(0);
-    expect(run.stdout).toContain('PASS healthy_received=40');
+    expect(run.stdout).toContain('PASS healthy_received=41');
+    expect(run.stdout).toMatch(/closeFor_ms=[0-9]{1,3}/);
   });
 });

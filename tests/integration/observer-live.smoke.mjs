@@ -157,10 +157,14 @@ async function main() {
   // Hard invariant (spec §1.1): the authoritative observer never reveals buried blocks,
   // even when `exposed_only` is omitted or `block_ids` is supplied as an x-ray attempt.
   const [ex, ey, ez] = [p.x + 12, p.y + 5, p.z + 6];
-  bot.chat(`/fill ${ex - 1} ${ey} ${ez - 1} ${ex + 3} ${ey + 3} ${ez + 3} minecraft:air`);
-  await sleep(300);
+  bot.chat(`/fill ${ex - 1} ${ey - 2} ${ez - 1} ${ex + 3} ${ey + 3} ${ez + 3} minecraft:air`);
+  await sleep(500);
+  // Take the cursor after clearing, so only the cube fill is under test (the clear of a
+  // previous run's cube is itself a legitimate surface change).
+  const beforeFill = await get(`/events?epoch=${health.event_epoch}&seq=0&max=2048`);
+  const fillCursor = beforeFill.cursor.seq;
   bot.chat(`/fill ${ex} ${ey} ${ez} ${ex + 2} ${ey + 2} ${ez + 2} minecraft:stone`);
-  await sleep(400);
+  await sleep(500);
   const center = [ex + 1, ey + 1, ez + 1];
   const buried = await post('/snapshot', {
     player: USER,
@@ -185,7 +189,23 @@ async function main() {
   if (leakedCenter) fail('snapshot leaked the buried cube centre', leakedCenter);
   if (shell.length !== 26) fail(`expected 26 exposed cells of a 3x3x3 shell, got ${shell.length}`, shell.length);
   if (!shell.every((b) => b.exposed === true)) fail('snapshot returned a cell without exposed=true', shell.find((b) => b.exposed !== true));
-  ok('snapshot: buried centre hidden (default and block_ids); 26 exposed shell cells');
+  // The event stream is an observation too: the buried centre's coordinates must not leak.
+  const fillEvents = await get(`/events?epoch=${health.event_epoch}&seq=${fillCursor}&max=2048`);
+  const atCenter = (e) => e.pos?.[0] === center[0] && e.pos?.[1] === center[1] && e.pos?.[2] === center[2];
+  if ((fillEvents.events ?? []).some(atCenter)) fail('event log leaked the buried cube centre', fillEvents.events.find(atCenter));
+  if (!(fillEvents.events ?? []).some((e) => e.pos?.[0] >= ex && e.pos?.[0] <= ex + 2 && e.pos?.[1] >= ey && e.pos?.[2] >= ez && e.pos?.[2] <= ez + 2)) {
+    fail('event log omitted the exposed shell changes; leak assertion would be vacuous');
+  }
+  // A far-away box must report unloaded coverage instead of forcing chunk generation.
+  const farMin = [p.x + 20000, p.y, p.z + 20000];
+  const farBox = await post('/snapshot', {
+    player: USER,
+    scope: { kind: 'box', min: farMin, max: [farMin[0] + 2, farMin[1] + 2, farMin[2] + 2] },
+    want: ['self', 'blocks'],
+  });
+  if (farBox.coverage?.loaded !== false) fail('far unloaded box reported coverage.loaded != false', farBox.coverage);
+  if ((farBox.blocks ?? []).length !== 0) fail('far unloaded box returned blocks', farBox.blocks?.length);
+  ok('snapshot: buried centre hidden (default and block_ids); shell events only; unloaded box not scanned');
 
   // Subscribe once; every frame below is asserted against this stream.
   const ac = new AbortController();

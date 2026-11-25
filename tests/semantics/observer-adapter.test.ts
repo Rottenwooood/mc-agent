@@ -169,6 +169,8 @@ async function takeStream(port: ObserverWorldPort, limit: number, signal: AbortS
   return frames;
 }
 
+const boundary = (epoch: number, seq: number, reason: string) => ({ kind: 'stream_reset', epoch, seq, reason });
+
 describe('ObserverWorldPort wire conversion', () => {
   it('sends snake_case requests and converts a full snapshot to camelCase', async () => {
     const fake = await fakeObserver((_req, res) => json(res, wireSnapshot()));
@@ -430,11 +432,13 @@ describe('ObserverWorldPort stream recovery', () => {
     const controller = new AbortController();
     try {
       const port = new ObserverWorldPort({ config: { baseUrl: fake.url, timeoutMs: 2000 } });
-      const frames = await takeStream(port, 5, controller.signal);
+      const frames = await takeStream(port, 7, controller.signal);
       controller.abort();
 
       const seqs = frames.filter((f) => f.kind === 'block_changed' || f.kind === 'inventory_changed').map((f) => (f as { seq: number }).seq);
       expect(seqs).toEqual([6, 7, 8]);
+      expect(frames[0]).toEqual(boundary(1, 5, 'connected'));
+      expect(frames[4]).toEqual(boundary(1, 7, 'reconnected'));
       expect(frames.at(-1)).toEqual({ kind: 'stream_reset', epoch: 2, seq: 0, reason: 'epoch_changed' });
       expect(streamCalls).toBe(2);
       expect(fake.seen.filter((s) => s.url?.startsWith('/stream')).map((s) => s.url)).toEqual([
@@ -516,6 +520,157 @@ describe('ObserverWorldPort stream recovery', () => {
       // Interleaving rule: only frames newer than the snapshot tick extend the snapshot.
       const newer = frames.filter((f) => f.kind !== 'self_tick' && f.kind !== 'stream_reset' && f.tick > snap.serverTick);
       expect(newer).toEqual([]);
+    } finally {
+      controller.abort();
+      await fake.close();
+    }
+  });
+
+  it('recovers an inventory-only loss through the resync boundary while live frames keep arriving', async () => {
+    let streamCalls = 0;
+    const fake = await fakeObserver((req, res) => {
+      if (req.url?.startsWith('/snapshot')) {
+        json(res, {
+          ok: true,
+          snapshot_seq: 99,
+          server_tick: 500,
+          dimension: 'minecraft:overworld',
+          revision: 90,
+          coverage: { loaded: true, truncated: false, boxes: [[1, 64, 2], [1, 64, 2]] },
+          self: wireSelf(),
+          // The inventory changed only while the client was away: no diff frame exists.
+          inventory: [{ inv_slot: 0, item: 'minecraft:stone', count: 4 }],
+          window: { window_id: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+        });
+        return;
+      }
+      if (req.url?.startsWith('/stream')) {
+        streamCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (streamCalls === 1) {
+          sse(res, 'self_tick', { tick: 10, dimension: 'minecraft:overworld', self: wireSelf() });
+          res.end(); // drop the connection; the inventory then changes with no diff frame
+          return;
+        }
+        sse(res, 'self_tick', { tick: 499, dimension: 'minecraft:overworld', self: wireSelf() });
+        sse(res, 'self_tick', { tick: 500, dimension: 'minecraft:overworld', self: wireSelf() });
+        sse(res, 'self_tick', { tick: 501, dimension: 'minecraft:overworld', self: wireSelf() });
+        return; // keep the live stream open
+      }
+      res.writeHead(404).end();
+    });
+    const controller = new AbortController();
+    try {
+      const port = new ObserverWorldPort({ config: { baseUrl: fake.url, timeoutMs: 2000 } });
+      const iterator = port.stream({ epoch: 1, seq: 50 }, controller.signal)[Symbol.asyncIterator]();
+
+      expect((await iterator.next()).value).toEqual(boundary(1, 50, 'connected'));
+      expect((await iterator.next()).value).toMatchObject({ kind: 'self_tick', tick: 10 });
+      expect((await iterator.next()).value).toEqual(boundary(1, 50, 'reconnected'));
+
+      // The consumer snapshots at the boundary; live frames are buffered by the socket meanwhile.
+      const snapFact = await port.snapshot({
+        scope: { kind: 'egocentric', radius: 0 },
+        want: ['self', 'inventory', 'window'],
+      });
+      expect(isUnknown(snapFact)).toBe(false);
+      if (isUnknown(snapFact)) return;
+      const snapshotTick = snapFact.value.serverTick;
+
+      const applied: StreamFrame[] = [];
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) break;
+        expect(next.value.kind).toBe('self_tick');
+        if (next.value.kind === 'self_tick' && next.value.tick > snapshotTick) {
+          applied.push(next.value);
+          break;
+        }
+      }
+      controller.abort();
+
+      // The inventory is complete even though no inventory_changed frame ever arrived…
+      expect(snapFact.value.inventory).toEqual([{ invSlot: 0, item: 'minecraft:stone', count: 4 }]);
+      expect(snapFact.value.window?.windowId).toBe(0);
+      // …and only frames newer than the snapshot tick are applied.
+      expect(applied).toEqual([{ kind: 'self_tick', tick: 501, dimension: 'minecraft:overworld', self: expect.anything() }]);
+    } finally {
+      controller.abort();
+      await fake.close();
+    }
+  });
+
+  it('accepts new events after a server restart because the epoch reset moves the cursor back', async () => {
+    let streamCalls = 0;
+    const fake = await fakeObserver((req, res) => {
+      if (!req.url?.startsWith('/stream')) {
+        res.writeHead(404).end();
+        return;
+      }
+      streamCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      // A fresh JVM seeded a new wall-clock epoch and restarted seq at 1.
+      sse(res, 'stream_reset', { epoch: 1_700_000_000_000, seq: 0, reason: 'epoch_changed' });
+      sse(res, 'block_changed', {
+        seq: 1,
+        tick: 1,
+        dimension: 'minecraft:overworld',
+        pos: [0, 64, 0],
+        before: { id: 'minecraft:stone' },
+        after: { id: 'minecraft:air' },
+        actor: 'Agent',
+      });
+      res.end();
+    });
+    const controller = new AbortController();
+    try {
+      const port = new ObserverWorldPort({ config: { baseUrl: fake.url, timeoutMs: 2000 } });
+      const frames = await takeStream(port, 3, controller.signal);
+      controller.abort();
+      expect(frames[0]).toEqual(boundary(1, 5, 'connected'));
+      expect(frames[1]).toEqual({ kind: 'stream_reset', epoch: 1_700_000_000_000, seq: 0, reason: 'epoch_changed' });
+      // seq=1 would have been discarded by the old cursor (seq=5); the reset must re-base it.
+      expect(frames[2]).toMatchObject({ kind: 'block_changed', seq: 1 });
+      expect(fake.seen.filter((s) => s.url?.startsWith('/stream')).map((s) => s.url)).toEqual(['/stream?epoch=1&seq=5']);
+    } finally {
+      controller.abort();
+      await fake.close();
+    }
+  });
+
+  it('reconnects when an established stream sends no bytes for the idle timeout', async () => {
+    let streamCalls = 0;
+    const fake = await fakeObserver((req, res) => {
+      if (!req.url?.startsWith('/stream')) {
+        res.writeHead(404).end();
+        return;
+      }
+      streamCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.flushHeaders();
+      if (streamCalls === 1) return; // headers only, then silence: a half-open socket
+      sse(res, 'self_tick', { tick: 7, dimension: 'minecraft:overworld', self: wireSelf() });
+    });
+    const controller = new AbortController();
+    try {
+      const port = new ObserverWorldPort({
+        config: { baseUrl: fake.url, timeoutMs: 2000 },
+        streamIdleTimeoutMs: 150,
+      });
+      const frames: StreamFrame[] = [];
+      for await (const frame of port.stream({ epoch: 1, seq: 5 }, controller.signal)) {
+        frames.push(frame);
+        if (frame.kind === 'self_tick') break;
+      }
+      controller.abort();
+      expect(streamCalls).toBeGreaterThanOrEqual(2);
+      expect(frames[0]).toEqual(boundary(1, 5, 'connected'));
+      expect(frames[1]).toEqual(boundary(1, 5, 'reconnected'));
+      expect(frames[2]).toMatchObject({ kind: 'self_tick', tick: 7 });
+      expect(fake.seen.filter((s) => s.url?.startsWith('/stream')).map((s) => s.url)).toEqual([
+        '/stream?epoch=1&seq=5',
+        '/stream?epoch=1&seq=5',
+      ]);
     } finally {
       controller.abort();
       await fake.close();

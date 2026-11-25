@@ -48,6 +48,20 @@ public final class JsonViews {
 
     // ---- blocks ----
 
+    /** Wire projection of one committed block change (event log and SSE share it). */
+    public static JsonObject blockChange(EventLog.BlockChange change) {
+        JsonObject o = new JsonObject();
+        o.addProperty("seq", change.seq());
+        o.addProperty("tick", change.tick());
+        o.addProperty("type", "block_changed");
+        o.addProperty("dimension", change.dimension());
+        o.add("pos", vec(change.x(), change.y(), change.z()));
+        o.add("before", spec(change.before(), true));
+        o.add("after", spec(change.after(), true));
+        o.addProperty("actor", change.actor());
+        return o;
+    }
+
     public static JsonObject spec(BlockState state, boolean includeProps) {
         JsonObject o = new JsonObject();
         o.addProperty("id", blockId(state));

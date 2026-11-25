@@ -5,6 +5,7 @@
 //   - snake_case wire parsing → @mc-agent/schema camelCase models (convert.ts);
 //   - SSE reconnection with the (epoch, seq) cursor, so a dropped connection resumes the
 //     server-replayed gap instead of silently forgetting block changes;
+//   - a resync boundary on every successful attach, plus idle-read timeout reconnects;
 //   - stream_reset propagation; the consumer decides how to re-synchronise its store.
 
 import { SseDecoder, getJson, observerConfigFromEnv, postJson, type ObserverConfig } from '@mc-agent/foundation';
@@ -40,6 +41,11 @@ export interface ObserverWorldPortOptions {
   config?: ObserverConfig;
   /** Bot name when several players share the server; omitted = the first online player. */
   player?: string;
+  /**
+   * Reconnect when no SSE byte arrives for this long. The server pings every 15 s, so the
+   * default is deliberately above that; a hung half-open socket must not stall consumers.
+   */
+  streamIdleTimeoutMs?: number;
 }
 
 function reasonOf(e: unknown): string {
@@ -62,6 +68,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class ObserverWorldPort implements WorldPort {
   private readonly cfg: ObserverConfig;
   private readonly player: string | undefined;
+  private readonly streamIdleTimeoutMs: number;
   private lastCursor: EventCursor | undefined;
   /** Last server tick observed through health/snapshot/stream; stamps request/response facts. */
   private lastTick = 0;
@@ -69,6 +76,7 @@ export class ObserverWorldPort implements WorldPort {
   constructor(opts: ObserverWorldPortOptions = {}) {
     this.cfg = opts.config ?? observerConfigFromEnv();
     this.player = opts.player;
+    this.streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? 45_000;
   }
 
   private httpOpts(): { timeoutMs: number; token?: string } {
@@ -169,6 +177,7 @@ export class ObserverWorldPort implements WorldPort {
     if (current) this.lastCursor = current;
 
     let backoff = RECONNECT_MIN_MS;
+    let connections = 0;
     while (!signal?.aborted) {
       let sawFrame = false;
       const controller = new AbortController();
@@ -189,9 +198,27 @@ export class ObserverWorldPort implements WorldPort {
         const reader = res.body.getReader();
         const text = new TextDecoder();
         const decoder = new SseDecoder();
+        // Undici does not reliably reject a body read when its signal aborts, so the idle
+        // guard races the read itself; the finally below then cancels the pending read.
+        const readChunk = async () => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const idle = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('stream idle timeout')), this.streamIdleTimeoutMs);
+          });
+          try {
+            return await Promise.race([reader.read(), idle]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
         try {
+          // Unified recovery path (spec §5.1): every successful attach starts with a resync
+          // boundary, so the consumer snapshots inventory/window/entities and buffers live
+          // frames until that snapshot's serverTick. Block replay follows this boundary.
+          connections += 1;
+          yield { kind: 'stream_reset', epoch: current?.epoch ?? 0, seq: current?.seq ?? 0, reason: connections === 1 ? 'connected' : 'reconnected' };
           while (!signal?.aborted) {
-            const { value, done } = await reader.read();
+            const { value, done } = await readChunk();
             if (done) break;
             for (const event of decoder.push(text.decode(value, { stream: true }))) {
               if (!event.data) continue;
@@ -221,6 +248,7 @@ export class ObserverWorldPort implements WorldPort {
           }
         } finally {
           await reader.cancel().catch(() => {});
+          controller.abort();
         }
       } catch {
         if (signal?.aborted) return;

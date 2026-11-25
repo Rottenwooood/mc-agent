@@ -8,6 +8,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * SSE fan-out with one bounded queue and one writer thread per connection.
@@ -23,6 +26,16 @@ public final class StreamHub {
 
     public static final int MAX_QUEUE = 512;
     private static final long PING_MS = 15_000L;
+    /**
+     * Closing a chunked response may still write and flush. A player-disconnect callback
+     * runs on the server thread, so socket teardown must never happen there: it is handed
+     * to daemon threads that may block for as long as the peer's receive window allows.
+     */
+    private static final ExecutorService CLOSER = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "mcagent-sse-closer");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /** What a newly registered connection should receive before live frames. */
     public record ReplayPlan(long epoch, long seq, String resetReason, List<String> frames) {}
@@ -40,6 +53,7 @@ public final class StreamHub {
         private final ArrayDeque<String> queue = new ArrayDeque<>();
         private final CountDownLatch closed = new CountDownLatch(1);
         private final Thread writer;
+        private final AtomicBoolean outClosed = new AtomicBoolean();
         private boolean dead;
         private long lastWrite = System.currentTimeMillis();
 
@@ -122,15 +136,23 @@ public final class StreamHub {
                 notifyAll();
             }
             closed.countDown();
+            closeOutputAsync();
+        }
+
+        /** Idempotent, non-blocking: the actual close may stall on a stopped peer. */
+        private void closeOutputAsync() {
+            if (!outClosed.compareAndSet(false, true)) return;
+            CLOSER.execute(() -> {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                    // peer already gone
+                }
+            });
         }
 
         private void close() {
             markDead();
-            try {
-                out.close();
-            } catch (IOException ignored) {
-                // peer already gone
-            }
         }
 
         /** Blocks the HTTP handler thread until the peer goes away. */
