@@ -106,7 +106,7 @@ mc-agent/
 4. **合法窗口观测（严守非作弊）**：服务端读取 `player.containerMenu`——仅返回玩家**当前已打开窗口**（`containerId == 0` 为玩家背包；`> 0` 为箱子/工作台/熔炉/附魔台/铁砧/村民交易），包含每个槽位的 `menu_slot`、`section`、`inv_index`、光标物品 `carried`，以及窗口可见属性（熔炉 `lit_time`, `lit_duration`, `cooking_progress`, `cooking_total_time`；附魔台 `costs[3], clues[3], levels[3]`；村民 `offers[]`）。未打开的方块容器**绝不提供读取接口**。熔炉那四个原始值在私有 `ContainerData` 里，公开的 `getBurnProgress()` / `getLitProgress()` / `isLit()` 给不出 tick，需一个 `@Accessor("data")` 的只读 mixin 读 `0..3`。
 5. **全量块变更捕获与 Mixin 并发修复**：
 * 删除 `BlockItemPlaceMixin` 中有重入隐患的实例字段 `mcagent$before`，改用 `ThreadLocal<ArrayDeque<BlockState>>` 栈记录玩家放置归因。
-* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），全部写入 `EventLog` 并实时推送 SSE！归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同维度同坐标的多次变更合并为一条（取最终 `after`），防止爆炸/水流冲爆 4096 环形缓冲。
+* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），全部写入 `EventLog` 并实时推送 SSE！归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同维度同坐标的多次变更合并为一条（保留本 tick **首次** `before` 与**最终** `after`；`before == after` 直接丢弃），防止爆炸/水流冲爆 4096 环形缓冲。
 6. **背包与窗口事件的产出**：服务端每 tick 对每个在线玩家的 `Inventory` 与 `player.containerMenu.slots` 做缓存快照对比，槽位或 `carried` 变化即产出 `inventory_changed` / `window_changed` 帧（含 `windowId`、`type`、变化的 `menuSlot` 与前后物品）。这是 `body.window.*` 的权威确认来源，不依赖 S2C 回包。
 
 
@@ -117,10 +117,10 @@ mc-agent/
 | --- | --- | --- |
 | `/health` | `GET` | `{ ok, server_tick, mc, mod_version, event_epoch, event_seq }` |
 | `/tags` | `GET` | 官方 `blocks` / `entities` / `items` 标签表（启动后不变，客户端缓存） |
-| `/snapshot` | `POST` | 单 tick 原子局部快照。`dimension?` 缺省为玩家当前维度；`want` 支持：`self`, `blocks`, `entities`, `inventory`, `window`；`include_props` 默认 `false`，决定 `blocks` 是否附带 `props`。`self` 增加 `vel`, `air`, `max_air`, `light`, `biome`, `attack_cooldown`, `window_id`, `window_type`, `effects[]`, `main_hand`, `off_hand` |
+| `/snapshot` | `POST` | 单 tick 原子局部快照。`dimension?` 缺省为玩家当前维度；`want` 支持：`self`, `blocks`, `entities`, `inventory`, `window`；`include_props` 默认 `false`，决定 `blocks` 是否附带 `props`。`self` 增加 `vel`, `air`, `max_air`, `feet_cell`, `eye_height`, `max_hp`, `facing`, `block_light`, `sky_light`, `light`, `in_lava`, `in_water`, `day_time`, `weather`, `biome`, `attack_cooldown`, `window_id`, `window_type`, `effects[]`, `main_hand`, `off_hand` |
 | `/events` | `GET` | 游标拉取 `?epoch=E&seq=S&max=N`（断线补齐用）；每条事件带 `dimension` |
 | `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：`self_tick` 每 tick（20Hz）推送，`block_changed` / `entity_delta` / `inventory_changed` / `window_changed` 有变更即推；变更帧带 `dimension` 与 `(epoch, seq)`（`inventory_changed` / `window_changed` 不含 `dimension`）。独立写线程 + 每连接有界队列，慢连接丢帧并置 `reset_required`，不得占用 `HttpApi` 的请求线程池；支撑 TS 侧实时 `SurfaceShell` 与 `≤150ms`（3 tick）Guard 抢占 |
-| `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
+| `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；方块命中后把射线终点截到 `BlockHitResult`，再调 `ProjectileUtil.getEntityHitResult(player, from, clippedTo, aabb, filter, distSqr)` 取视线内最近实体（`level.clip` 本身只返回方块）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
 | `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表 |
 
 ---
@@ -144,7 +144,8 @@ export interface Box { min: Vec3; max: Vec3; }
 
 export interface BlockSpec {
   id: string;                       // 完整注册名，如 "minecraft:oak_stairs"
-  props?: Record<string, string>;   // 可选状态属性，如 { facing: "north", half: "bottom" }
+  props?: Record<string, string>;   // 可选状态属性，如 { facing: "north", type: "bottom" }
+  fluid?: { amount: number; falling: boolean; source: boolean }; // 仅流体格（含含水方块）；流向只看它
 }
 
 export interface ItemMeta {
@@ -414,11 +415,15 @@ export type Expr =
   | { op: 'grid2d_expand'; origin: Expr; facing: Expr; pattern: Expr; order?: 'numeric' | 'row_major' }
   | { query: QuerySpec };                   // 纯只读世界查询，支持三值逻辑
 
-// pos = 脚底精确浮点坐标；feet_cell = 整数格；air_ticks / air_pct 对应 SelfState
+对象字面量有两种等价写法：显式 `{ object: { ... } }`，或在**不含保留键** `var` / `op` / `query` / `array` / `object` 时直接写裸对象。JSON/YAML 允许裸对象；`Expr` 的类型只描述**规范化后**的形状——求值器与静态校验在进入 `Expr` 前把裸对象改写为 `{ object: ... }`（逐键递归），代码里手工构造 IR 时仍写显式形式。§8.2 的示例用裸对象；保留键与非保留键混用直接拒绝。
+
+// pos = 脚底精确浮点坐标；feet_cell = 整数格；air_ticks / air_pct 对应 SelfState；time_of_day 是 dayTime 的 'day'/'night' 派生串
 export type SelfField =
   | 'pos' | 'feet_cell' | 'hp' | 'food' | 'air_ticks' | 'air_pct' | 'on_ground' | 'attack_cooldown'
   | 'window_id' | 'held_item' | 'held_durability_left'
-  | 'tick' | 'yaw' | 'pitch' | 'facing';
+  | 'tick' | 'yaw' | 'pitch' | 'facing'
+  | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
+  | 'dimension' | 'weather' | 'time_of_day';
 
 export type QuerySpec =
   | { kind: 'self'; field: SelfField }
@@ -453,7 +458,7 @@ export type Stmt =
   | { op: 'loop'; maxIters: Expr; until?: Expr; body: Stmt[] }
   | { op: 'branch'; cond: Expr; then: Stmt[]; else?: Stmt[]; onUnknown?: 'abort' | 'skip' | 'else' | Stmt[] }  // 默认 abort
   | { op: 'assert'; predicate: Expr; message?: string; retries?: number; onFail?: 'abort' | 'recover'; recover?: Stmt[] }  // 默认 retries 0 / abort；recover 为空时静态校验拒绝
-  | { op: 'guard'; invariants: GuardSpec[]; body: Stmt[]; onTrip?: Stmt[] }
+  | { op: 'guard'; invariants: GuardSpec[]; extraInvariants?: Expr; body: Stmt[]; onTrip?: Stmt[] }
   | { op: 'try'; body: Stmt[]; catch?: Stmt[]; finally?: Stmt[] };
 
 export interface FlowProgram {
@@ -471,6 +476,7 @@ export interface FlowBudget {
   maxTicks?: number;            // 默认 6000
   maxWallMs?: number;           // 默认 180000
 }
+// 硬上限 10000 步 / 24000 tick / 600000 ms（ResidentConfig.flowHardLimit）；调用方可在硬上限内调大。
 
 /** 四种单元格构造器（object_cells / area_cells / grid2d_expand / grid3d_expand）的统一输出元素。 */
 export interface Cell {
@@ -531,7 +537,7 @@ export interface RecipeEntry {
   requiresTable: boolean;
   width?: number;
   height?: number;
-  /** 每个槽位可用的替代物品（tag 已由服务端展开） */
+  /** 每个槽位可用的替代物品（tag 已由服务端展开）；`slot` = row * width + col，范围 0..width*height-1 */
   ingredients: Array<{ slot?: number; items: string[]; count: number }>;
   cookingTicks?: number;
 }
@@ -581,6 +587,9 @@ export interface SelfState {
   facing: CardinalDir;    // 由 yaw 四象限映射，与 basis() 一一对应
   dimension: string;
   biome: string;
+  /** 服务器 day time（0..23999 tick）；time_of_day 与 HUD 由它派生。 */
+  dayTime: number;
+  weather: 'clear' | 'rain' | 'thunder';
   hp: number;
   maxHp: number;
   food: number;
@@ -650,12 +659,12 @@ export type WatchSpec =
 
 /** L3 参数的闭合 Schema：静态校验、运行时入参校验、MCP inputSchema 三者共用。 */
 export type ParamSchema =
-  | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean }
-  | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean }
-  | { kind: 'boolean'; description?: string; default?: boolean; required?: boolean }
-  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean }
-  | { kind: 'array'; items: ParamSchema; maxItems?: number; description?: string; default?: unknown[]; required?: boolean }
-  | { kind: 'object'; properties: Record<string, ParamSchema>; description?: string; default?: Record<string, unknown>; required?: boolean };
+  | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean; nullable?: boolean }
+  | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean; nullable?: boolean }
+  | { kind: 'boolean'; description?: string; default?: boolean; required?: boolean; nullable?: boolean }
+  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean; nullable?: boolean }
+  | { kind: 'array'; items: ParamSchema; maxItems?: number; description?: string; default?: unknown[]; required?: boolean; nullable?: boolean }
+  | { kind: 'object'; properties: Record<string, ParamSchema>; description?: string; default?: Record<string, unknown>; required?: boolean; nullable?: boolean };
 
 // ---- B11 失败原因闭集 ----
 export type FailureReason =
@@ -671,7 +680,7 @@ export type FailureReason =
 2. **`match_block(actual, expect)`**：规范化 `minecraft:` 前缀后 `actual.id === expect.id`；`expect.props` 缺省或为空对象时匹配任意状态；非空时做**严格字符串子集匹配**（`Object.entries(expect.props).every(([k, v]) => actual.props?.[k] === String(v))`），不作隐式数值转换。
 3. **`act.block.mine` 与 `act.block.place` 的参数统一为 `target: Target`**；`place` 自行把 `target` 解析成具体 `Vec3`，因此 `{ kind: 'cell', pos: { var: cell.pos } }` 两处通用。`cell` 的 `pos` 允许浮点，解析时统一 `floor` 成整数格，并在回报的 `data.resolvedPos` 里给出实际格。
 4. **`QuerySpec` 的未知传播**：所有查询返回 `T | Unknown`。`WorldStore` 未就绪、连续 >10 tick 无 `self_tick`、坐标未加载或超出当前维度壳、`handle` 过期，任一成立即 `Unknown`；`Expr` 算子遇 `Unknown` 一律传播，仅 Kleene `and`/`or` 短路与 `coalesce` 例外。
-5. **参数 Schema 的单一展开器**：`packages/mcp` 的纯函数 `paramSchemaToJsonSchema(p): JsonSchema` 是唯一展开器（`vec3 → {type:'array',items:{type:'number'},minItems:3,maxItems:3}`、`cardinal_dir → {type:'string',enum:[north,south,east,west]}`、`block_spec → {type:'object',properties:{id:String,props:Object}}`、`target`/`guard_spec` 同理展开），静态校验、运行时入参校验、MCP `inputSchema` 三处都调它，不得各写一套。
+5. **参数 Schema 的单一展开器**：`packages/mcp` 的纯函数 `paramSchemaToJsonSchema(p): JsonSchema` 是唯一展开器（`vec3 → {type:'array',items:{type:'number'},minItems:3,maxItems:3}`、`cardinal_dir → {type:'string',enum:[north,south,east,west]}`、`block_spec → {type:'object',properties:{id:String,props:Object}}`、`target`/`guard_spec` 同理展开，`nullable: true` 展开为 `{ anyOf: [inner, { type: 'null' }] }`），静态校验、运行时入参校验、MCP `inputSchema` 三处都调它，不得各写一套。
 6. **回执码到失败原因的映射**：`Receipt.code` 是驱动回执，`FailureReason` 是回报原因，映射固定为 `blocked_by → blocked_by_obstacle`、`busy → precondition_failed`、`invalid_window → precondition_failed`、`error → backend_error`，其余同名直通。
 
 ---
@@ -835,7 +844,7 @@ export class BodyLease {
 
 
 2. **`GuardEngine`（嵌套作用域 + 实时抢占）**：
-* 维护一个 `GuardScope[]` 栈：栈底为**内核级安全底线**，与 `GuardSpec` 同一安全极性（`true` = 安全），默认 `self.hp > 4`、`!self.inLava`、`self.airPct > 20`，阈值只从 `ResidentConfig` 读一份；Flow 的 `guard` 只能在该基线上收紧，不能放宽。
+* 维护一个 `GuardScope[]` 栈：栈底为**内核级安全底线**，与 `GuardSpec` 同一安全极性（`true` = 安全），默认 `self.hp > 4`、`!self.in_lava`、`self.air_pct > 20`，阈值只从 `ResidentConfig` 读一份；Flow 的 `guard` 只能在该基线上收紧，不能放宽。
 * 求值只由 `EventBus` 驱动（`self_tick` 20Hz + 即时 `block_changed`/`entity_delta`），不设独立轮询定时器；`GuardSpec` 不再有 `pollMs`。
 * 一旦任一活跃 `GuardSpec` 求值为 `false`，走 `bodyLease.preempt(1, 'guard_tripped')` 并 abort 当前任务，不等动作自然返回。`unknown` 默认按 `'trip'` 处理，但连续 3 tick 仍 `unknown` 才真正抢占；只有显式 `onUnknown:'ignore'` 的局部非致命守卫跳过。
 
@@ -892,16 +901,16 @@ export class ProgressWatchdog {
 | `obs.recipes` | `{ item, includeSmelting?: boolean }` | 返回权威配方并自动对照背包计算 `missing` |
 | `obs.memory` | `{ query?, kind?, radius?, includeStale? }` | 读取 `DiscoveryGraph`（明确标 `source: 'memory'`） |
 | `body.motion.aim` | `{ target: Vec3 | { yaw, pitch } | Target }` | `controlOnly: true` |
-| `body.motion.steer` | `{ controls: ControlFlags, ticks?: number, until?: Expr }` | 底层 20Hz 输入驱动；`until` 由内核监听 `EventBus` 命中即 `stop()`；跑酷/搭桥基石 |
+| `body.motion.steer` | `{ controls: ControlFlags, ticks?: number, until?: Expr }` | `ticks` 默认 100（5 秒）防无限运行；底层 20Hz 输入驱动；`until` 由内核监听 `EventBus` 命中即 `stop()`；跑酷/搭桥基石 |
 | `body.motion.walk` | `{ target: Target, range?: number }` | 纯步行（调 `BodyPort.motion.walk`，严禁改地形）+ `ProgressWatchdog` |
-| `body.motion.track` | `{ entityId: number, ticks?: number, until?: Expr }` | 20Hz 闭环锁头跟踪实体；受 `GuardEngine` 与 `AbortSignal` 实时抢占 |
+| `body.motion.track` | `{ entityId: number, ticks?: number, until?: Expr }` | `ticks` 默认 100；20Hz 闭环锁头跟踪实体；受 `GuardEngine` 与 `AbortSignal` 实时抢占 |
 | `body.motion.stop` | `{}` | 立即调用 `BodyPort.motion.stop()` |
 | `body.hand.select` | `{ slot: 0..8 }` | 切换快捷栏 |
 | `body.hand.mine` | `{ pos: Vec3, face?: Face }` | 内核先调 `WorldStore.raycast()` 确认合法 LOS 与最佳暴露面，再调 `BodyPort.hand.mine`；**禁穿墙、禁自动挖挡路块**；权威校验 `block@pos == air` |
 | `body.hand.use_block` | `{ pos: Vec3, face?: Face, hitUv?: [number, number], hand?: Hand, sneak?: boolean }` | 精细右键方块（半砖上下、楼梯朝向、潜行贴箱放块、开窗、去皮、锄地、骨粉、倒水） |
 | `body.hand.use_entity` | `{ entityId: number, hand?: Hand, sneak?: boolean }` | 右键实体（喂食、剪毛、挤奶、骑乘、开交易） |
 | `body.hand.attack` | `{ entityId: number }` | 单次挥击（先 `aim` 到实体中心） |
-| `body.hand.hold` | `{ hand?: Hand, ticks?: number, until?: Expr }` | 按住使用（吃/喝/拉弓/举盾），`until` 满足或 `ticks` 到即松手 |
+| `body.hand.hold` | `{ hand?: Hand, ticks?: number, until?: Expr }` | `ticks` 默认 100；按住使用（吃/喝/拉弓/举盾），`until` 满足或 `ticks` 到即松手 |
 | `body.window.click` | `{ menuSlot: number, mode: ClickMode, hotbar?: number }` | 原版协议单次槽位点击（7 种原生模式）；普通槽位等 1 tick，结果槽等更新或超时；权威校验读服务端窗口事件 |
 | `body.window.button` | `{ buttonId: number }` | 点击窗口按钮（附魔/切石/织布） |
 | `body.window.rename` | `{ text: string }` | 铁砧重命名 |
@@ -948,6 +957,8 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
       effectStatus: raw.effectStatus,
       controlStatus: raw.controlStatus,
       reportMode: 'compact',
+      evidence: raw.evidence,
+      attribution: raw.attribution,
       data: raw.data,
       delta: raw.delta ? compactDelta(raw.delta) : undefined, // 仅留 netCounts / 汇总计数，剥离逐格明细
       hud: raw.hud,
@@ -960,6 +971,8 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
     controlStatus: raw.controlStatus,
     reason: raw.reason,
     reasonDetail: raw.reasonDetail,
+    evidence: raw.evidence,
+    attribution: raw.attribution,
     failedPhase: raw.failedPhase,
     reportMode: 'detail',
     ...(requestedMode === 'compact' ? { escalatedFrom: 'compact' as const } : {}),
@@ -981,7 +994,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 2. **`act.inv.equip`** `{ item: string | TagSelector, dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet', bestForBlock?: string, report = 'detail' }`
 * 读 `WorldStore.inventory`（支持选最佳挖掘工具，自动跳过耐久为 1 的工具若可选）。
-* 若在快捷栏 `0..8` 且 `dest === 'hand'`，直接 `body.hand.select(slot)`（0 延迟）；否则通过 `body.window.click(..., 'swap_hotbar')` / `'shift_left'` 完成。`dest === 'offhand'` 在窗口 0 用标准三步左键：拿起源格 → 点 `menuSlot=45` → 若光标仍有换下的旧物就点回源格。权威断言 `WorldStore.self.value.mainHand`。
+* 若在快捷栏 `0..8` 且 `dest === 'hand'`，直接 `body.hand.select(slot)`（0 延迟）；否则通过 `body.window.click(..., 'swap_hotbar')` / `'shift_left'` 完成。`dest === 'offhand'` 在窗口 0 用标准三步左键：拿起源格 → 点 `menuSlot=45` → 若光标仍有换下的旧物就点回源格。权威断言按 `dest` 分流：`hand` → `self.value.mainHand`，`offhand` → `self.value.offHand`，`head/chest/legs/feet` → `WorldStore.inventory.value` 的 `invSlot 39/38/37/36`。
 
 3. **`act.inv.distribute`** `{ item: string, layout: Array<{ slot: number; count: number }>, clearOthers?: boolean, report = 'detail' }`
 * **精准解决 36 格任意指定组合分配**。
@@ -993,7 +1006,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 * 解析目标并权威确认非空气 → 若距离 > 4.5 且 `autoApproach` 则调 `act.nav.goto(range: 3.5)` → `act.inv.equip({ bestForBlock })` → 调 `WorldStore.raycast()` 检查 LOS（权威，见 §3.6）：
 * 直接可见 → `body.hand.mine(pos, bestFace)`。
 * 被遮挡且 `breakThrough = true` → 先循环挖掉挡路块（最多 4 块且拒绝挖危险/流体相邻块），再挖目标。
-* 被遮挡且 `breakThrough = false` → 立刻返回 `blocked_by`。
+* 被遮挡且 `breakThrough = false` → 立刻返回 `blocked_by_obstacle`。
 
 
 * 权威验证 `block@pos == air`，结果中显式附带附近新生成的掉落物列表。
@@ -1001,9 +1014,9 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 5. **`act.block.place`** `{ target: Target, block: BlockSpec, autoApproach = true, replaceExisting = false, report = 'detail' }`
 * 先把 `target` 解析成具体 `Vec3`（`{ kind: 'cell' }` 与 `act.block.mine` 通用）；若当前已匹配 `BlockSpec` 直接报 `no_op`。
-* 若目标非空气且 `replaceExisting = true` 先调 `act.block.mine`；否则报 `blocked_by`。
+* 若目标非空气且 `replaceExisting = true` 先调 `act.block.mine`；否则报 `blocked_by_obstacle`。
 * 自动检测玩家自身碰撞箱是否占据目标格（若是则先 `act.nav.goto` / `body.motion.steer` 退开 1 格！避免"站在目标格里放不下去"的经典坑）。
-* 计算合法参考邻块、放置面 `face`、`hitUv`（根据 `block.props.half` 自动算 `0.2` 下半砖 / `0.8` 上半砖；根据 `block.props.facing` 自动调整站位或朝向）、`sneak`（若参考块是箱子/熔炉/工作台自动 `sneak: true` 防止误开界面）。
+* 计算合法参考邻块、放置面 `face`、`hitUv`（半砖看 `block.props.type`，楼梯/活板门看 `block.props.half`；`bottom` 取 `0.2`、`top` 取 `0.8`；根据 `block.props.facing` 自动调整站位或朝向）、`sneak`（若参考块是箱子/熔炉/工作台自动 `sneak: true` 防止误开界面）。
 * `act.inv.equip` → `body.hand.use_block` → 权威断言 `match_block(pos, block)`。
 
 6. **`act.work.craft`** `{ item: string, count = 1, table?: Target, autoPlaceTable = false, report = 'detail' }`
@@ -1014,10 +1027,10 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 7. **`act.work.smelt_load` & `act.work.smelt_take`**（**彻底异步化，绝不阻塞死等**）
 * **`act.work.smelt_load`** `{ target: Target, input?: { item, count }, fuel?: { item, count }, watchId?: string, report = 'detail' }`：
-* `act.nav.goto(range: 3.5)` → `body.hand.use_block` 开炉 → 读权威 `obs.inspect('open_window')` **看清炉内现状**（已有原料/燃料/成品及 `litTime`）。
+* `act.nav.goto(range: 3.5)` → `body.hand.use_block` 开炉 → 读权威 `obs.inspect({ target: { kind: 'open_window' } })` **看清炉内现状**（已有原料/燃料/成品及 `litTime`）。
 * **智能处理存量与冲突**：若炉内已有不同原料且未空，拒绝盲放并返回现状；若已有同种原料，只补缺口（或按显式 `mode: 'add' | 'ensure_at_least'`）。
 * 用 `body.window.click` 放入精确数量的 `input`（`section='input'`）与 `fuel`（`section='fuel'`）→ `try/finally` 关窗。
-* 若传入 `watchId`（或默认自动生成）：按当前炉内待烧数量 `N` 计算理论完成 tick（`now + N * 200`），通过 `watch.add` 注册**复合异步监视器**：
+* 若传入 `watchId`（或默认自动生成）：按 `RecipeEntry.cookingTicks`（熔炉 200，高炉/烟熏炉 100）与待烧数量 `N` 算理论完成 tick（`now + N * cookingTicks`），通过 `watch.add` 注册**复合异步监视器**：
 `when: timer(N * 200) OR block(furnacePos).props.lit == "false"`。
 * **立即返回并释放身体**！若燃料只够烧 1.5 个却放了 4 个铁，15 秒后 `LevelChunkSetBlockMixin` 推送 `lit: true -> false`，Watcher 毫秒级触发通知 `"furnace went dark early (fuel exhausted)"`。
 
@@ -1039,10 +1052,10 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 ### 8.1 `FlowEvaluator` 与 `StaticValidator`
 
-* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3、`params` 必须是 `ParamSchema` 闭集且能被 `paramSchemaToJsonSchema` 无损展开。
+* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3、`params` 必须是 `ParamSchema` 闭集且能被 `paramSchemaToJsonSchema` 无损展开、`extraInvariants` 求值结果必须是 `GuardSpec[]`。
 * **变量与三值求值**：`ExprEvaluator(expr, vars, store)` 全面支持 `$var.nested.field` 动态绑定到世界查询参数中（修复旧版 `evalPredicate` 无法读取循环变量 `vars` 的硬伤）。
 * **抢占与清理保证**：
-* `guard` 语句进入时向 `GuardEngine.pushScope(invariants)` 压栈，`finally` 中出栈；若运行中被该 scope 触发抢占，捕获 `GuardTrippedError`，自动切换到一个独立短预算上下文执行可选的 `onTrip` 应急步骤（如后退/倒水），然后返回 `controlStatus: 'interrupted'` 及已完成的子步统计。
+* `guard` 语句进入时先求值 `extraInvariants`（若有），与静态 `invariants` 合并后一起 `GuardEngine.pushScope(...)` 压栈，`finally` 中出栈；若运行中被该 scope 触发抢占，捕获 `GuardTrippedError`，自动切换到一个独立短预算上下文执行可选的 `onTrip` 应急步骤（如后退/倒水），然后返回 `controlStatus: 'interrupted'` 及已完成的子步统计。
 * `try / finally` 中的 `finally` 块即使在被抢占或失败后也以最小安全预算执行（例如归位光标、关闭容器窗口）。
 
 
@@ -1056,7 +1069,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 | `assert` | 通过 | 按 `retries` 重试后走 `onFail` | 视同不满足，`unobservable` + `onFail`，不静默放行 |
 | `branch` | `then` | `else`（缺省空步） | `abort`（`unobservable`）；可显式 `'skip'` |
 
-**总预算**：`flow.run` 与所有 `lib.*` 调用都受 `FlowBudget` 约束，缺省 `maxSteps 1000` / `maxTicks 6000` / `maxWallMs 180000`；超任一上限立刻终止循环，返回 `effectStatus:'unobservable'`、`controlStatus:'interrupted'`、`reason:'budget_exceeded'`，并附已完成部分的进度。`budget` 只能调小，不能被调用方放宽。
+**总预算**：`flow.run` 与所有 `lib.*` 调用都受 `FlowBudget` 约束，缺省 `maxSteps 1000` / `maxTicks 6000` / `maxWallMs 180000`；超任一上限立刻终止循环，返回 `effectStatus:'unobservable'`、`controlStatus:'interrupted'`、`reason:'budget_exceeded'`，并附已完成部分的进度。默认值见 §3.5；调用方可在 `ResidentConfig.flowHardLimit`（默认 `10000` 步 / `24000` tick / `600000` ms）以内调大，超出硬上限按硬上限截断并告警。
 
 * **Report 折叠**：`flow.run` 同样接受 `report?: 'detail' | 'compact'`。`compact` 模式下，大循环（如放 64 个方块）成功的迭代折叠为统计摘要，失败的那一次迭代自动展开完整 `detail` 轨迹。
 
@@ -1087,6 +1100,7 @@ steps:
       - { id: hp_safe, when: { op: '>=', args: [{ query: { kind: self, field: hp } }, 8] } }
       - { id: no_hostile, when: { op: '>', args: [{ query: { kind: nearest_hostile_dist } }, 6] } }
       - { id: no_lava, when: { op: '==', args: [{ query: { kind: hazard_adjacent, kindFilter: lava } }, false] } }
+    extraInvariants: { var: extraGuards }
     body:
       - op: for_each
         source: { var: cells }
@@ -1191,7 +1205,6 @@ steps:
           - op: call
             action: body.motion.walk
             args: { target: { kind: cell, pos: { var: nextFeet } }, range: 0.45 }
-            report: compact
           - op: let
             name: cur
             value: { var: nextFeet }
@@ -1351,6 +1364,7 @@ export class ResidentRuntime {
   }
 
   async start(): Promise<void> {
+    // 调用方已先监听 MCP socket；bootstrap 与连接都在后台，慢启动不得拖住 socket。
     await this.worldStore.bootstrap();   // 拉取 /tags 与初始快照
     this.eventBus.start();               // 建立 SSE 流
     this.guardEngine.start();
