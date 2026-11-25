@@ -166,11 +166,19 @@ describe('ObservationProjector', () => {
 
   it('keeps the whole HUD within budget even with one long alert', async () => {
     const { bus, store, projector } = await make();
-    const hud = projector.buildHud([
-      { watchId: 'w', tick: 1, policy: 'notify', reason: 'A'.repeat(2000), data: { big: 'B'.repeat(2000) } },
-    ]);
+    const original = {
+      watchId: 'w',
+      tick: 1,
+      policy: 'notify' as const,
+      reason: 'A'.repeat(2000),
+      data: { big: 'B'.repeat(2000) },
+    };
+    const hud = projector.buildHud([original]);
     expect(JSON.stringify(hud).length).toBeLessThanOrEqual(600);
     expect(hud.alerts.every((a) => a.reason.length <= 140)).toBe(true);
+    // Trimming happens on the projection copy, not on the caller's mailbox entry.
+    expect(original.reason).toHaveLength(2000);
+    expect(original.data).toBeDefined();
     bus.stop();
     store.stop();
   });

@@ -141,12 +141,19 @@ export class SurfaceShell {
 
   private async doRecenter(center: Vec3): Promise<boolean> {
     if (!this.valid || !this.centerPos || !this.coverage) return this.doRefresh(center);
-    const next = this.windowBox(center);
-    const additions = boxDiff(next, this.coverage);
-    if (additions.length === 0) {
+    const prev = this.centerPos;
+    const sameChunk =
+      Math.floor(prev[0] / 16) === Math.floor(center[0] / 16) &&
+      Math.floor(prev[2] / 16) === Math.floor(center[2] / 16);
+    if (sameChunk) {
+      // The frozen spec shifts the filled frontier on chunk boundaries. The uncovered
+      // leading strip stays outside `coverage`, so reads report a gap (Unknown) instead
+      // of issuing one HTTP request per walked block.
       this.centerPos = center;
       return true;
     }
+    const next = this.windowBox(center);
+    const additions = boxDiff(next, this.coverage);
     for (const addition of additions) {
       const res = await this.source.snapshotBox(this.dimension, expandBox(addition, 1), { includeProps: true });
       if (isUnknown(res) || res.value.truncated) {

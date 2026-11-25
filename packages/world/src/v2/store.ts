@@ -73,8 +73,11 @@ export class WorldStore implements ShellSource {
   private resyncAgain = false;
   private stopped = false;
   private lastObservationWall = 0;
-  /** Cursor of the reset that triggered the in-flight resync; the bus cursor may be ahead. */
+  private recoveryFailed = false;
+  /** Reset that triggered the next resync; the bus cursor may already be ahead. */
   private boundary: EventCursor | null = null;
+  /** Incremented by every reset so an in-flight restore can be discarded as a unit. */
+  private taskToken = 0;
 
   constructor(
     private readonly port: WorldPort,
@@ -88,7 +91,12 @@ export class WorldStore implements ShellSource {
     this.unsubs.push(this.bus.on('entity_delta', (f) => this.onFrame(f)));
     this.unsubs.push(
       this.bus.on('stream_reset', (f) => {
+        // A new reset invalidates the in-flight restore as a unit: its snapshot and buffered
+        // (old-epoch) frames must never be mixed with the new epoch. A fresh buffer collects
+        // only frames that arrive after this boundary.
         this.boundary = { epoch: f.epoch, seq: f.seq };
+        this.taskToken += 1;
+        this.buffer = [];
         if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
           // The server could not replay this gap: evidence before this point is incomplete.
           this.droppedThroughSeq = Math.max(this.droppedThroughSeq, f.seq);
@@ -100,7 +108,7 @@ export class WorldStore implements ShellSource {
 
   /** The single freshness judgement every higher layer should reuse. */
   isFresh(now = Date.now()): boolean {
-    if (this.stopped || this.buffer !== null) return false;
+    if (this.stopped || this.buffer !== null || this.recoveryFailed) return false;
     return this.selfFact !== undefined && now - this.lastObservationWall <= (this.opts.freshnessMs ?? DEFAULT_FRESHNESS_MS);
   }
 
@@ -177,7 +185,12 @@ export class WorldStore implements ShellSource {
   }
 
   private async doResync(): Promise<void> {
-    this.buffer = [];
+    // Freeze this task's boundary, token and buffer. A later reset replaces all three, and
+    // this task then discards its own snapshot/frames instead of mixing epochs.
+    const token = this.taskToken;
+    const buffer = this.buffer ?? (this.buffer = []);
+    const cursor = this.boundary ?? this.bus.streamCursor;
+    this.boundary = null;
     const radius = this.opts.entityRadius ?? 32;
     let snap: MaybeFact<WorldSnapshot> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -186,22 +199,29 @@ export class WorldStore implements ShellSource {
         want: ['self', 'entities', 'inventory', 'window'],
         maxItems: 2048,
       });
+      if (token !== this.taskToken) {
+        this.discard(buffer);
+        return;
+      }
       if (!isUnknown(snap) && snap.value.self !== undefined) break;
       await sleep(200);
+      if (token !== this.taskToken) {
+        this.discard(buffer);
+        return;
+      }
     }
     if (!snap || isUnknown(snap) || snap.value.self === undefined) {
-      // The snapshot failed: keep live frames alive against the previous state but make
-      // the store stale until a self_tick or a successful resync supplies fresh facts.
+      // A recovery with a gap must not reopen global readiness. Self ticks may still keep
+      // the body position current, but facts stay unreadable until a resync succeeds.
+      this.recoveryFailed = true;
       this.lastObservationWall = 0;
-      const buffered = this.buffer ?? [];
-      this.buffer = null;
-      for (const frame of buffered) this.applyFrame(frame);
+      if (this.buffer === buffer) this.buffer = null;
+      for (const frame of buffer) this.applyFrame(frame);
       this.opts.onError?.('snapshot failed');
       return;
     }
     this.applySnapshot(snap.value);
-    const cursor = this.boundary ?? this.bus.streamCursor;
-    this.boundary = null;
+    this.recoveryFailed = false;
     if (cursor) {
       if (cursor.epoch !== this.epoch) {
         // A new epoch invalidates every old sequence number: restart the log at the boundary.
@@ -219,10 +239,13 @@ export class WorldStore implements ShellSource {
       await shell.refresh(self.feetCell);
       await shell.whenIdle();
     }
+    if (token !== this.taskToken) {
+      this.discard(buffer);
+      return;
+    }
     const cutTick = snap.value.serverTick;
-    const buffered = this.buffer ?? [];
-    this.buffer = null;
-    for (const frame of buffered) {
+    if (this.buffer === buffer) this.buffer = null;
+    for (const frame of buffer) {
       if (frame.kind === 'stream_reset') continue;
       const t = frameTick(frame);
       if (frame.kind === 'block_changed') {
@@ -234,6 +257,11 @@ export class WorldStore implements ShellSource {
       if (t !== undefined && t <= cutTick) continue;
       this.applyFrame(frame);
     }
+  }
+
+  /** Drops a superseded restore without touching the newer task's buffer. */
+  private discard(buffer: StreamFrame[]): void {
+    if (this.buffer === buffer) this.buffer = null;
   }
 
   private applySnapshot(snap: WorldSnapshot): void {

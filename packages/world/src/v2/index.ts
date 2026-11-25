@@ -28,6 +28,7 @@ export type {
   VoxelLayer,
   VoxelProjection,
   VoxelStateOverride,
+  WorldDiff,
   WorldObject,
 } from './types.js';
 export { key, inBox, expandBox, boxDiff, dist, timeOfDay } from './util.js';

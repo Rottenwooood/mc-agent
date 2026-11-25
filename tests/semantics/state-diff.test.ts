@@ -52,11 +52,11 @@ function bootSnapshot(inventoryCount = 12): WorldSnapshot {
   });
 }
 
-function makeStore(inventoryCount = 12) {
+function makeStore(inventoryCount = 12, freshnessMs = 500) {
   const port = new FakeWorldPort();
   port.snapshotHandler = (req) => (req.want.includes('blocks') ? blockFact(req) : fact(bootSnapshot(inventoryCount)));
   const bus = new EventBus(port, { retryMs: 5 });
-  const store = new WorldStore(port, bus);
+  const store = new WorldStore(port, bus, { freshnessMs });
   return { port, bus, store };
 }
 
@@ -247,6 +247,32 @@ describe('StateDiffEngine', () => {
         after: { item: 'minecraft:diamond_pickaxe', count: 1, meta: { damage: 11, maxDamage: 1561 } },
       },
     ]);
+    bus.stop();
+    store.stop();
+  });
+
+  it('marks a stale baseline or end state incomplete instead of inventing changes', async () => {
+    const { port, bus, store } = makeStore(12, 80);
+    await store.bootstrap();
+    bus.start();
+    const engine = new StateDiffEngine(store);
+    const cp = engine.checkpoint();
+    expect(cp.fresh).toBe(true);
+    await settle(120);
+    const stale = engine.diff(cp);
+    expect(stale.incomplete).toBe('stale_recovery');
+    expect(stale.inventory.slotDiffs).toEqual([]);
+    expect(stale.inventory.netCounts).toEqual({});
+    expect(stale.self.hpDelta).toBe(0);
+    expect(stale.self.foodDelta).toBe(0);
+
+    const staleCp = engine.checkpoint();
+    expect(staleCp.fresh).toBe(false);
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
+    await settle(20);
+    const recovered = engine.diff(staleCp);
+    expect(recovered.incomplete).toBe('stale_recovery');
+    expect(recovered.inventory.slotDiffs).toEqual([]);
     bus.stop();
     store.stop();
   });

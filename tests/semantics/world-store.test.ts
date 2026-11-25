@@ -294,16 +294,31 @@ describe('WorldStore dimension and freshness boundaries', () => {
       dimension: 'minecraft:overworld',
       self: selfState({ pos: [15.5, 64, 0.5], feetCell: [15, 64, 0] }),
     });
-    await settle(80);
+    await settle(60);
     await store.activeShell?.whenIdle();
     const before = blockCalls();
-    const res = await store.readCells({ min: [-9, 52, -24], max: [39, 76, 24] });
-    expect(isUnknown(res)).toBe(false);
-    if (!isUnknown(res)) expect(res.value.extended).toBe(false);
-    expect(blockCalls()).toBe(before);
-    const gap = await store.readCells({ min: [200, 60, 200], max: [201, 61, 201] });
+    // Same chunk: the frontier is not refetched; the uncovered leading strip is Unknown
+    // rather than an HTTP read.
+    const gap = await store.readCells({ min: [-9, 52, -24], max: [39, 76, 24] });
     expect(isUnknown(gap)).toBe(true);
     expect(blockCalls()).toBe(before);
+
+    port.frames.push({
+      kind: 'self_tick',
+      tick: 102,
+      dimension: 'minecraft:overworld',
+      self: selfState({ pos: [16.5, 64, 0.5], feetCell: [16, 64, 0] }),
+    });
+    await settle(60);
+    await store.activeShell?.whenIdle();
+    const beforeRead = blockCalls();
+    const res = await store.readCells({ min: [-8, 53, -24], max: [40, 77, 24] });
+    expect(isUnknown(res)).toBe(false);
+    if (!isUnknown(res)) expect(res.value.extended).toBe(false);
+    expect(blockCalls()).toBe(beforeRead);
+    const far = await store.readCells({ min: [200, 60, 200], max: [201, 61, 201] });
+    expect(isUnknown(far)).toBe(true);
+    expect(blockCalls()).toBe(beforeRead);
     bus.stop();
     store.stop();
   });
@@ -387,6 +402,96 @@ describe('WorldStore dimension and freshness boundaries', () => {
     await settle(40);
     expect(store.serverTick).toBe(10);
     expect(store.self).toBeDefined();
+    bus.stop();
+    store.stop();
+  });
+});
+
+describe('WorldStore recovery epochs and failed restores', () => {
+  it('discards an in-flight restore when a new epoch arrives', async () => {
+    const port = new FakeWorldPort();
+    let egocentric = 0;
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30), 100);
+      egocentric += 1;
+      if (egocentric === 1) {
+        return resyncFact({ serverTick: 100, inventory: [{ invSlot: 9, item: 'minecraft:stone', count: 24 }] });
+      }
+      if (egocentric === 2) {
+        return gateA.then(() => resyncFact({ serverTick: 200, inventory: [{ invSlot: 9, item: 'minecraft:stone', count: 99 }] }));
+      }
+      return resyncFact({ serverTick: 10, inventory: [{ invSlot: 9, item: 'minecraft:dirt', count: 1 }] });
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus);
+    await store.bootstrap();
+    bus.start();
+
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 10, reason: 'subscribed' });
+    await settle(20);
+    // Old-epoch evidence and state while the epoch-1 snapshot is still in flight.
+    port.frames.push({
+      kind: 'block_changed',
+      seq: 10,
+      tick: 105,
+      dimension: 'minecraft:overworld',
+      pos: [5, 64, 5],
+      before: { id: 'minecraft:stone' },
+      after: { id: 'minecraft:air' },
+      actor: 'Agent',
+    });
+    await settle(10);
+    port.frames.push({ kind: 'stream_reset', epoch: 2, seq: 1, reason: 'epoch_changed' });
+    await settle(20);
+    port.frames.push({
+      kind: 'block_changed',
+      seq: 2,
+      tick: 3,
+      dimension: 'minecraft:overworld',
+      pos: [6, 64, 6],
+      before: { id: 'minecraft:stone' },
+      after: { id: 'minecraft:air' },
+      actor: 'Agent',
+    });
+    releaseA();
+    await settle(250);
+
+    expect(store.streamEpoch).toBe(2);
+    expect(store.serverTick).toBe(10);
+    expect(store.inventory?.value).toEqual([{ invSlot: 9, item: 'minecraft:dirt', count: 1 }]);
+    expect(store.eventSeq).toBe(2);
+    const positions = store.blockChangesSince(-1).changes.map((c) => c.pos.join(','));
+    expect(positions).toEqual(['6,64,6']);
+    bus.stop();
+    store.stop();
+  });
+
+  it('does not reopen readiness after a failed recovery', async () => {
+    const port = new FakeWorldPort();
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30));
+      return { unknown: true, reason: 'observer down' } as unknown as ReturnType<typeof fact<WorldSnapshot>>;
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus);
+    await store.bootstrap();
+    bus.start();
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
+    await settle(40);
+    expect(store.isFresh()).toBe(false);
+    expect(store.self).toBeUndefined();
+    expect(store.inventory).toBeUndefined();
+
+    port.snapshotHandler = (req) => (req.want.includes('blocks') ? blockFact(req, floorCells(-30, 30, 64, -30, 30)) : resyncFact({}));
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 0, reason: 'subscribed' });
+    await settle(150);
+    expect(store.isFresh()).toBe(true);
+    expect(store.self).toBeDefined();
+    expect(store.inventory?.value.length).toBeGreaterThan(0);
     bus.stop();
     store.stop();
   });

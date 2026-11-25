@@ -99,7 +99,7 @@ export class ObservationProjector {
       },
       threats,
       dropsNear,
-      alerts: [...alerts],
+      alerts: alerts.map((a) => ({ ...a })),
     };
     return this._fitHud(hud, LOOK_DEFAULTS.hudMaxChars);
   }
@@ -458,7 +458,7 @@ function emptyHud(tick: number, alerts: WatchAlert[]): AmbientHud {
     },
     threats: [],
     dropsNear: [],
-    alerts: [...alerts],
+    alerts: alerts.map((a) => ({ ...a })),
   };
 }
 

@@ -3,7 +3,7 @@
 
 import type { ItemStackData, SelfState, Vec3, WorldDelta } from '@mc-agent/schema';
 import type { WorldStore } from './store.js';
-import type { CheckpointDrop, StateCheckpoint } from './types.js';
+import type { CheckpointDrop, StateCheckpoint, WorldDiff } from './types.js';
 import { dist } from './util.js';
 
 const DROP_RADIUS = 8;
@@ -12,6 +12,7 @@ export class StateDiffEngine {
   constructor(private readonly store: WorldStore) {}
 
   checkpoint(): StateCheckpoint {
+    const fresh = this.store.isFresh();
     const self = this.store.self?.value ?? null;
     const inventory = new Map<number, ItemStackData>();
     for (const stack of this.store.inventory?.value ?? []) {
@@ -41,6 +42,7 @@ export class StateDiffEngine {
     return {
       eventSeq: this.store.eventSeq,
       epoch: this.store.streamEpoch,
+      fresh,
       tick: this.store.serverTick,
       wallMs: Date.now(),
       self,
@@ -51,7 +53,24 @@ export class StateDiffEngine {
     };
   }
 
-  diff(cp: StateCheckpoint): WorldDelta {
+  diff(cp: StateCheckpoint): WorldDiff {
+    const span = {
+      fromTick: cp.tick,
+      toTick: this.store.serverTick,
+      elapsedMs: Math.max(0, Date.now() - cp.wallMs),
+    };
+    // An unreadable baseline or end state must not be rendered as "everything changed".
+    if (!cp.fresh || !this.store.isFresh()) {
+      return {
+        span,
+        blocks: { changes: [] },
+        inventory: { slotDiffs: [], netCounts: {} },
+        drops: { spawned: [], remainingNearby: [] },
+        entities: { damaged: [], killed: [] },
+        self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 },
+        incomplete: 'stale_recovery',
+      };
+    }
     const self = this.store.self?.value ?? null;
     const epochChanged = cp.epoch !== this.store.streamEpoch;
     const blocks = this.store.blockChangesSince(epochChanged ? -1 : cp.eventSeq);
@@ -59,12 +78,8 @@ export class StateDiffEngine {
     const window = this._windowDiff(cp);
     const drops = this._drops(cp, self);
     const entities = this._entityDiff(cp);
-    return {
-      span: {
-        fromTick: cp.tick,
-        toTick: this.store.serverTick,
-        elapsedMs: Math.max(0, Date.now() - cp.wallMs),
-      },
+    const out: WorldDiff = {
+      span,
       blocks: {
         changes: blocks.changes.map((c) => ({
           pos: c.pos,
@@ -91,6 +106,8 @@ export class StateDiffEngine {
       entities,
       self: this._selfDiff(cp.self, self),
     };
+    if (epochChanged || out.blocks.truncated) out.incomplete = 'evidence_gap';
+    return out;
   }
 
   private _inventoryDiff(cp: StateCheckpoint): WorldDelta['inventory'] {

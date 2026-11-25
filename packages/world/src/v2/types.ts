@@ -141,9 +141,16 @@ export interface CheckpointDrop {
   dist: number;
 }
 
+export type WorldDiff = WorldDelta & {
+  /** Set when either side of the diff was not readable or the evidence history has a gap. */
+  incomplete?: 'stale_recovery' | 'evidence_gap';
+};
+
 export interface StateCheckpoint {
   eventSeq: number;
   epoch: number;
+  /** The store was fresh when this baseline was captured. */
+  fresh: boolean;
   tick: number;
   wallMs: number;
   self: SelfState | null;
