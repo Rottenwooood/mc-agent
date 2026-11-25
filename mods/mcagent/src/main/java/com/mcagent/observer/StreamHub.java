@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * SSE fan-out with one bounded queue and one writer thread per connection.
@@ -26,6 +27,29 @@ public final class StreamHub {
 
     public static final int MAX_QUEUE = 512;
     private static final long PING_MS = 15_000L;
+
+    /**
+     * Authoritative stream high-water mark, read live from the event log. The tick cache is
+     * updated only after the whole tick, so using it for an overflow boundary could move a
+     * client's cursor backwards and force a replay of frames it already acknowledged.
+     */
+    private static final class Cursor {
+        private final LongSupplier epoch;
+        private final LongSupplier seq;
+
+        private Cursor(LongSupplier epoch, LongSupplier seq) {
+            this.epoch = epoch;
+            this.seq = seq;
+        }
+
+        long epoch() {
+            return epoch.getAsLong();
+        }
+
+        long seq() {
+            return seq.getAsLong();
+        }
+    }
     /**
      * Closing a chunked response may still write and flush. A player-disconnect callback
      * runs on the server thread, so socket teardown must never happen there: it is handed
@@ -61,12 +85,14 @@ public final class StreamHub {
         private final ArrayDeque<String> queue = new ArrayDeque<>();
         private final CountDownLatch closed = new CountDownLatch(1);
         private final Thread writer;
+        private final Cursor cursor;
         private final AtomicBoolean outClosed = new AtomicBoolean();
         private boolean dead;
         private long lastWrite = System.currentTimeMillis();
 
-        private Client(String player) {
+        private Client(String player, Cursor cursor) {
             this.player = player;
+            this.cursor = cursor;
             this.writer = new Thread(this::loop, "mcagent-sse-client");
             this.writer.setDaemon(true);
         }
@@ -87,12 +113,12 @@ public final class StreamHub {
             return dead;
         }
 
-        /** Queues a frame; on overflow keeps only a reset frame. */
-        private synchronized void enqueue(String frame, long epoch, long seq) {
+        /** Queues a frame; on overflow keeps only a reset at the authoritative high water. */
+        private synchronized void enqueue(String frame) {
             if (dead) return;
             if (queue.size() >= MAX_QUEUE) {
                 queue.clear();
-                queue.addLast(resetFrame(epoch, seq, "slow_consumer"));
+                queue.addLast(resetFrame(cursor.epoch(), cursor.seq(), "slow_consumer"));
             } else {
                 queue.addLast(frame);
             }
@@ -190,12 +216,15 @@ public final class StreamHub {
     private final Set<Client> clients = ConcurrentHashMap.newKeySet();
     /** Serialises registration/replay with live fan-out so a reconnect sees the gap first. */
     private final Object gate = new Object();
-    private volatile long epoch;
-    private volatile long seq;
+    private final Cursor cursor;
+
+    public StreamHub(LongSupplier epoch, LongSupplier seq) {
+        this.cursor = new Cursor(epoch, seq);
+    }
 
     public Client register(String player, ReplaySource source) {
         synchronized (gate) {
-            Client client = new Client(player);
+            Client client = new Client(player, cursor);
             clients.add(client);
             try {
                 ReplayPlan plan = source.plan();
@@ -203,7 +232,7 @@ public final class StreamHub {
                 // it cannot miss a private frame emitted between registration and headers.
                 client.enqueueRaw(resetFrame(plan.epoch(), plan.seq(), plan.resetReason()));
                 for (String frame : plan.frames()) {
-                    client.enqueue(frame, plan.epoch(), plan.seq());
+                    client.enqueue(frame);
                 }
                 return client;
             } catch (RuntimeException e) {
@@ -228,16 +257,11 @@ public final class StreamHub {
         client.close();
     }
 
-    public void cursor(long epoch, long seq) {
-        this.epoch = epoch;
-        this.seq = seq;
-    }
-
     /** World frames (block changes) go to every subscriber; built once by the tick loop. */
     public void broadcastRaw(String frame) {
         synchronized (gate) {
             for (Client client : clients) {
-                client.enqueue(frame, epoch, seq);
+                client.enqueue(frame);
             }
         }
     }
@@ -248,7 +272,7 @@ public final class StreamHub {
         synchronized (gate) {
             for (Client client : clients) {
                 if (player.equals(client.player)) {
-                    client.enqueue(frame, epoch, seq);
+                    client.enqueue(frame);
                 }
             }
         }

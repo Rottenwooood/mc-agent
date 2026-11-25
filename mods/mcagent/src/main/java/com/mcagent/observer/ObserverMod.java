@@ -48,8 +48,7 @@ public class ObserverMod implements ModInitializer {
             events.bumpEpoch();
             tracker = new PlayerDiffTracker();
             entityTracker = new EntityDiffTracker();
-            hub = new StreamHub();
-            hub.cursor(events.epoch(), 0L);
+            hub = new StreamHub(events::epoch, events::latestSeq);
             HttpApi.start(s, hub);
             LOGGER.info("[{}] server started; observer HTTP+SSE at {}", MOD_ID, HttpApi.address());
         });
@@ -96,14 +95,15 @@ public class ObserverMod implements ModInitializer {
         if (level == null || pos == null || before == null || after == null || before.equals(after)) {
             return;
         }
+        String dimension = level.dimension().location().toString();
+        // Remember the pre-tick state even for changes outside the 48-block radius: a
+        // neighbour of an observed change may have moved first in the same tick.
+        events.noteStart(dimension, pos.getX(), pos.getY(), pos.getZ(), before);
         for (ServerPlayer p : level.players()) {
             double dx = p.getX() - (pos.getX() + 0.5);
             double dz = p.getZ() - (pos.getZ() + 0.5);
             if (dx * dx + dz * dz <= 48.0 * 48.0) {
-                // §1.1: events are observations too. Observability is checked on the final
-                // tick state in endTick, where a transient fill cannot leak a buried centre.
-                events.record(tick, level.dimension().location().toString(),
-                        pos.getX(), pos.getY(), pos.getZ(), before, after, actor);
+                events.record(tick, dimension, pos.getX(), pos.getY(), pos.getZ(), before, after, actor);
                 return;
             }
         }
@@ -124,21 +124,39 @@ public class ObserverMod implements ModInitializer {
             return;
         }
         boolean[] structural = {false};
-        List<EventLog.BlockChange> changes = events.flush(change -> {
-            ServerLevel level = levelOf(s, change.dimension());
-            if (level == null) {
-                return false;
-            }
-            int kind = Surface.classify(level, new BlockPos(change.x(), change.y(), change.z()),
-                    change.before(), change.after());
-            if (kind == Surface.STRUCTURAL) {
-                // A buried cell opened/closed: the six neighbours gained or lost a face, but
-                // the cell's own specs must not leak. One replayable full-shell resync covers it.
-                structural[0] = true;
-                return false;
-            }
-            return kind == Surface.VISIBLE;
-        });
+        List<EventLog.BlockChange> changes = events.flush(
+                (dimension, x, y, z) -> {
+                    ServerLevel level = levelOf(s, dimension);
+                    if (level == null) {
+                        return null;
+                    }
+                    BlockPos pos = new BlockPos(x, y, z);
+                    return level.isLoaded(pos) ? level.getBlockState(pos) : null;
+                },
+                (change, start) -> {
+                    ServerLevel level = levelOf(s, change.dimension());
+                    if (level == null) {
+                        return false;
+                    }
+                    BlockPos pos = new BlockPos(change.x(), change.y(), change.z());
+                    boolean openBefore = Surface.isOpen(change.before());
+                    boolean openAfter = Surface.isOpen(change.after());
+                    boolean startExposed = Surface.isExposedAt(start, change.dimension(), pos);
+                    boolean endExposed = Surface.isExposed(level, pos);
+                    // A spec-carrying event is only safe when both ends are observable: an
+                    // open (air/fluid) state or a cell that was surface before/after the tick.
+                    // A buried diamond mined together with its neighbours fails startExposed,
+                    // so the old spec never reaches /events or the SSE stream.
+                    if ((openBefore || startExposed) && (openAfter || endExposed)) {
+                        return true;
+                    }
+                    if (openBefore != openAfter || startExposed != endExposed) {
+                        // Live invalidation only: reconnects recover the shell from the
+                        // subscribed boundary's snapshot, not from replayed block frames.
+                        structural[0] = true;
+                    }
+                    return false;
+                });
         for (EventLog.BlockChange change : changes) {
             h.broadcastRaw(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
         }
@@ -157,7 +175,6 @@ public class ObserverMod implements ModInitializer {
         if (structural[0]) {
             h.broadcastRaw(StreamHub.resetFrame(events.epoch(), events.latestSeq(), "surface_dirty"));
         }
-        h.cursor(events.epoch(), events.latestSeq());
     }
 
     /** Registry id (e.g. minecraft:mangrove_log), consistent with /snapshot. */

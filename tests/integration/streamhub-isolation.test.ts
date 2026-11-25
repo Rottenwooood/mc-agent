@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class StreamHubIsolation {
     static final class BlockingStream extends OutputStream {
@@ -106,12 +107,12 @@ public final class StreamHubIsolation {
     public static void main(String[] args) throws Exception {
         slowPeerDoesNotBlockOthers();
         preAttachFramesQueueBehindTheBoundary();
+        overflowUsesAuthoritativeHighWater();
         System.out.println("PASS isolation");
     }
 
     private static void slowPeerDoesNotBlockOthers() throws Exception {
-        StreamHub hub = new StreamHub();
-        hub.cursor(1L, 0L);
+        StreamHub hub = new StreamHub(() -> 1L, () -> 0L);
         BlockingStream blocked = new BlockingStream();
         StreamHub.Client slow = hub.register("slow", () -> new StreamHub.ReplayPlan(1L, 0L, "subscribed", List.of()));
         slow.attach(blocked);
@@ -158,8 +159,7 @@ public final class StreamHubIsolation {
      * They must queue behind the authoritative boundary and be delivered after attach.
      */
     private static void preAttachFramesQueueBehindTheBoundary() throws Exception {
-        StreamHub hub = new StreamHub();
-        hub.cursor(1L, 4L);
+        StreamHub hub = new StreamHub(() -> 1L, () -> 4L);
         CollectingStream collected = new CollectingStream();
         StreamHub.Client client = hub.register("bot", () -> new StreamHub.ReplayPlan(1L, 5L, "subscribed", List.of()));
         hub.sendToPlayer("bot", "inventory_changed", "{\\"seq\\":6,\\"tick\\":10,\\"slot_diffs\\":[]}");
@@ -183,6 +183,35 @@ public final class StreamHubIsolation {
             System.exit(1);
         }
         System.out.println("PASS preattach_ordering boundary_then_inventory");
+    }
+
+    /**
+     * The overflow reset must carry the event log's high water, not the tick cache that is
+     * only updated after the broadcast round. A stale seq would move a client's cursor back.
+     */
+    private static void overflowUsesAuthoritativeHighWater() throws Exception {
+        AtomicLong epoch = new AtomicLong(1L);
+        AtomicLong seq = new AtomicLong(100L);
+        StreamHub hub = new StreamHub(epoch::get, seq::get);
+        List<String> replay = new ArrayList<>();
+        for (int i = 0; i < 510; i++) {
+            replay.add("event: block_changed\\ndata: {\\"seq\\":" + (200 + i) + "}\\n\\n");
+        }
+        StreamHub.Client client = hub.register("bot", () -> new StreamHub.ReplayPlan(1L, 200L, "subscribed", replay));
+        seq.set(210L);
+        hub.sendToPlayer("bot", "inventory_changed", "{\\"seq\\":210,\\"tick\\":20,\\"slot_diffs\\":[]}");
+        hub.sendToPlayer("bot", "inventory_changed", "{\\"seq\\":211,\\"tick\\":20,\\"slot_diffs\\":[]}");
+        CollectingStream collected = new CollectingStream();
+        client.attach(collected);
+        awaitFrames(collected, 1, 2000L);
+        hub.unregister(client);
+        hub.close();
+        String first = collected.frames.isEmpty() ? "" : collected.frames.get(0);
+        if (!first.contains("stream_reset") || !first.contains("\\"seq\\":210") || first.contains("\\"seq\\":100")) {
+            System.out.println("FAIL overflow_frame=" + first.replace("\\n", " | "));
+            System.exit(1);
+        }
+        System.out.println("PASS overflow_high_water seq=210");
     }
 }
 `;
@@ -209,6 +238,7 @@ describe('StreamHub slow-subscriber isolation', () => {
     expect(run.stdout).toContain('PASS isolation');
     expect(run.stdout).toContain('PASS slow_peer');
     expect(run.stdout).toContain('PASS preattach_ordering boundary_then_inventory');
+    expect(run.stdout).toContain('PASS overflow_high_water seq=210');
     expect(run.stdout).toMatch(/closeFor_ms=[0-9]{1,3}/);
   });
 });
