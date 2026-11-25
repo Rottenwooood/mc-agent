@@ -1,24 +1,31 @@
 package com.mcagent.observer;
 
+import net.minecraft.world.level.block.state.BlockState;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Bounded ring buffer of observed world events, read-only.
+ * Bounded, read-only ring of committed world events, with per-tick coalescing.
  *
- * <p>Carries an {@code epoch} that changes on every server start. A consumer holding a
- * cursor {@code (epoch, seq)} must treat an epoch change as a reset, and a request older
- * than the retained window as a reset too. This mirrors the data contract in
- * docs/mcp-implementation-framework.md §10 / docs/research/14 §4.
+ * <p>A change recorded twice for the same (dimension, position) inside one tick keeps the
+ * first {@code before} and the last {@code after}; if those are equal the change is dropped.
+ * Attribution prefers a named actor over the generic "world".
  */
 public final class EventLog {
 
-    public record BlockChange(long seq, long tick, int x, int y, int z,
-                              String before, String after, String actor) {}
+    public record BlockChange(long seq, long tick, String dimension, int x, int y, int z,
+                              BlockState before, BlockState after, String actor) {}
+
+    private record Pending(long tick, String dimension, int x, int y, int z,
+                           BlockState before, BlockState after, String actor) {}
 
     private final int capacity;
     private final ArrayDeque<BlockChange> buf = new ArrayDeque<>();
+    private final Map<String, Pending> pending = new LinkedHashMap<>();
     private long seq = 0L;
     private long epoch = 0L;
 
@@ -26,11 +33,12 @@ public final class EventLog {
         this.capacity = Math.max(1, capacity);
     }
 
-    /** Start a new epoch (server start): clears retained events and resets seq. */
+    /** Starts a new epoch (server start): clears retained and pending events, resets seq. */
     public synchronized long bumpEpoch() {
         epoch += 1L;
         seq = 0L;
         buf.clear();
+        pending.clear();
         return epoch;
     }
 
@@ -42,21 +50,49 @@ public final class EventLog {
         return seq;
     }
 
-    /** Oldest seq still retained; if empty, one past the latest. */
+    /** Oldest committed seq still retained; if empty, one past the latest. */
     public synchronized long earliestSeq() {
         BlockChange first = buf.peekFirst();
         return first == null ? seq + 1L : first.seq();
     }
 
-    public synchronized BlockChange add(long tick, int x, int y, int z,
-                                        String before, String after, String actor) {
-        seq += 1L;
-        BlockChange e = new BlockChange(seq, tick, x, y, z, before, after, actor);
-        buf.addLast(e);
-        while (buf.size() > capacity) {
-            buf.removeFirst();
+    public synchronized void record(long tick, String dimension, int x, int y, int z,
+                                    BlockState before, BlockState after, String actor) {
+        if (before == null || after == null || before.equals(after)) {
+            return;
         }
-        return e;
+        String key = dimension + '|' + x + ',' + y + ',' + z;
+        Pending prev = pending.get(key);
+        if (prev == null || prev.tick() != tick) {
+            pending.put(key, new Pending(tick, dimension, x, y, z, before, after, actor));
+            return;
+        }
+        String mergedActor = "world".equals(prev.actor()) && !"world".equals(actor) ? actor : prev.actor();
+        if (prev.before().equals(after)) {
+            pending.remove(key);
+            return;
+        }
+        pending.put(key, new Pending(tick, dimension, x, y, z, prev.before(), after, mergedActor));
+    }
+
+    /** Commits every pending change in insertion order, assigning seq numbers. */
+    public synchronized List<BlockChange> flush() {
+        if (pending.isEmpty()) {
+            return List.of();
+        }
+        List<BlockChange> out = new ArrayList<>(pending.size());
+        for (Pending p : pending.values()) {
+            seq += 1L;
+            BlockChange e = new BlockChange(seq, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
+                    p.before(), p.after(), p.actor());
+            buf.addLast(e);
+            while (buf.size() > capacity) {
+                buf.removeFirst();
+            }
+            out.add(e);
+        }
+        pending.clear();
+        return out;
     }
 
     /** True when a consumer at {@code sinceSeq} can no longer be served continuously. */

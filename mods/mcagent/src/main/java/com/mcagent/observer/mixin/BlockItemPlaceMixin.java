@@ -2,8 +2,7 @@ package com.mcagent.observer.mixin;
 
 import com.mcagent.observer.ObserverMod;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.BlockItem;
@@ -15,47 +14,42 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.ArrayDeque;
+
 /**
- * Records successful block placements by players as world events (before -> after), so the
- * observer contract covers placement as well as breaking (PlayerBlockBreakEvents). Read-only:
- * it only appends to the event log.
+ * Attributes successful block placements to the placing player.
+ *
+ * <p>The previous implementation stored the pre-state in a shared instance field on the
+ * BlockItem singleton; two players placing at once could overwrite each other. A per-thread
+ * stack fixes that without touching the block itself.
  */
 @Mixin(BlockItem.class)
 public abstract class BlockItemPlaceMixin {
 
     @Unique
-    private BlockState mcagent$before;
+    private static final ThreadLocal<ArrayDeque<BlockState>> mcagent$before =
+            ThreadLocal.withInitial(ArrayDeque::new);
 
     @Inject(method = "place", at = @At("HEAD"))
     private void mcagent$head(BlockPlaceContext ctx, CallbackInfoReturnable<InteractionResult> cir) {
-        this.mcagent$before = ctx.getLevel().getBlockState(ctx.getClickedPos());
+        mcagent$before.get().push(ctx.getLevel().getBlockState(ctx.getClickedPos()));
     }
 
     @Inject(method = "place", at = @At("RETURN"))
     private void mcagent$return(BlockPlaceContext ctx, CallbackInfoReturnable<InteractionResult> cir) {
+        ArrayDeque<BlockState> stack = mcagent$before.get();
+        BlockState before = stack.isEmpty() ? null : stack.pop();
         InteractionResult r = cir.getReturnValue();
-        if (r == null || !r.consumesAction()) {
+        if (r == null || !r.consumesAction() || before == null) {
             return;
         }
         if (!(ctx.getPlayer() instanceof ServerPlayer player)) {
             return;
         }
-        BlockPos pos = ctx.getClickedPos();
-        BlockState after = ctx.getLevel().getBlockState(pos);
-        ObserverMod.events.add(
-                ObserverMod.tick,
-                pos.getX(), pos.getY(), pos.getZ(),
-                id(this.mcagent$before),
-                id(after),
-                player.getName().getString());
-    }
-
-    @Unique
-    private static String id(BlockState st) {
-        if (st == null) {
-            return "unknown";
+        if (!(ctx.getLevel() instanceof ServerLevel level)) {
+            return;
         }
-        ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(st.getBlock());
-        return rl == null ? "unknown" : rl.toString();
+        BlockPos pos = ctx.getClickedPos();
+        ObserverMod.recordBlockChange(level, pos, before, level.getBlockState(pos), player.getName().getString());
     }
 }

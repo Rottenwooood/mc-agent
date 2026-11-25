@@ -20,12 +20,23 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.monster.Enemy;
-import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.Block;
+import net.minecraft.world.item.crafting.AbstractCookingRecipe;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeManager;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.item.crafting.ShapedRecipe;
+import net.minecraft.world.item.crafting.ShapelessRecipe;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -44,29 +55,22 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Local, read-only HTTP JSON API over authoritative server state.
+ * Local, read-only HTTP + SSE API over authoritative server state.
  *
- * <p>Endpoints (docs/mcp-implementation-framework.md §10):
- * <ul>
- *   <li>{@code GET  /health}   — liveness + clocks.</li>
- *   <li>{@code POST /snapshot} — single-tick atomic local snapshot with coverage + per-fact
- *       provenance. Accepts a JSON body, and also tolerates query params for convenience.</li>
- *   <li>{@code GET  /events}   — block-change events with {@code (epoch, seq)} cursor,
- *       {@code has_more} and {@code reset_required}.</li>
- *   <li>{@code GET  /tags}     — authoritative official block/entity tag tables
- *       (tag id -> member ids), used for family matching (never a hand-made taxonomy).</li>
- * </ul>
+ * <p>Endpoints: /health, /snapshot, /events, /tags, /stream, /raycast, /recipes.
  * It never mutates the world. Optional bearer token via {@code mcagent.observer.token}.
  */
 public final class HttpApi {
 
     private static final int PORT = 8765;
-    private static final int MAX_ITEMS_CAP = 8192;
+    private static final int MAX_ITEMS_CAP = 65536;
+    private static final int DEFAULT_ITEMS_CAP = 8192;
     private static final Gson GSON = new Gson();
 
     private static HttpServer http;
-    private static final ExecutorService pool = Executors.newFixedThreadPool(4);
+    private static final ExecutorService pool = Executors.newCachedThreadPool();
     private static long snapshotSeq = 0L;
+    private static volatile StreamHub hub;
 
     private HttpApi() {}
 
@@ -74,16 +78,20 @@ public final class HttpApi {
         return "127.0.0.1:" + PORT;
     }
 
-    public static synchronized void start(MinecraftServer server) {
+    public static synchronized void start(MinecraftServer server, StreamHub streamHub) {
         if (http != null) {
             return;
         }
+        hub = streamHub;
         try {
             http = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
             http.createContext("/health", ex -> handle(ex, HttpApi::health));
             http.createContext("/snapshot", ex -> handle(ex, HttpApi::snapshot));
             http.createContext("/events", ex -> handle(ex, HttpApi::events));
             http.createContext("/tags", ex -> handle(ex, HttpApi::tags));
+            http.createContext("/raycast", ex -> handle(ex, HttpApi::raycast));
+            http.createContext("/recipes", ex -> handle(ex, HttpApi::recipes));
+            http.createContext("/stream", HttpApi::stream);
             http.setExecutor(pool);
             http.start();
         } catch (IOException e) {
@@ -109,8 +117,7 @@ public final class HttpApi {
         JsonObject resp;
         try {
             if (!authorized(ex)) {
-                resp = error("unauthorized");
-                send(ex, 401, resp);
+                send(ex, 401, error("unauthorized"));
                 return;
             }
             resp = h.run(ex);
@@ -171,6 +178,18 @@ public final class HttpApi {
         return o;
     }
 
+    private static JsonObject readJson(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            return new JsonObject();
+        }
+        String raw = readBody(ex);
+        if (raw == null || raw.isBlank()) {
+            return new JsonObject();
+        }
+        JsonElement parsed = JsonParser.parseString(raw);
+        return parsed.isJsonObject() ? parsed.getAsJsonObject() : new JsonObject();
+    }
+
     // ---- handlers ----
 
     private static JsonObject health(HttpExchange ex) {
@@ -186,19 +205,9 @@ public final class HttpApi {
     }
 
     private static JsonObject snapshot(HttpExchange ex) throws Exception {
-        JsonObject req = new JsonObject();
-        if ("POST".equalsIgnoreCase(ex.getRequestMethod())) {
-            String raw = readBody(ex);
-            if (raw != null && !raw.isBlank()) {
-                JsonElement parsed = JsonParser.parseString(raw);
-                if (parsed.isJsonObject()) {
-                    req = parsed.getAsJsonObject();
-                }
-            }
-        }
+        JsonObject req = readJson(ex);
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
-        final JsonObject reqF = req;
-        return onServer(() -> snapshotOnServer(reqF, q));
+        return onServer(() -> snapshotOnServer(req, q));
     }
 
     private static JsonObject snapshotOnServer(JsonObject req, Map<String, String> q) {
@@ -244,10 +253,12 @@ public final class HttpApi {
             want.add("self");
             want.add("blocks");
         }
-        int maxItems = req.has("max_items") ? Math.min(req.get("max_items").getAsInt(), MAX_ITEMS_CAP) : 1024;
         boolean exposedOnly = req.has("exposed_only") && req.get("exposed_only").getAsBoolean();
+        boolean includeProps = req.has("include_props") && req.get("include_props").getAsBoolean();
         Set<String> blockFilter = stringSet((req.has("filters") && req.get("filters").isJsonObject())
                 ? req.getAsJsonObject("filters").getAsJsonArray("block_ids") : null);
+        int cap = (exposedOnly || !blockFilter.isEmpty()) ? MAX_ITEMS_CAP : DEFAULT_ITEMS_CAP;
+        int maxItems = req.has("max_items") ? Math.min(req.get("max_items").getAsInt(), cap) : Math.min(1024, cap);
 
         long tick = ObserverMod.tick;
         long seq = ++snapshotSeq;
@@ -255,6 +266,7 @@ public final class HttpApi {
         JsonObject out = new JsonObject();
         out.addProperty("snapshot_seq", seq);
         out.addProperty("server_tick", tick);
+        out.addProperty("dimension", dim);
         out.addProperty("revision", ObserverMod.events.latestSeq());
 
         JsonObject coverage = new JsonObject();
@@ -263,13 +275,13 @@ public final class HttpApi {
         coverage.addProperty("loaded", loaded);
         coverage.addProperty("truncated", false);
         JsonArray boxes = new JsonArray();
-        boxes.add(vec(min));
-        boxes.add(vec(max));
+        boxes.add(JsonViews.vec(min[0], min[1], min[2]));
+        boxes.add(JsonViews.vec(max[0], max[1], max[2]));
         coverage.add("boxes", boxes);
         out.add("coverage", coverage);
 
         if (want.contains("self") && player != null) {
-            out.add("self", selfJson(player, tick, seq));
+            out.add("self", JsonViews.self(player));
         }
 
         int emitted = 0;
@@ -285,7 +297,7 @@ public final class HttpApi {
                 if (exposedOnly && !isExposed(level, pos)) {
                     continue;
                 }
-                String id = blockId(st);
+                String id = JsonViews.blockId(st);
                 if (!blockFilter.isEmpty() && !blockFilter.contains(id)) {
                     continue;
                 }
@@ -293,13 +305,7 @@ public final class HttpApi {
                     truncated = true;
                     break outer;
                 }
-                JsonObject b = new JsonObject();
-                b.add("pos", vec(new int[] {pos.getX(), pos.getY(), pos.getZ()}));
-                b.addProperty("block", id);
-                b.addProperty("source", "authoritative");
-                b.addProperty("observed_tick", tick);
-                b.addProperty("obs_seq", seq);
-                blocks.add(b);
+                blocks.add(JsonViews.spec(st, includeProps));
                 emitted += 1;
             }
             out.add("blocks", blocks);
@@ -316,16 +322,7 @@ public final class HttpApi {
                     truncated = true;
                     break;
                 }
-                ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
-                JsonObject j = new JsonObject();
-                j.addProperty("id", e.getId());
-                j.addProperty("type", key == null ? "unknown" : key.toString());
-                j.addProperty("hostile", e instanceof Enemy);
-                j.addProperty("projectile", e instanceof Projectile);
-                j.add("pos", vec(new double[] {e.getX(), e.getY(), e.getZ()}));
-                j.addProperty("source", "authoritative");
-                j.addProperty("observed_tick", tick);
-                ents.add(j);
+                ents.add(JsonViews.entity(e));
                 n += 1;
             }
             out.add("entities", ents);
@@ -334,6 +331,9 @@ public final class HttpApi {
 
         if (want.contains("inventory") && player != null) {
             out.add("inventory", inventoryJson(player));
+        }
+        if (want.contains("window") && player != null) {
+            out.add("window", JsonViews.window(player));
         }
 
         coverage.addProperty("truncated", truncated);
@@ -368,9 +368,10 @@ public final class HttpApi {
             j.addProperty("seq", e.seq());
             j.addProperty("tick", e.tick());
             j.addProperty("type", "block_changed");
-            j.add("pos", vec(new int[] {e.x(), e.y(), e.z()}));
-            j.addProperty("before", e.before());
-            j.addProperty("after", e.after());
+            j.addProperty("dimension", e.dimension());
+            j.add("pos", JsonViews.vec(e.x(), e.y(), e.z()));
+            j.add("before", JsonViews.spec(e.before(), true));
+            j.add("after", JsonViews.spec(e.after(), true));
             j.addProperty("actor", e.actor());
             arr.add(j);
         }
@@ -389,7 +390,6 @@ public final class HttpApi {
         return onServer(HttpApi::tagsOnServer);
     }
 
-    /** Official, server-authoritative tag tables. Built from the bound registries, not from any hand-made list. */
     private static JsonObject tagsOnServer() {
         MinecraftServer s = ObserverMod.server;
         if (s == null) {
@@ -419,9 +419,247 @@ public final class HttpApi {
         return tags;
     }
 
+    private static JsonObject raycast(HttpExchange ex) throws Exception {
+        JsonObject req = readJson(ex);
+        return onServer(() -> raycastOnServer(req));
+    }
+
+    private static JsonObject raycastOnServer(JsonObject req) {
+        MinecraftServer s = ObserverMod.server;
+        ServerPlayer player = resolvePlayer(s, req, Map.of());
+        if (player == null) {
+            return error("player not found");
+        }
+        ServerLevel level = player.serverLevel();
+        double maxDistance = req.has("max_distance") ? req.get("max_distance").getAsDouble() : 5.0;
+        Vec3 from = player.getEyePosition();
+        Vec3 to = req.has("target_pos")
+                ? readVec3(req.getAsJsonArray("target_pos"), from.add(player.getViewVector(1.0F).scale(maxDistance)))
+                : from.add(player.getViewVector(1.0F).scale(maxDistance));
+
+        BlockHitResult blockHit = level.clip(new ClipContext(from, to,
+                ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
+        JsonObject out = new JsonObject();
+        Vec3 end = to;
+        if (blockHit.getType() != HitResult.Type.MISS) {
+            end = blockHit.getLocation();
+            BlockPos pos = blockHit.getBlockPos();
+            JsonObject b = new JsonObject();
+            b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
+            b.addProperty("face", blockHit.getDirection().getName());
+            b.add("block", JsonViews.spec(level.getBlockState(pos), true));
+            b.addProperty("dist", from.distanceTo(end));
+            out.add("block", b);
+        }
+
+        double reach = Math.max(1.0, from.distanceTo(end));
+        AABB box = new AABB(from, end).inflate(1.0);
+        EntityHitResult entityHit = ProjectileUtil.getEntityHitResult(player, from, end, box,
+                e -> !e.isSpectator() && e.isPickable() && e != player, reach * reach);
+        if (entityHit != null && entityHit.getEntity() != null) {
+            Entity e = entityHit.getEntity();
+            JsonObject j = new JsonObject();
+            j.addProperty("id", e.getId());
+            ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
+            j.addProperty("type", key == null ? "unknown" : key.toString());
+            j.add("pos", JsonViews.vec(e.getX(), e.getY(), e.getZ()));
+            j.addProperty("dist", from.distanceTo(entityHit.getLocation()));
+            out.add("entity", j);
+        }
+
+        if (req.has("target_pos")) {
+            BlockPos target = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), to));
+            boolean clear = blockHit.getType() != HitResult.Type.MISS
+                    && blockHit.getBlockPos().equals(target);
+            out.addProperty("clear_to_target", clear);
+        }
+        return out;
+    }
+
+    private static JsonObject recipes(HttpExchange ex) throws Exception {
+        JsonObject req = readJson(ex);
+        String item = str(req, "item", null);
+        if (item == null) {
+            return error("missing item");
+        }
+        boolean includeSmelting = req.has("include_smelting") && req.get("include_smelting").getAsBoolean();
+        return onServer(() -> recipesOnServer(item, includeSmelting));
+    }
+
+    private static JsonObject recipesOnServer(String item, boolean includeSmelting) {
+        MinecraftServer s = ObserverMod.server;
+        if (s == null) {
+            throw new IllegalStateException("server not running");
+        }
+        String wanted = normalize(item);
+        RecipeManager manager = s.getRecipeManager();
+        JsonArray recipes = new JsonArray();
+        for (Recipe<?> recipe : manager.getRecipes()) {
+            ItemStack result = recipe.getResultItem(s.registryAccess());
+            if (result.isEmpty() || !normalize(itemId(result)).equals(wanted)) {
+                continue;
+            }
+            if (recipe instanceof ShapedRecipe shaped) {
+                recipes.add(shapedJson(shaped, result));
+            } else if (recipe instanceof ShapelessRecipe shapeless) {
+                recipes.add(shapelessJson(shapeless, result));
+            } else if (includeSmelting && recipe instanceof AbstractCookingRecipe cooking) {
+                recipes.add(cookingJson(cooking, result));
+            }
+        }
+        JsonObject out = new JsonObject();
+        out.add("recipes", recipes);
+        out.add("fuel_ticks", fuelJson());
+        return out;
+    }
+
+    private static JsonObject shapedJson(ShapedRecipe recipe, ItemStack result) {
+        int width = recipe.getWidth();
+        int height = recipe.getHeight();
+        JsonArray ingredients = new JsonArray();
+        List<Ingredient> list = recipe.getIngredients();
+        for (int i = 0; i < list.size(); i++) {
+            Ingredient ing = list.get(i);
+            if (ing.isEmpty()) continue;
+            JsonObject e = new JsonObject();
+            e.addProperty("slot", i);
+            e.add("items", itemsOf(ing));
+            e.addProperty("count", 1);
+            ingredients.add(e);
+        }
+        return recipeJson("crafting_shaped", result, width > 2 || height > 2, ingredients, width, height, null);
+    }
+
+    private static JsonObject shapelessJson(ShapelessRecipe recipe, ItemStack result) {
+        JsonArray ingredients = new JsonArray();
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (ing.isEmpty()) continue;
+            JsonObject e = new JsonObject();
+            e.add("items", itemsOf(ing));
+            e.addProperty("count", 1);
+            ingredients.add(e);
+        }
+        return recipeJson("crafting_shapeless", result, recipe.getIngredients().size() > 4, ingredients, null, null, null);
+    }
+
+    private static JsonObject cookingJson(AbstractCookingRecipe recipe, ItemStack result) {
+        JsonArray ingredients = new JsonArray();
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (ing.isEmpty()) continue;
+            JsonObject e = new JsonObject();
+            e.add("items", itemsOf(ing));
+            e.addProperty("count", 1);
+            ingredients.add(e);
+        }
+        String kind = recipe.getType() == RecipeType.BLASTING ? "blasting"
+                : recipe.getType() == RecipeType.SMOKING ? "smoking" : "smelting";
+        return recipeJson(kind, result, false, ingredients, null, null, recipe.getCookingTime());
+    }
+
+    private static JsonObject recipeJson(String kind, ItemStack result, boolean requiresTable,
+                                         JsonArray ingredients, Integer width, Integer height, Integer cookingTicks) {
+        JsonObject o = new JsonObject();
+        o.addProperty("kind", kind);
+        JsonObject res = new JsonObject();
+        res.addProperty("item", itemId(result));
+        res.addProperty("count", result.getCount());
+        o.add("result", res);
+        o.addProperty("requires_table", requiresTable);
+        if (width != null) o.addProperty("width", width);
+        if (height != null) o.addProperty("height", height);
+        o.add("ingredients", ingredients);
+        if (cookingTicks != null) o.addProperty("cooking_ticks", cookingTicks);
+        return o;
+    }
+
+    private static JsonArray itemsOf(Ingredient ingredient) {
+        JsonArray arr = new JsonArray();
+        for (ItemStack stack : ingredient.getItems()) {
+            if (!stack.isEmpty()) {
+                arr.add(itemId(stack));
+            }
+        }
+        return arr;
+    }
+
+    private static JsonObject fuelJson() {
+        JsonObject fuel = new JsonObject();
+        for (Map.Entry<Item, Integer> e : net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity.getFuel().entrySet()) {
+            ResourceLocation id = BuiltInRegistries.ITEM.getKey(e.getKey());
+            if (id != null) {
+                fuel.addProperty(id.toString(), e.getValue());
+            }
+        }
+        return fuel;
+    }
+
+    private static void stream(HttpExchange ex) throws IOException {
+        if (!authorized(ex)) {
+            send(ex, 401, error("unauthorized"));
+            return;
+        }
+        StreamHub h = hub;
+        if (h == null) {
+            send(ex, 503, error("stream not ready"));
+            return;
+        }
+        ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+        ex.getResponseHeaders().add("Cache-Control", "no-cache");
+        ex.getResponseHeaders().add("Connection", "keep-alive");
+        ex.sendResponseHeaders(200, 0);
+        OutputStream os = ex.getResponseBody();
+        StreamHub.Client client = h.register(os);
+        try {
+            client.await();
+        } finally {
+            h.unregister(client);
+        }
+    }
+
     // ---- helpers ----
 
-    private static ServerPlayer resolvePlayer(MinecraftServer s, JsonObject req, Map<String, String> q) {        String name = str(req, "player", q.get("player"));
+    private static JsonArray inventoryJson(ServerPlayer p) {
+        JsonArray arr = new JsonArray();
+        var inv = p.getInventory();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) {
+                continue;
+            }
+            JsonObject it = JsonViews.item(st);
+            if (it != null) {
+                it.addProperty("inv_slot", i);
+                arr.add(it);
+            }
+        }
+        return arr;
+    }
+
+    private static String itemId(ItemStack stack) {
+        ResourceLocation rl = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        return rl == null ? "unknown" : rl.toString();
+    }
+
+    private static String normalize(String id) {
+        return id.contains(":") ? id : "minecraft:" + id;
+    }
+
+    /** True when the block at pos touches air or a fluid on any face (surface). */
+    private static boolean isExposed(ServerLevel level, BlockPos pos) {
+        for (Direction d : Direction.values()) {
+            BlockState ns = level.getBlockState(pos.relative(d));
+            if (ns.isAir() || !ns.getFluidState().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ServerPlayer resolvePlayer(MinecraftServer s, JsonObject req, Map<String, String> q) {
+        if (s == null) {
+            return null;
+        }
+        String name = str(req, "player", q.get("player"));
         if (name == null && req.has("scope") && req.get("scope").isJsonObject()) {
             JsonObject sc = req.getAsJsonObject("scope");
             if (sc.has("player")) {
@@ -447,69 +685,11 @@ public final class HttpApi {
         return new int[] {0, 64, 0};
     }
 
-    private static JsonObject selfJson(ServerPlayer p, long tick, long seq) {
-        JsonObject o = new JsonObject();
-        o.add("pos", vec(new double[] {p.getX(), p.getY(), p.getZ()}));
-        o.addProperty("yaw", p.getYRot());
-        o.addProperty("pitch", p.getXRot());
-        o.addProperty("health", p.getHealth());
-        o.addProperty("food", p.getFoodData().getFoodLevel());
-        o.addProperty("on_ground", p.onGround());
-        o.addProperty("dimension", p.level().dimension().location().toString());
-        o.addProperty("source", "authoritative");
-        o.addProperty("observed_tick", tick);
-        o.addProperty("obs_seq", seq);
-        return o;
-    }
-
-    private static JsonArray inventoryJson(ServerPlayer p) {
-        JsonArray arr = new JsonArray();
-        var inv = p.getInventory();
-        for (int i = 0; i < inv.getContainerSize(); i++) {
-            ItemStack st = inv.getItem(i);
-            if (st.isEmpty()) {
-                continue;
-            }
-            ResourceLocation rl = BuiltInRegistries.ITEM.getKey(st.getItem());
-            JsonObject it = new JsonObject();
-            it.addProperty("slot", i);
-            it.addProperty("item", rl == null ? "unknown" : rl.toString());
-            it.addProperty("count", st.getCount());
-            arr.add(it);
+    private static Vec3 readVec3(JsonArray a, Vec3 fallback) {
+        if (a == null || a.size() < 3) {
+            return fallback;
         }
-        return arr;
-    }
-
-    private static String blockId(BlockState st) {
-        ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(st.getBlock());
-        return rl == null ? "unknown" : rl.toString();
-    }
-
-    /** True when the block at pos touches air or a fluid on any face (surface). */
-    private static boolean isExposed(ServerLevel level, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockState ns = level.getBlockState(pos.relative(d));
-            if (ns.isAir() || !ns.getFluidState().isEmpty()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static JsonArray vec(int[] v) {
-        JsonArray a = new JsonArray();
-        for (int x : v) {
-            a.add(x);
-        }
-        return a;
-    }
-
-    private static JsonArray vec(double[] v) {
-        JsonArray a = new JsonArray();
-        for (double x : v) {
-            a.add(x);
-        }
-        return a;
+        return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
     }
 
     private static void readVec(JsonArray a, int[] out) {

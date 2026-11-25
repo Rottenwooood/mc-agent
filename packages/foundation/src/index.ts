@@ -2,4 +2,6 @@
 
 export * from './errors.js';
 export * from './http.js';
+export * from './sse.js';
+export * from './jsonl.js';
 export * from './config.js';
