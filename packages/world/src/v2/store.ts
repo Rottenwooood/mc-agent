@@ -139,6 +139,11 @@ export class WorldStore implements ShellSource {
     return this.tagsFact;
   }
 
+  /** The single EventBus instance that feeds this store; kernel components subscribe here. */
+  get eventBus(): EventBus {
+    return this.bus;
+  }
+
   get entities(): ReadonlyMap<number, EntityFact> {
     return this.isFresh() ? this.entityMap : EMPTY_ENTITIES;
   }

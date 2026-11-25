@@ -1,0 +1,343 @@
+// Shared three-valued expression evaluation for guards and watchers (spec §3.5, §6.1).
+// Queries read only WorldStore; no evaluator here performs I/O or owns control.
+
+import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
+import { cardinalBasis, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
+import type { WorldStore } from '@mc-agent/world/v2';
+
+export interface ExprContext {
+  readonly store: WorldStore;
+  readonly vars?: ReadonlyMap<string, unknown>;
+}
+
+export function evalExpr(expr: Expr, ctx: ExprContext): unknown {
+  if (expr === null || typeof expr === 'boolean' || typeof expr === 'number' || typeof expr === 'string') return expr;
+  if ('var' in expr) return ctx.vars?.get(expr.var);
+  if ('array' in expr) return expr.array.map((e) => evalExpr(e, ctx));
+  if ('object' in expr) {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(expr.object)) out[key] = evalExpr(value, ctx);
+    return out;
+  }
+  if ('query' in expr) return evalQuery(expr.query, ctx);
+  if ('op' in expr) return evalOp(expr, ctx);
+  return undefined;
+}
+
+/** Guard/watch truth: only a real boolean is true/false; everything else is unknown. */
+export function evalTri(expr: Expr, ctx: ExprContext): true | false | undefined {
+  return asTri(evalExpr(expr, ctx));
+}
+
+function asTri(value: unknown): true | false | undefined {
+  return value === true || value === false ? value : undefined;
+}
+
+function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown {
+  const op = expr.op;
+  if (op === 'map' || op === 'filter' || op === 'sort_by') {
+    const src = evalExpr(expr.source, ctx);
+    if (!Array.isArray(src)) return undefined;
+    if (op === 'filter') {
+      return src.filter((item) => {
+        const vars = withVar(ctx, expr.as, item);
+        return evalExpr(expr.expr, vars) === true;
+      });
+    }
+    if (op === 'map') {
+      return src.map((item) => evalExpr(expr.expr, withVar(ctx, expr.as, item)));
+    }
+    const keyed = src.map((item: unknown) => ({ item, key: evalExpr(expr.expr, withVar(ctx, expr.as, item)) }));
+    keyed.sort((a, b) => compare(a.key, b.key) * (expr.order === 'desc' ? -1 : 1));
+    return keyed.map((k) => k.item);
+  }
+  if (op === 'grid3d_expand' || op === 'grid2d_expand') return undefined;
+  const args = (expr as Extract<Expr, { args: Expr[] }>).args.map((a: Expr) => evalExpr(a, ctx));
+  switch (op) {
+    case 'and': {
+      if (args.some((v: unknown) => v === false)) return false;
+      return args.every((v: unknown) => v === true) ? true : undefined;
+    }
+    case 'or': {
+      if (args.some((v: unknown) => v === true)) return true;
+      return args.every((v: unknown) => v === false) ? false : undefined;
+    }
+    case 'not':
+      return args[0] === undefined ? undefined : !asTri(args[0]);
+    case 'coalesce':
+      return args.find((v: unknown) => v !== undefined);
+    case 'floor':
+    case 'ceil':
+    case 'abs': {
+      const n = num(args[0]);
+      if (n === undefined) return undefined;
+      return op === 'floor' ? Math.floor(n) : op === 'ceil' ? Math.ceil(n) : Math.abs(n);
+    }
+    case 'min':
+    case 'max': {
+      const ns = args.map(num);
+      if (ns.some((n: number | undefined) => n === undefined)) return undefined;
+      return op === 'min' ? Math.min(...(ns as number[])) : Math.max(...(ns as number[]));
+    }
+    case 'len':
+      return Array.isArray(args[0]) || typeof args[0] === 'string' ? args[0].length : undefined;
+    case 'at': {
+      const i = num(args[1]);
+      if (i === undefined) return undefined;
+      return Array.isArray(args[0]) ? args[0][i] : typeof args[0] === 'string' ? args[0][i] : undefined;
+    }
+    case 'range': {
+      const n = num(args[0]);
+      return n === undefined ? undefined : Array.from({ length: Math.max(0, Math.floor(n)) }, (_, i) => i);
+    }
+    case 'sum': {
+      const arr = args[0];
+      if (!Array.isArray(arr)) return undefined;
+      const ns = arr.map(num);
+      return ns.some((n: number | undefined) => n === undefined) ? undefined : ns.reduce((a: number, b) => a + (b ?? 0), 0);
+    }
+    case 'concat':
+      if (args.some((a: unknown) => a === undefined)) return undefined;
+      return args.map(String).join('');
+    case 'contains':
+      if (args[0] === undefined || args[1] === undefined) return undefined;
+      if (Array.isArray(args[0])) return args[0].some((v: unknown) => deepEqual(v, args[1]));
+      if (typeof args[0] === 'string') return args[0].includes(String(args[1]));
+      return false;
+    case 'vec_add':
+    case 'vec_sub': {
+      const a = vec(args[0]);
+      const b = vec(args[1]);
+      if (!a || !b) return undefined;
+      const sign = op === 'vec_add' ? 1 : -1;
+      return [a[0] + sign * b[0], a[1] + sign * b[1], a[2] + sign * b[2]];
+    }
+    case 'vec_scale': {
+      const a = vec(args[0]);
+      const s = num(args[1]);
+      return a && s !== undefined ? [a[0] * s, a[1] * s, a[2] * s] : undefined;
+    }
+    case 'dist': {
+      const a = vec(args[0]);
+      const b = vec(args[1]);
+      return a && b ? Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) : undefined;
+    }
+    case 'offset': {
+      const a = vec(args[0]);
+      const d = vec(args[1]);
+      return a && d ? [a[0] + d[0], a[1] + d[1], a[2] + d[2]] : undefined;
+    }
+    case 'basis': {
+      const dir = args[0];
+      return typeof dir === 'string' && ['north', 'east', 'south', 'west'].includes(dir)
+        ? cardinalBasis(dir as 'north' | 'east' | 'south' | 'west')
+        : undefined;
+    }
+    default:
+      return binary(op, args[0], args[1]);
+  }
+}
+
+function binary(op: string, a: unknown, b: unknown): unknown {
+  if (op === '==' || op === '!=') {
+    if (a === undefined || b === undefined) return undefined;
+    return op === '==' ? deepEqual(a, b) : !deepEqual(a, b);
+  }
+  if (op === '+' && (typeof a === 'string' || typeof b === 'string')) {
+    if (a === undefined || b === undefined) return undefined;
+    return String(a) + String(b);
+  }
+  const x = num(a);
+  const y = num(b);
+  if (x === undefined || y === undefined) return undefined;
+  switch (op) {
+    case '+': return x + y;
+    case '-': return x - y;
+    case '*': return x * y;
+    case '/': return y === 0 ? undefined : x / y;
+    case '%': return y === 0 ? undefined : x % y;
+    case '<': return x < y;
+    case '<=': return x <= y;
+    case '>': return x > y;
+    case '>=': return x >= y;
+    default: return undefined;
+  }
+}
+
+function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
+  const store = ctx.store;
+  switch (q.kind) {
+    case 'self':
+      return selfField(store, q.field);
+    case 'block': {
+      const pos = vec(evalExpr(q.pos, ctx));
+      if (!pos) return undefined;
+      const f = store.blockAt(pos);
+      return isUnknown(f) ? undefined : f.value;
+    }
+    case 'match_block': {
+      const pos = vec(evalExpr(q.pos, ctx));
+      const expect = evalExpr(q.expect, ctx);
+      if (!pos || !isBlockSpec(expect)) return undefined;
+      const f = store.blockAt(pos);
+      return isUnknown(f) ? undefined : matchBlockSpec(f.value, expect);
+    }
+    case 'block_prop': {
+      const pos = vec(evalExpr(q.pos, ctx));
+      if (!pos) return undefined;
+      const f = store.blockAt(pos);
+      if (isUnknown(f)) return undefined;
+      const spec = f.value;
+      if (q.prop === 'is_air') return normalizeId(spec.id) === 'minecraft:air';
+      if (q.prop === 'is_fluid') return spec.fluid !== undefined;
+      if (q.prop === 'is_hazard') return store.hazards.isHazard(spec);
+      return !normalizeId(spec.id).endsWith('air') && !store.hazards.isFluid(spec);
+    }
+    case 'crosshair':
+      // The evaluator is synchronous and side-effect free; raycast remains an explicit L1 call.
+      return undefined;
+    case 'inv_count': {
+      const item = evalExpr(q.item, ctx);
+      return typeof item === 'string' ? (store.inventoryCounts().get(normalizeId(item)) ?? 0) : undefined;
+    }
+    case 'inv_slot': {
+      const slot = num(evalExpr(q.invSlot, ctx));
+      return slot === undefined ? undefined : store.inventory?.value.find((s) => s.invSlot === slot) ?? null;
+    }
+    case 'window_slot': {
+      const slot = num(evalExpr(q.menuSlot, ctx));
+      return slot === undefined ? undefined : store.window?.value.slots.find((s) => s.menuSlot === slot)?.stack ?? null;
+    }
+    case 'cursor':
+      return store.window?.value.carried ?? null;
+    case 'find_slot': {
+      const item = q.item ? evalExpr(q.item, ctx) : undefined;
+      const pools = q.scope === 'inv'
+        ? (store.inventory?.value ?? []).map((s) => ({ slot: s.invSlot, stack: s }))
+        : (store.window?.value.slots ?? []).map((s) => ({ slot: s.menuSlot, stack: s.stack }));
+      for (const p of pools) {
+        const matches = q.empty === true ? p.stack === null : p.stack !== null && (item === undefined || p.stack.item === normalizeId(String(item)));
+        if (matches) return p.slot;
+      }
+      return null;
+    }
+    case 'object_cells':
+    case 'area_cells':
+      return [];
+    case 'entities': {
+      const self = store.self?.value;
+      let out = store.entityList();
+      if (q.filter?.hostile !== undefined) {
+        const want = evalExpr(q.filter.hostile, ctx);
+        if (want === true) out = out.filter((e) => e.hostile);
+        if (want === false) out = out.filter((e) => !e.hostile);
+      }
+      if (q.filter?.type !== undefined) {
+        const want = evalExpr(q.filter.type, ctx);
+        if (typeof want === 'string') out = out.filter((e) => e.type === normalizeId(want));
+      }
+      if (q.filter?.radius !== undefined && self) {
+        const r = num(evalExpr(q.filter.radius, ctx));
+        if (r !== undefined) out = out.filter((e) => Math.hypot(e.pos[0] - self.pos[0], e.pos[1] - self.pos[1], e.pos[2] - self.pos[2]) <= r);
+      }
+      return out;
+    }
+    case 'nearest_hostile_dist': {
+      const self = store.self?.value;
+      if (!self) return undefined;
+      let best: number | undefined;
+      for (const e of store.entityList()) {
+        if (!e.hostile) continue;
+        const d = Math.hypot(e.pos[0] - self.pos[0], e.pos[1] - self.pos[1], e.pos[2] - self.pos[2]);
+        if (best === undefined || d < best) best = d;
+      }
+      return best;
+    }
+    case 'hazard_adjacent': {
+      const self = store.self?.value;
+      if (!self) return undefined;
+      const [x, y, z] = self.feetCell;
+      for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
+        const f = store.blockAt([x + dx, y + dy, z + dz]);
+        if (isUnknown(f)) continue;
+        if (store.hazards.isHazard(f.value)) return true;
+      }
+      return false;
+    }
+    case 'entity_alive': {
+      const id = num(evalExpr(q.entityId, ctx));
+      if (id === undefined) return undefined;
+      const e = store.entities.get(id);
+      return e !== undefined && (e.hp === undefined || e.hp > 0);
+    }
+  }
+}
+
+function selfField(store: WorldStore, field: SelfField): unknown {
+  const self = store.self?.value;
+  if (!self) return undefined;
+  switch (field) {
+    case 'pos': return self.pos;
+    case 'feet_cell': return self.feetCell;
+    case 'hp': return self.hp;
+    case 'food': return self.food;
+    case 'air_ticks': return self.airTicks;
+    case 'air_pct': return self.airPct;
+    case 'on_ground': return self.onGround;
+    case 'attack_cooldown': return self.attackCooldown;
+    case 'window_id': return self.windowId;
+    case 'held_item': return self.mainHand?.item ?? null;
+    case 'held_durability_left': {
+      const m = self.mainHand?.meta;
+      return m?.damage !== undefined && m.maxDamage !== undefined ? m.maxDamage - m.damage : undefined;
+    }
+    case 'tick': return store.serverTick;
+    case 'yaw': return self.yaw;
+    case 'pitch': return self.pitch;
+    case 'facing': return self.facing;
+    case 'in_lava': return self.inLava;
+    case 'in_water': return self.inWater;
+    case 'block_light': return self.blockLight;
+    case 'sky_light': return self.skyLight;
+    case 'light': return self.light;
+    case 'dimension': return self.dimension;
+    case 'weather': return self.weather;
+    case 'time_of_day': return self.dayTime >= 13000 && self.dayTime < 23000 ? 'night' : 'day';
+  }
+}
+
+function withVar(ctx: ExprContext, name: string, value: unknown): ExprContext {
+  const vars = new Map(ctx.vars ?? []);
+  vars.set(name, value);
+  return { store: ctx.store, vars };
+}
+
+function num(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function vec(v: unknown): Vec3 | undefined {
+  if (!Array.isArray(v) || v.length < 3) return undefined;
+  const [x, y, z] = v;
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return undefined;
+  return [x, y, z];
+}
+
+function isBlockSpec(v: unknown): v is BlockSpec {
+  return typeof v === 'object' && v !== null && typeof (v as { id?: unknown }).id === 'string';
+}
+
+function compare(a: unknown, b: unknown): number {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return String(a).localeCompare(String(b));
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function entityListOf(value: unknown): EntityFact[] {
+  return Array.isArray(value) ? value.filter((v): v is EntityFact => typeof v === 'object' && v !== null && 'id' in v) : [];
+}

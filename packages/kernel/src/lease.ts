@@ -1,0 +1,180 @@
+// The single body lock and preemption arbiter (spec §6.1-1).
+// P0 reflex/stop > P1 guard > P2 watch.preempt > P3 normal action.
+// Guards/reflex/watchers never call body.motion.stop() themselves; they call preempt().
+
+import type { BodyPort, FailureReason } from '@mc-agent/schema';
+
+export type LeasePriority = 0 | 1 | 2 | 3;
+
+export interface LeaseInfo {
+  id: string;
+  priority: LeasePriority;
+  label: string;
+}
+
+export class LeaseBusyError extends Error {
+  constructor(readonly priority: LeasePriority, readonly label: string, readonly holder: LeaseInfo) {
+    super(`body busy: ${holder.label} (P${holder.priority})`);
+    this.name = 'LeaseBusyError';
+  }
+}
+
+export interface PreemptRecord {
+  priority: LeasePriority;
+  reason: FailureReason;
+  detail?: string;
+  held: LeaseInfo | null;
+}
+
+interface LeaseEntry extends LeaseInfo {
+  controller: AbortController;
+  done: Promise<void>;
+  resolveDone: () => void;
+}
+
+export class BodyLease {
+  private current: LeaseEntry | null = null;
+  private nextId = 1;
+  private transition: Promise<unknown> = Promise.resolve();
+  private readonly idleListeners = new Set<(idle: boolean) => void>();
+  private lastPreempted: PreemptRecord | null = null;
+
+  constructor(private readonly body: BodyPort) {}
+
+  get busy(): boolean {
+    return this.current !== null;
+  }
+
+  get idle(): boolean {
+    return this.current === null;
+  }
+
+  get info(): LeaseInfo | null {
+    return this.current ? { id: this.current.id, priority: this.current.priority, label: this.current.label } : null;
+  }
+
+  /** The controller of the currently held lease, for ProgressWatchdog attachment. */
+  get currentController(): AbortController | null {
+    return this.current?.controller ?? null;
+  }
+
+  get lastPreempt(): PreemptRecord | null {
+    return this.lastPreempted;
+  }
+
+  onIdleChange(listener: (idle: boolean) => void): () => void {
+    this.idleListeners.add(listener);
+    return () => this.idleListeners.delete(listener);
+  }
+
+  async acquire<T>(
+    priority: LeasePriority,
+    label: string,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    const entry = await this.claim(priority, label);
+    try {
+      return await fn(entry.controller.signal, entry.controller);
+    } finally {
+      this.release(entry);
+    }
+  }
+
+  /**
+   * The only interruption entry. It aborts the holder and performs the 1-tick hard stop.
+   * Same-priority P3 is accepted so a ProgressWatchdog can end its own lease.
+   */
+  async preempt(priority: LeasePriority, reason: FailureReason, detail?: string): Promise<void> {
+    const cur = this.current;
+    if (!cur) return;
+    const can = priority === 0 || priority < cur.priority || (priority === 3 && cur.priority === 3);
+    if (!can) return;
+    this.lastPreempted = { priority, reason, ...(detail !== undefined ? { detail } : {}), held: this.info };
+    cur.controller.abort({ reason, detail });
+    try {
+      await this.body.motion.stop();
+    } catch {
+      /* the stop receipt is best-effort; the abort still ends the lease */
+    }
+    await Promise.race([cur.done, sleep(1000)]);
+  }
+
+  /** User body.motion.stop path: always P0 and always hard-stops the driver. */
+  async stop(): Promise<void> {
+    if (this.current) await this.preempt(0, 'cancelled');
+    else await this.body.motion.stop().catch(() => {});
+  }
+
+  private async claim(priority: LeasePriority, label: string): Promise<LeaseEntry> {
+    return this.withTransition(async () => {
+      for (;;) {
+        const cur = this.current;
+        if (!cur) break;
+        if (priority < cur.priority) {
+          await this.preempt(priority, preemptReason(priority));
+          continue;
+        }
+        throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
+      }
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const entry: LeaseEntry = {
+        id: `lease-${this.nextId++}`,
+        priority,
+        label,
+        controller: new AbortController(),
+        done,
+        resolveDone,
+      };
+      this.current = entry;
+      this.notifyIdle(false);
+      return entry;
+    });
+  }
+
+  /** Serializes only the lock transition; the held action never holds this mutex. */
+  private async withTransition<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.transition;
+    let release!: () => void;
+    this.transition = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private release(entry: LeaseEntry): void {
+    entry.resolveDone();
+    if (this.current === entry) {
+      this.current = null;
+      this.notifyIdle(true);
+    }
+  }
+
+  private notifyIdle(idle: boolean): void {
+    for (const listener of [...this.idleListeners]) {
+      try {
+        listener(idle);
+      } catch {
+        /* listeners must never break the lock */
+      }
+    }
+  }
+}
+
+function preemptReason(priority: LeasePriority): FailureReason {
+  if (priority === 0) return 'reflex_triggered';
+  if (priority === 1) return 'guard_tripped';
+  if (priority === 2) return 'watch_preempted';
+  return 'stalled';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

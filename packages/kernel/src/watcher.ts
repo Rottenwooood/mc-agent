@@ -1,0 +1,174 @@
+// Background watcher manager (spec §6.1-5): predicate/timer/at_tick/any_of,
+// notify mailbox or P2 preemption. Predicate unknown never fires.
+
+import type { Expr, WatchSpec } from '@mc-agent/schema';
+import type { WorldStore } from '@mc-agent/world/v2';
+import type { AlertMailbox } from './alerts.js';
+import { evalTri } from './expr.js';
+import type { BodyLease } from './lease.js';
+
+export type WatchPolicy = 'notify' | 'preempt';
+
+export interface WatchRegistration {
+  id: string;
+  spec: WatchSpec;
+  policy: WatchPolicy;
+  once: boolean;
+}
+
+export interface WatchDescription extends WatchRegistration {
+  createdAtTick: number;
+  fired: boolean;
+  lastValue?: true | false | undefined;
+}
+
+export interface AwaitResult {
+  matched: boolean;
+  ticks: number;
+  reason: 'matched' | 'budget_exceeded';
+}
+
+export class WatcherManager {
+  private readonly watches = new Map<string, WatchDescription>();
+  private readonly unsubs: Array<() => void> = [];
+  private started = false;
+  private stopped = false;
+  private scheduled = false;
+
+  constructor(
+    private readonly store: WorldStore,
+    private readonly lease: BodyLease,
+    private readonly alerts: AlertMailbox,
+  ) {}
+
+  start(): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    for (const kind of ['self_tick', 'block_changed', 'entity_delta', 'inventory_changed', 'window_changed'] as const) {
+      this.unsubs.push(this.store.eventBus.on(kind, () => this.schedule()));
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const unsub of this.unsubs.splice(0)) unsub();
+  }
+
+  add(id: string, spec: WatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
+    if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
+    const record: WatchDescription = { id, spec, policy, once, createdAtTick: this.store.serverTick, fired: false };
+    this.watches.set(id, record);
+    this.evaluate();
+    return record;
+  }
+
+  remove(id?: string): string[] {
+    if (id === undefined) {
+      const ids = [...this.watches.keys()];
+      this.watches.clear();
+      return ids;
+    }
+    return this.watches.delete(id) ? [id] : [];
+  }
+
+  list(): WatchDescription[] {
+    return [...this.watches.values()];
+  }
+
+  /** Active wait: event-driven until expression or tick budget. Guards are owned by the caller. */
+  await(until: Expr | undefined, maxTicks: number, ids?: string[]): Promise<AwaitResult> {
+    const start = this.store.serverTick;
+    const watched = ids ? new Set(ids) : undefined;
+    const known = watched ? new Set([...watched].filter((id) => this.watches.has(id))) : undefined;
+    if (!until && !watched) return Promise.resolve({ matched: true, ticks: 0, reason: 'matched' });
+    return new Promise<AwaitResult>((resolve) => {
+      let unsub: () => void = () => {};
+      const done = (result: AwaitResult): void => {
+        unsub();
+        resolve(result);
+      };
+      unsub = this.store.eventBus.on('self_tick', (f) => {
+        const ticks = f.tick - start;
+        if (until && evalTri(until, { store: this.store }) === true) {
+          done({ matched: true, ticks, reason: 'matched' });
+          return;
+        }
+        if (watched && known) {
+          for (const id of watched) {
+            const rec = this.watches.get(id);
+            if (rec?.fired === true || (known.has(id) && !rec)) {
+              done({ matched: true, ticks, reason: 'matched' });
+              return;
+            }
+          }
+        }
+        if (ticks >= maxTicks) done({ matched: false, ticks, reason: 'budget_exceeded' });
+      });
+      if (this.stopped) done({ matched: false, ticks: 0, reason: 'budget_exceeded' });
+    });
+  }
+
+  private schedule(): void {
+    if (this.scheduled || this.stopped) return;
+    this.scheduled = true;
+    queueMicrotask(() => {
+      this.scheduled = false;
+      this.evaluate();
+    });
+  }
+
+  private evaluate(): void {
+    if (this.stopped) return;
+    const tick = this.store.serverTick;
+    for (const record of [...this.watches.values()]) {
+      const value = this.evaluateSpec(record.spec, record, tick);
+      if (record.once) {
+        if (record.fired || value !== true) continue;
+        record.fired = true;
+        this.fire(record, tick);
+        this.watches.delete(record.id);
+        continue;
+      }
+      const rising = value === true && record.lastValue !== true;
+      record.lastValue = value;
+      if (value === false) record.fired = false;
+      if (rising) {
+        record.fired = true;
+        this.fire(record, tick);
+      }
+    }
+  }
+
+  private evaluateSpec(spec: WatchSpec, record: WatchDescription, tick: number): true | false | undefined {
+    switch (spec.kind) {
+      case 'predicate':
+        return evalTri(spec.predicate, { store: this.store });
+      case 'timer':
+        return tick >= record.createdAtTick + Math.max(0, spec.afterTicks) ? true : false;
+      case 'at_tick':
+        return tick >= spec.serverTick ? true : false;
+      case 'any_of': {
+        let unknown = false;
+        for (const branch of spec.branches) {
+          const v = this.evaluateSpec(branch, record, tick);
+          if (v === true) return true;
+          if (v === undefined) unknown = true;
+        }
+        return unknown ? undefined : false;
+      }
+    }
+  }
+
+  private fire(record: WatchDescription, tick: number): void {
+    this.alerts.push({
+      watchId: record.id,
+      tick,
+      policy: record.policy,
+      reason: record.policy === 'preempt' ? 'watch_preempted' : 'watch_matched',
+      data: { spec: record.spec },
+    });
+    if (record.policy === 'preempt') {
+      void this.lease.preempt(2, 'watch_preempted', record.id).catch(() => {});
+    }
+  }
+}

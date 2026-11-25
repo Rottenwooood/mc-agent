@@ -23,6 +23,7 @@ public class ClientControllerMod implements ClientModInitializer {
 
     private ControlDispatcher dispatcher;
     private PlayerActions actions;
+    private ControlSocketServer socket;
     private boolean started;
 
     @Override
@@ -53,8 +54,12 @@ public class ClientControllerMod implements ClientModInitializer {
         actions = new PlayerActions(client, input);
         ClientReads reads = new ClientReads(client);
         dispatcher = new ControlDispatcher(client);
-        ControlHttp.start(controlPort(), client, dispatcher, actions, reads);
-        LOGGER.info("[mcagent] client controller ready (mod {}, control HTTP {})", MOD_VERSION, ControlHttp.address());
+        socket = new ControlSocketServer(controlPort(), client, dispatcher, actions);
+        socket.start();
+        // Legacy ControlPort still has a real caller until the app layer migrates; keep it on 8767.
+        ControlHttp.start(controlPort() + 1, client, dispatcher, actions, reads);
+        LOGGER.info("[mcagent] client controller ready (mod {}, BodyPort socket {}, legacy HTTP {})",
+                MOD_VERSION, socket.address(), ControlHttp.address());
     }
 
     private static int controlPort() {

@@ -1,0 +1,86 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import net from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
+
+interface Frame { id: number; op: string; args: Record<string, unknown> }
+
+describe('ClientModBodyAdapter', () => {
+  let server: net.Server;
+  let port: number;
+  let frames: Frame[];
+  let sockets: net.Socket[] = [];
+
+  beforeEach(async () => {
+    frames = [];
+    sockets = [];
+    server = net.createServer((socket) => {
+      sockets.push(socket);
+      let buf = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        buf += chunk;
+        for (;;) {
+          const nl = buf.indexOf('\n');
+          if (nl < 0) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const frame = JSON.parse(line) as Frame;
+          frames.push(frame);
+          if (frame.id === 0) continue;
+          const respond = (): void => {
+            if (frame.op === 'session.state') {
+              socket.write(JSON.stringify({
+                id: frame.id,
+                receipt: { accepted: true, code: 'ok' },
+                result: { connected: true, sessionControllable: false, backend: 'client-mod' },
+              }) + '\n');
+            } else {
+              socket.write(JSON.stringify({ id: frame.id, receipt: { accepted: true, code: 'ok' } }) + '\n');
+            }
+          };
+          if (frame.op === 'motion.steer') setTimeout(respond, 200);
+          else respond();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+
+  afterEach(async () => {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('maps channel methods to JSON-Lines ops and parses receipts', async () => {
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    expect((await body.motion.walk([3, 64, 4], { range: 1 })).accepted).toBe(true);
+    expect((await body.hand.useBlock([1, 64, 2], 'north', { hitUv: [0.5, 0.8] })).accepted).toBe(true);
+    expect((await body.window.click(3, 'swap_hotbar', 2)).accepted).toBe(true);
+    const state = await body.session.state();
+    expect(state.backend).toBe('client-mod');
+    expect(frames.map((f) => f.op)).toEqual(['motion.walk', 'hand.useBlock', 'window.click', 'session.state']);
+    expect(frames[0]!.args).toMatchObject({ pos: [3, 64, 4], range: 1 });
+    expect(frames[1]!.args).toMatchObject({ pos: [1, 64, 2], face: 'north', hitUv: [0.5, 0.8] });
+    expect(frames[2]!.args).toMatchObject({ menuSlot: 3, mode: 'swap_hotbar', hotbar: 2 });
+    await body.close();
+  });
+
+  it('sends an out-of-band stop on abort and never waits for it', async () => {
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 5000 });
+    const ctrl = new AbortController();
+    const pending = body.motion.steer({ forward: true }, 100, { signal: ctrl.signal });
+    await new Promise((r) => setTimeout(r, 50));
+    ctrl.abort();
+    const receipt = await pending;
+    expect(receipt.code).toBe('cancelled');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(frames.some((f) => f.id === 0 && f.op === 'motion.stop')).toBe(true);
+    await body.motion.stop();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(frames.filter((f) => f.id === 0 && f.op === 'motion.stop')).toHaveLength(2);
+    await body.close();
+  });
+});

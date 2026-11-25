@@ -26,7 +26,7 @@ export interface ControlConfig {
 
 export function controlConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ControlConfig {
   const cfg: ControlConfig = {
-    baseUrl: env.MCAGENT_CONTROL_URL ?? 'http://127.0.0.1:8766',
+    baseUrl: env.MCAGENT_CONTROL_URL ?? 'http://127.0.0.1:8767',
     timeoutMs: Number(env.MCAGENT_CONTROL_TIMEOUT_MS ?? 120000),
   };
   const token = env.MCAGENT_CONTROL_TOKEN;

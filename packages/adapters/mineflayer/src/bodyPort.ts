@@ -1,0 +1,497 @@
+// Thin Mineflayer BodyPort (spec §4.3). No L1 policy: only player-legal primitives.
+// Strict LOS for mining, pure walking (canDig=false), 7 native click modes, 1-tick stop.
+
+import mineflayer from 'mineflayer';
+import pathfinderPkg from 'mineflayer-pathfinder';
+import mcDataFactory from 'minecraft-data';
+import vec3 from 'vec3';
+import type {
+  AbortOpts,
+  BodyPort,
+  BodyState,
+  ClickMode,
+  ConnectOptions,
+  ControlFlags,
+  Face,
+  Hand,
+  Receipt,
+  Vec3,
+} from '@mc-agent/schema';
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const { pathfinder, Movements, goals } = pathfinderPkg as any;
+const V = (p: Vec3): any => new (vec3 as any)(p[0], p[1], p[2]);
+const FACE_VEC: Record<Face, Vec3> = {
+  north: [0, 0, -1], south: [0, 0, 1], east: [1, 0, 0], west: [-1, 0, 0], up: [0, 1, 0], down: [0, -1, 0],
+};
+const MODE: Record<ClickMode, { button: number; mode: number }> = {
+  left: { button: 0, mode: 0 },
+  right: { button: 1, mode: 0 },
+  shift_left: { button: 0, mode: 1 },
+  shift_right: { button: 1, mode: 1 },
+  swap_hotbar: { button: 0, mode: 2 },
+  drop_one: { button: 0, mode: 4 },
+  drop_stack: { button: 1, mode: 4 },
+};
+
+export interface MineflayerBodyOptions {
+  host?: string;
+  port?: number;
+  username?: string;
+  version?: string;
+}
+
+const ok = (detail?: string): Receipt => ({ accepted: true, code: 'ok', ...(detail ? { detail } : {}) });
+const no = (code: NonNullable<Receipt['code']>, detail?: string): Receipt => ({ accepted: false, code, ...(detail ? { detail } : {}) });
+const cancelled = (): Receipt => ({ accepted: true, code: 'cancelled' });
+
+export class MineflayerBodyAdapter implements BodyPort {
+  private bot: any = null;
+  private opts: MineflayerBodyOptions;
+  /** Internal stop controllers for pending motion/hand calls (body.motion.stop must cancel them). */
+  private readonly active = new Set<AbortController>();
+
+  constructor(opts: MineflayerBodyOptions = {}) {
+    this.opts = { ...opts };
+  }
+
+  get ready(): boolean {
+    return this.bot !== null && this.bot.entity != null;
+  }
+
+  private endpoint(o: MineflayerBodyOptions = this.opts): { host: string; port: number; username: string; version: string } {
+    return {
+      host: o.host ?? process.env.MC_HOST ?? '127.0.0.1',
+      port: o.port ?? Number(process.env.MC_PORT ?? 25565),
+      username: o.username ?? process.env.MC_USER ?? 'Bot',
+      version: o.version ?? process.env.MC_VERSION ?? '1.20.1',
+    };
+  }
+
+  readonly motion: BodyPort['motion'] = {
+    aim: async (target) => {
+      const bot = this.b();
+      try {
+        if ('yaw' in target) await bot.look(target.yaw, target.pitch, true);
+        else await bot.lookAt(V(target.pos), true);
+        return ok();
+      } catch (e) {
+        return no('error', msg(e));
+      }
+    },
+    steer: async (controls, maxTicks, opts) => {
+      if (opts?.signal?.aborted) return cancelled();
+      const op = this.begin(opts?.signal);
+      try {
+        this.applyControls(controls);
+        const aborted = await sleep(maxTicks * 50, op.signal);
+        return aborted ? cancelled() : ok();
+      } finally {
+        this.applyControls({});
+        op.end();
+      }
+    },
+    walk: async (pos, opts) => {
+      const bot = this.b();
+      if (opts.signal?.aborted) return cancelled();
+      const op = this.begin(opts.signal);
+      try {
+        this.strictMovements(bot);
+        const goal = new goals.GoalNear(pos[0], pos[1], pos[2], Math.max(0, Math.floor(opts.range)));
+        const pre = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, opts.thinkTimeoutMs ?? 300);
+        if (!pre || pre.status !== 'success') return no('no_path', `path status ${pre?.status ?? 'none'}`);
+        if (op.signal.aborted) return cancelled();
+        await raceAbort(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
+        return op.signal.aborted ? cancelled() : ok();
+      } catch (e) {
+        if (op.signal.aborted) return cancelled();
+        return no('no_path', msg(e));
+      } finally {
+        op.end();
+      }
+    },
+    track: async (entityId, maxTicks, opts) => {
+      if (opts?.signal?.aborted) return cancelled();
+      const bot = this.b();
+      const op = this.begin(opts?.signal);
+      try {
+        const end = Date.now() + maxTicks * 50;
+        while (Date.now() < end) {
+          if (op.signal.aborted) return cancelled();
+          const e = bot.entities[entityId];
+          if (!e) return no('error', 'entity gone');
+          try {
+            await bot.lookAt(e.position.offset(0, e.height ? e.height * 0.5 : 0.9, 0), true);
+          } catch {
+            /* transient view errors do not end tracking */
+          }
+          const aborted = await sleep(50, op.signal);
+          if (aborted) return cancelled();
+        }
+        return ok();
+      } finally {
+        op.end();
+      }
+    },
+    stop: async () => {
+      for (const ctl of this.active) ctl.abort();
+      this.hardStop();
+    },
+  };
+
+  readonly hand: BodyPort['hand'] = {
+    select: async (slot) => {
+      const bot = this.b();
+      if (!Number.isInteger(slot) || slot < 0 || slot > 8) return no('error', 'slot must be 0..8');
+      bot.setQuickBarSlot(slot);
+      return ok();
+    },
+    mine: async (pos, face, opts) => {
+      const bot = this.b();
+      if (opts?.signal?.aborted) return cancelled();
+      const op = this.begin(opts?.signal);
+      const block = bot.blockAt(V(pos));
+      if (!block) { op.end(); return no('error', 'no block at position'); }
+      const target = block.position;
+      const direction = FACE_VEC[face];
+      const faceCenter = target.offset(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
+      const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+      const dir = faceCenter.minus(eye);
+      const distToFace = dir.norm();
+      if (distToFace > 4.5) { op.end(); return no('out_of_reach', `${distToFace.toFixed(2)} blocks`); }
+      dir.normalize();
+      // prismarine-world's raycast ordering is not guaranteed for a generic matcher; sample the
+      // segment first so an occluder can never be skipped just because the target is also solid.
+      const solid = (b: any): boolean => b !== null && b !== undefined && b.boundingBox !== 'empty' && (b.shapes?.length ?? 1) > 0;
+      const steps = Math.max(1, Math.ceil(distToFace / 0.1));
+      for (let i = 1; i < steps; i += 1) {
+        const t = (i / steps) * distToFace;
+        const sample = eye.offset(dir.x * t, dir.y * t, dir.z * t).floored();
+        const b = bot.blockAt(sample);
+        if (b && !b.position.equals(target) && solid(b)) {
+          op.end();
+          return { accepted: false, code: 'blocked_by', detail: 'line of sight is occluded', blocker: { pos: [b.position.x, b.position.y, b.position.z], block: b.name } };
+        }
+      }
+      const match = (inputBlock: any): boolean => inputBlock.position.equals(target);
+      const hit = bot.world.raycast(eye, dir, 4.5, match);
+      if (!hit || !hit.position.equals(target)) {
+        op.end();
+        return {
+          accepted: false,
+          code: 'blocked_by',
+          detail: 'first LOS hit is not the target',
+          ...(hit ? { blocker: { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } } : {}),
+        };
+      }
+      try {
+        await bot.lookAt(faceCenter, true);
+        await sleep(50, op.signal);
+        if (op.signal.aborted) return cancelled();
+        await raceAbort(bot.dig(block), op.signal, () => {
+          try { bot.stopDigging(); } catch { /* ignore */ }
+        });
+        return op.signal.aborted ? cancelled() : ok();
+      } catch (e) {
+        if (op.signal.aborted) return cancelled();
+        return no('error', msg(e));
+      } finally {
+        op.end();
+      }
+    },
+    useBlock: async (pos, face, opts) => {
+      const bot = this.b();
+      const block = bot.blockAt(V(pos));
+      if (!block) return no('error', 'no block at position');
+      const direction = FACE_VEC[face];
+      const center = new (vec3 as any)(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
+      const uv = opts?.hitUv ?? [0.5, 0.5];
+      try {
+        if (opts?.sneak) bot.setControlState('sneak', true);
+        await bot.lookAt(block.position.offset(center.x, center.y, center.z), true);
+        await bot.activateBlock(block, V(direction), new (vec3 as any)(uv[0], uv[1], 0.5));
+        await sleep(50);
+        return ok();
+      } catch (e) {
+        return no('error', msg(e));
+      } finally {
+        if (opts?.sneak) {
+          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+        }
+      }
+    },
+    useEntity: async (entityId, opts) => {
+      const bot = this.b();
+      const e = bot.entities[entityId];
+      if (!e) return no('error', 'entity not found');
+      try {
+        if (opts?.hand === 'off') bot.setQuickBarSlot(bot.quickBarSlot);
+        if (opts?.sneak) bot.setControlState('sneak', true);
+        await bot.useOn(e);
+        await sleep(50);
+        return ok();
+      } catch (err) {
+        return no('error', msg(err));
+      } finally {
+        if (opts?.sneak) {
+          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+        }
+      }
+    },
+    attack: async (entityId) => {
+      const bot = this.b();
+      const e = bot.entities[entityId];
+      if (!e) return no('error', 'entity not found');
+      try {
+        await bot.lookAt(e.position.offset(0, (e.height ?? 1.8) * 0.5, 0), true);
+        bot.attack(e);
+        return ok();
+      } catch (err) {
+        return no('error', msg(err));
+      }
+    },
+    hold: async (hand, maxTicks, opts) => {
+      const bot = this.b();
+      const op = this.begin(opts?.signal);
+      try {
+        bot.activateItem(hand === 'off');
+        const aborted = await sleep(maxTicks * 50, op.signal);
+        return aborted ? cancelled() : ok();
+      } catch (e) {
+        return no('error', msg(e));
+      } finally {
+        try { bot.deactivateItem(); } catch { /* ignore */ }
+        op.end();
+      }
+    },
+  };
+
+  readonly window: BodyPort['window'] = {
+    click: async (menuSlot, mode: ClickMode, hotbar) => {
+      const bot = this.b();
+      const m = MODE[mode]!;
+      try {
+        const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
+        await bot.clickWindow(menuSlot, button, m.mode);
+        await sleep(50);
+        return ok();
+      } catch (e) {
+        return no('invalid_window', msg(e));
+      }
+    },
+    button: async (buttonId) => {
+      const bot = this.b();
+      const win = bot.currentWindow;
+      if (!win) return no('invalid_window', 'no open window');
+      bot._client.write('click_window_button', { windowId: win.id, buttonId });
+      await sleep(50);
+      return ok();
+    },
+    rename: async (text) => {
+      const bot = this.b();
+      if (!bot.currentWindow) return no('invalid_window', 'no open window');
+      bot._client.write('name_item', { name: text });
+      await sleep(50);
+      return ok();
+    },
+    trade: async (index) => {
+      const bot = this.b();
+      if (!bot.currentWindow) return no('invalid_window', 'no open window');
+      bot._client.write('select_trade', { slot: index });
+      await sleep(50);
+      return ok();
+    },
+    close: async () => {
+      const bot = this.b();
+      try {
+        if (bot.currentWindow) await bot.closeWindow(bot.currentWindow);
+        return ok();
+      } catch (e) {
+        return no('invalid_window', msg(e));
+      }
+    },
+  };
+
+  readonly session: BodyPort['session'] = {
+    state: async () => this.state(),
+    join: async (opts = {}) => {
+      if (this.bot) return ok('already connected');
+      try {
+        await this.connect(opts);
+        return ok();
+      } catch (e) {
+        return no('error', msg(e));
+      }
+    },
+    leave: async () => {
+      const bot = this.bot;
+      this.bot = null;
+      if (!bot) return ok('not connected');
+      try { bot.quit('leave'); } catch { /* ignore */ }
+      return ok();
+    },
+    respawn: async () => {
+      const bot = this.b();
+      try {
+        if (typeof bot.respawn === 'function') bot.respawn();
+        else bot._client.write('client_command', { actionId: 0 });
+        await sleep(100);
+        return ok();
+      } catch (e) {
+        return no('error', msg(e));
+      }
+    },
+    chat: async (message) => {
+      try { this.b().chat(message); return ok(); } catch (e) { return no('error', msg(e)); }
+    },
+    command: async (cmd) => {
+      try { this.b().chat(cmd.startsWith('/') ? cmd : `/${cmd}`); return ok(); } catch (e) { return no('error', msg(e)); }
+    },
+  };
+
+  async state(): Promise<BodyState> {
+    const e = this.endpoint();
+    return {
+      connected: this.ready,
+      sessionControllable: true,
+      backend: 'mineflayer',
+      server: `${e.host}:${e.port}`,
+      username: e.username,
+    };
+  }
+
+  async connect(opts: ConnectOptions = {}): Promise<void> {
+    if (this.bot) return;
+    const merged: MineflayerBodyOptions = { ...this.opts };
+    if (opts.host !== undefined) merged.host = opts.host;
+    if (opts.port !== undefined) merged.port = opts.port;
+    if (opts.username !== undefined) merged.username = opts.username;
+    if (opts.version !== undefined) merged.version = opts.version;
+    const e = this.endpoint(merged);
+    const bot = mineflayer.createBot({
+      host: e.host,
+      port: e.port,
+      username: e.username,
+      version: e.version,
+      auth: 'offline',
+      disableChatSigning: true,
+    } as mineflayer.BotOptions);
+    await new Promise<void>((resolve, reject) => {
+      bot.once('spawn', () => resolve());
+      bot.once('error', (err: unknown) => reject(err));
+      bot.once('kicked', (r: unknown) => reject(new Error(`kicked: ${JSON.stringify(r)}`)));
+      bot.once('end', (r: unknown) => reject(new Error(`ended: ${String(r)}`)));
+    });
+    bot.loadPlugin(pathfinder);
+    this.bot = bot;
+    this.opts = merged;
+    this.strictMovements(bot);
+  }
+
+  private b(): any {
+    if (!this.bot) throw new Error('bot not connected');
+    return this.bot;
+  }
+
+  private strictMovements(bot: any): void {
+    const mcData = bot.registry ?? mcDataFactory(bot.version);
+    const moves = new Movements(bot, mcData);
+    moves.canDig = false;
+    moves.allow1by1towers = false;
+    moves.allowParkour = false;
+    moves.canOpenDoors = false;
+    moves.allowSprinting = true;
+    bot.pathfinder?.setMovements?.(moves);
+  }
+
+  private applyControls(flags: ControlFlags): void {
+    const bot = this.bot;
+    if (!bot) return;
+    for (const name of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'] as const) {
+      try { bot.setControlState(name, flags[name] === true); } catch { /* ignore */ }
+    }
+  }
+
+  private begin(external?: AbortSignal): { signal: AbortSignal; end: () => void } {
+    const internal = new AbortController();
+    this.active.add(internal);
+    const signal = anySignal(external, internal.signal);
+    return {
+      signal,
+      end: () => {
+        this.active.delete(internal);
+      },
+    };
+  }
+
+  private hardStop(): void {
+    const bot = this.bot;
+    if (!bot) return;
+    try { bot.pathfinder?.stop(); } catch { /* ignore */ }
+    try { bot.clearControlStates(); } catch { /* ignore */ }
+    try { bot.stopDigging(); } catch { /* ignore */ }
+    try { bot.deactivateItem(); } catch { /* ignore */ }
+  }
+}
+
+function anySignal(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
+  if (!a) return b;
+  const ctl = new AbortController();
+  const done = (): void => ctl.abort();
+  if (a.aborted || b.aborted) ctl.abort();
+  a.addEventListener('abort', done, { once: true });
+  b.addEventListener('abort', done, { once: true });
+  return ctl.signal;
+}
+
+function msg(e: unknown): string {
+  return String((e as Error)?.message ?? e);
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', done);
+      resolve(false);
+    }, Math.max(0, ms));
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+function raceAbort<T>(p: Promise<T>, signal: AbortSignal | undefined, onAbort: () => void): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    onAbort();
+    return Promise.reject(new Error('cancelled'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const done = (): void => {
+      signal.removeEventListener('abort', abort);
+      resolve(value);
+    };
+    let value!: T;
+    p.then(
+      (v) => {
+        value = v;
+        done();
+      },
+      (e) => {
+        signal.removeEventListener('abort', abort);
+        reject(e);
+      },
+    );
+    const abort = (): void => {
+      onAbort();
+      reject(new Error('cancelled'));
+    };
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}

@@ -1,0 +1,572 @@
+// L1 primitives (spec §6.2). Every body-owning call goes through BodyLease;
+// every result carries the HUD and the state delta, including evidence gaps.
+
+import type {
+  ActionResult,
+  BodyPort,
+  Box,
+  Expr,
+  Face,
+  GuardSpec,
+  Hand,
+  InspectTarget,
+  LookParams,
+  MaybeFact,
+  Receipt,
+  TagSelector,
+  Target,
+  Vec3,
+  WatchSpec,
+} from '@mc-agent/schema';
+import { isUnknown, normalizeId, receiptCodeToReason } from '@mc-agent/schema';
+import type { ObservationProjector, StateDiffEngine, WorldStore, WorldDiff } from '@mc-agent/world/v2';
+import { dist } from '@mc-agent/world/v2';
+import type { AlertMailbox } from './alerts.js';
+import { evalTri } from './expr.js';
+import type { GuardEngine, GuardTrip } from './guards.js';
+import { LeaseBusyError, type BodyLease } from './lease.js';
+import type { IdleReflex } from './reflex.js';
+import { ProgressWatchdog, type WatchdogMode } from './watchdog.js';
+import type { WatcherManager } from './watcher.js';
+
+export interface L1Deps {
+  store: WorldStore;
+  body: BodyPort;
+  lease: BodyLease;
+  guards: GuardEngine;
+  reflex: IdleReflex;
+  watchers: WatcherManager;
+  alerts: AlertMailbox;
+  projector: ObservationProjector;
+  diff: StateDiffEngine;
+}
+
+export interface L1Config {
+  defaultTicks: number;
+  settleMs: number;
+  walkRange: number;
+  mineReach: number;
+  stallTicks: number;
+  maxTicks: number;
+}
+
+export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
+  defaultTicks: 100,
+  settleMs: 80,
+  walkRange: 1,
+  mineReach: 4.5,
+  stallTicks: 60,
+  maxTicks: 1200,
+});
+
+const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn']);
+
+export class L1Kernel {
+  private lastReturnTicket: { epoch: number; pos: Vec3; hp: number };
+  private readonly cfg: L1Config;
+
+  constructor(private readonly deps: L1Deps, cfg: Partial<L1Config> = {}) {
+    this.cfg = { ...DEFAULT_L1_CONFIG, ...cfg };
+    this.lastReturnTicket = deps.reflex.ticket();
+  }
+
+  // ---- observation ----
+
+  async look(params: LookParams = {}): Promise<ActionResult> {
+    const f = await this.deps.projector.projectLook(params);
+    return this.read('obs.look', f);
+  }
+
+  inventory(detail: 'summary' | 'slots' = 'summary'): ActionResult {
+    const f = this.deps.projector.projectInventory(detail);
+    return this.read('obs.inventory', f);
+  }
+
+  inspect(target: InspectTarget): ActionResult {
+    const self = this.deps.store.self?.value;
+    if (!self) return this.fail('obs.inspect', 'precondition_failed', 'self not observed');
+    if (target.kind === 'open_window') {
+      const win = this.deps.store.window?.value;
+      return win
+        ? this.ok('obs.inspect', { kind: 'window', window: win }, true)
+        : this.fail('obs.inspect', 'precondition_failed', 'no open window');
+    }
+    if (target.kind === 'entity') {
+      const entity = target.id !== undefined
+        ? this.deps.store.entities.get(target.id)
+        : this.deps.store.entityList().find((e) => (!target.type || e.type === normalizeId(target.type)) && dist(e.pos, self.pos) <= (target.radius ?? 16));
+      return entity ? this.ok('obs.inspect', { kind: 'entity', entity }, true) : this.fail('obs.inspect', 'precondition_failed', 'entity not observed');
+    }
+    const pos = resolveTarget(this.deps.store, target);
+    if (!pos) return this.fail('obs.inspect', 'precondition_failed', 'target not resolved');
+    const block = this.deps.store.blockAt(pos);
+    if (isUnknown(block)) return this.fail('obs.inspect', 'insufficient_evidence', block.reason);
+    return this.ok('obs.inspect', { kind: 'block', pos, block: block.value }, true);
+  }
+
+  async raycast(opts: { maxDistance?: number } = {}): Promise<ActionResult> {
+    const f = await this.deps.store.raycast(opts);
+    return this.read('obs.raycast', f);
+  }
+
+  async recipes(item: string, opts: { includeSmelting?: boolean } = {}): Promise<ActionResult> {
+    const f = await this.deps.store.recipes(item, opts);
+    if (isUnknown(f)) return this.read('obs.recipes', f);
+    const counts = this.deps.store.inventoryCounts();
+    const recipes = f.value.recipes.map((r) => ({
+      ...r,
+      missing: r.ingredients
+        .flatMap((i) => i.items.map((name) => ({ name, need: i.count, have: counts.get(normalizeId(name)) ?? 0 })))
+        .filter((x) => x.have < x.need),
+    }));
+    return this.ok('obs.recipes', { ...f.value, recipes }, true, f);
+  }
+
+  memory(q: { query?: string; kind?: 'resource' | 'structure' | 'waypoint' | 'terrain'; radius?: number; includeStale?: boolean } = {}): ActionResult {
+    const self = this.deps.store.self?.value;
+    if (!self) return this.fail('obs.memory', 'precondition_failed', 'self not observed');
+    const graph = this.deps.store.discoveryFor(self.dimension);
+    const entries = graph.query({
+      ...(q.kind ? { kind: q.kind } : {}),
+      around: self.pos,
+      ...(q.radius !== undefined ? { radius: q.radius } : {}),
+      includeStale: q.includeStale ?? false,
+    });
+    return this.ok('obs.memory', entries, true);
+  }
+
+  // ---- motion ----
+
+  async aim(target: { yaw: number; pitch: number } | { pos: Vec3 } | Target): Promise<ActionResult> {
+    return this.bodyAction('body.motion.aim', 3, 'aim', true, null, async (signal) => {
+      if ('yaw' in target) return this.deps.body.motion.aim({ yaw: target.yaw, pitch: target.pitch });
+      if ('pos' in target) return this.deps.body.motion.aim({ pos: target.pos });
+      const pos = resolveTarget(this.deps.store, target);
+      if (!pos) return { accepted: false, code: 'error', detail: 'target not resolved' } as Receipt;
+      return this.deps.body.motion.aim({ pos });
+    });
+  }
+
+  async steer(controls: Parameters<BodyPort['motion']['steer']>[0], ticks = this.cfg.defaultTicks, mode: WatchdogMode = 'generic', until?: Expr): Promise<ActionResult> {
+    return this.bodyAction('body.motion.steer', 3, 'steer', false, mode, async (signal) =>
+      this.deps.body.motion.steer(controls, Math.max(1, ticks), { signal }),
+    undefined, until);
+  }
+
+  async walk(target: Target, range = this.cfg.walkRange): Promise<ActionResult> {
+    const pos = resolveTarget(this.deps.store, target);
+    if (!pos) return this.fail('body.motion.walk', 'precondition_failed', 'target not resolved');
+    return this.bodyAction('body.motion.walk', 3, 'walk', false, 'motion', async (signal) =>
+      this.deps.body.motion.walk(pos, { range: Math.max(0, range), signal }),
+    );
+  }
+
+  async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr): Promise<ActionResult> {
+    return this.bodyAction('body.motion.track', 3, 'track', true, null, async (signal) =>
+      this.deps.body.motion.track(entityId, Math.max(1, ticks), { signal }),
+    undefined, until);
+  }
+
+  async stop(): Promise<ActionResult> {
+    await this.deps.lease.stop();
+    this.lastReturnTicket = this.deps.reflex.ticket();
+    return this.ok('body.motion.stop', { stopped: true }, true);
+  }
+
+  // ---- hand ----
+
+  async select(slot: number): Promise<ActionResult> {
+    return this.bodyAction('body.hand.select', 3, 'select', true, null, async () => this.deps.body.hand.select(slot));
+  }
+
+  async mine(pos: Vec3, face?: Face): Promise<ActionResult> {
+    const ray = await this.deps.store.raycast({ targetPos: pos, maxDistance: this.cfg.mineReach });
+    if (isUnknown(ray)) return this.fail('body.hand.mine', 'insufficient_evidence', ray.reason);
+    if (!ray.value.block) return this.fail('body.hand.mine', 'out_of_reach', 'target not in raycast');
+    if (ray.value.block.pos[0] !== pos[0] || ray.value.block.pos[1] !== pos[1] || ray.value.block.pos[2] !== pos[2]) {
+      return this.fail('body.hand.mine', 'blocked_by_obstacle', 'raycast hit another block', [
+        { claim: 'raycast_block', source: 'authoritative', value: ray.value.block },
+      ]);
+    }
+    const resolvedFace = face ?? ray.value.block.face;
+    return this.bodyAction('body.hand.mine', 3, 'mine', false, 'mine', async (signal) =>
+      this.deps.body.hand.mine(pos, resolvedFace, { signal }),
+    pos);
+  }
+
+  async useBlock(pos: Vec3, face?: Face, opts: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
+    return this.bodyAction('body.hand.use_block', 3, 'use_block', false, 'generic', async () =>
+      this.deps.body.hand.useBlock(pos, face ?? 'up', opts),
+    );
+  }
+
+  async useEntity(entityId: number, opts: { hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
+    return this.bodyAction('body.hand.use_entity', 3, 'use_entity', false, 'generic', async (signal) =>
+      this.deps.body.hand.useEntity(entityId, opts),
+    );
+  }
+
+  async attack(entityId: number): Promise<ActionResult> {
+    return this.bodyAction('body.hand.attack', 3, 'attack', false, 'generic', async () =>
+      this.deps.body.hand.attack(entityId),
+    );
+  }
+
+  async hold(hand: Hand = 'main', ticks = this.cfg.defaultTicks, until?: Expr): Promise<ActionResult> {
+    return this.bodyAction('body.hand.hold', 3, 'hold', false, 'generic', async (signal) =>
+      this.deps.body.hand.hold(hand, Math.max(1, ticks), { signal }),
+    undefined, until);
+  }
+
+  // ---- window ----
+
+  async click(menuSlot: number, mode: Parameters<BodyPort['window']['click']>[1], hotbar?: number): Promise<ActionResult> {
+    return this.bodyAction('body.window.click', 3, 'window.click', false, 'window', async () =>
+      this.deps.body.window.click(menuSlot, mode, hotbar),
+    );
+  }
+
+  async button(buttonId: number): Promise<ActionResult> {
+    return this.bodyAction('body.window.button', 3, 'window.button', false, 'window', async () =>
+      this.deps.body.window.button(buttonId),
+    );
+  }
+
+  async rename(text: string): Promise<ActionResult> {
+    return this.bodyAction('body.window.rename', 3, 'window.rename', false, 'window', async () =>
+      this.deps.body.window.rename(text),
+    );
+  }
+
+  async trade(index: number): Promise<ActionResult> {
+    return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async () =>
+      this.deps.body.window.trade(index),
+    );
+  }
+
+  async close(onCursorFull: 'abort' | 'drop' = 'abort'): Promise<ActionResult> {
+    const carried = this.deps.store.window?.value.carried ?? null;
+    if (!carried) return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
+    const empty = this.deps.store.inventory?.value.find((s) => s.count === 0)?.invSlot
+      ?? findEmptyInventorySlot(this.deps.store);
+    if (empty !== undefined) {
+      const menuSlot = empty < 9 ? 36 + empty : empty;
+      const r = await this.click(menuSlot, 'left');
+      if (r.controlStatus !== 'completed') return r;
+      return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
+    }
+    if (onCursorFull === 'abort') return this.fail('body.window.close', 'precondition_failed', 'cursor full and no empty slot');
+    await this.click(-999, 'drop_stack');
+    return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
+  }
+
+  // ---- session ----
+
+  async chat(message: string): Promise<ActionResult> {
+    return this.bodyAction('body.session.chat', 3, 'chat', true, null, async () => this.deps.body.session.chat(message));
+  }
+
+  async command(command: string): Promise<ActionResult> {
+    return this.bodyAction('body.session.command', 3, 'command', true, null, async () => this.deps.body.session.command(command));
+  }
+
+  async respawn(): Promise<ActionResult> {
+    return this.bodyAction('body.session.respawn', 3, 'respawn', false, null, async () => this.deps.body.session.respawn());
+  }
+
+  async join(opts: Parameters<BodyPort['session']['join']>[0] = {}): Promise<ActionResult> {
+    return this.bodyAction('body.session.join', 3, 'join', false, null, async () => this.deps.body.session.join(opts));
+  }
+
+  async leave(): Promise<ActionResult> {
+    return this.bodyAction('body.session.leave', 3, 'leave', false, null, async () => this.deps.body.session.leave());
+  }
+
+  // ---- watches ----
+
+  addWatch(id: string, spec: WatchSpec, policy: 'notify' | 'preempt' = 'notify', once = true): ActionResult {
+    if (!this.deps.store.isFresh()) return this.fail('watch.add', 'insufficient_evidence', 'observation stale');
+    const record = this.deps.watchers.add(id, spec, policy, once);
+    return this.ok('watch.add', record, true);
+  }
+
+  removeWatch(id?: string): ActionResult {
+    const removed = this.deps.watchers.remove(id);
+    return this.ok('watch.remove', { removed }, true);
+  }
+
+  listWatches(): ActionResult {
+    return this.ok('watch.list', this.deps.watchers.list(), true);
+  }
+
+  async awaitWatch(opts: { ids?: string[]; until?: Expr; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult> {
+    if (!this.deps.store.isFresh()) return this.fail('watch.await', 'insufficient_evidence', 'observation stale');
+    const scopeId = `watch.await:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    const pop = opts.guards?.length
+      ? this.deps.guards.pushScope({ id: scopeId, guards: opts.guards })
+      : undefined;
+    try {
+      const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids);
+      if (!result.matched) return this.fail('watch.await', 'budget_exceeded', `${result.ticks} ticks`);
+      return this.ok('watch.await', result, true);
+    } finally {
+      pop?.();
+    }
+  }
+
+  // ---- result plumbing ----
+
+  private read(tool: string, fact: MaybeFact<unknown>): ActionResult {
+    const hud = this.hud();
+    if (isUnknown(fact)) {
+      return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'insufficient_evidence', reasonDetail: fact.reason, hud };
+    }
+    return { tool, effectStatus: 'pass', controlStatus: 'completed', data: fact.value, hud };
+  }
+
+  private ok(tool: string, data: unknown, controlOnly: boolean, fact?: MaybeFact<unknown>): ActionResult {
+    return {
+      tool,
+      effectStatus: 'pass',
+      controlStatus: 'completed',
+      ...(controlOnly ? { controlOnly: true } : {}),
+      data,
+      hud: this.hud(),
+      ...(fact && !isUnknown(fact) ? { evidence: [{ claim: 'fact_source', source: fact.source, value: fact.observedTick }] } : {}),
+    };
+  }
+
+  private fail(tool: string, reason: ActionResult['reason'] & string, detail: string, evidence?: ActionResult['evidence']): ActionResult {
+    return {
+      tool,
+      effectStatus: 'unobservable',
+      controlStatus: 'blocked',
+      reason,
+      reasonDetail: detail,
+      ...(evidence ? { evidence } : {}),
+      hud: this.hud(),
+    };
+  }
+
+  private hud(): ActionResult['hud'] {
+    return this.deps.projector.buildHud(this.deps.alerts.drain());
+  }
+
+  private staleCheck(tool: string): ActionResult | null {
+    if (DEFENSIVE.has(tool)) return null;
+    if (!this.deps.reflex.staleSince(this.lastReturnTicket)) return null;
+    const hud = this.hud();
+    return {
+      tool,
+      effectStatus: 'unobservable',
+      controlStatus: 'blocked',
+      reason: 'stale_intent',
+      reasonDetail: 'an idle reflex moved the body or lost health since the previous response',
+      hud,
+    };
+  }
+
+  private async bodyAction(
+    tool: string,
+    priority: 0 | 1 | 2 | 3,
+    label: string,
+    controlOnly: boolean,
+    mode: WatchdogMode | null,
+    fn: (signal: AbortSignal) => Promise<Receipt>,
+    target?: Vec3,
+    until?: Expr,
+  ): Promise<ActionResult> {
+    const stale = this.staleCheck(tool);
+    if (stale) return stale;
+    const cp = this.deps.diff.checkpoint();
+    try {
+      const receipt = await this.deps.lease.acquire(priority, label, async (signal, controller) => {
+        const detach = mode
+          ? new ProgressWatchdog(this.deps.store, this.deps.lease, {
+              stallTicks: this.cfg.stallTicks,
+              maxTicks: this.cfg.maxTicks,
+              mode,
+              ...(target ? { target } : {}),
+            }).attach(controller)
+          : null;
+        const detachUntil = until ? this.untilMonitor(controller, until) : null;
+        try {
+          return await fn(signal);
+        } finally {
+          detach?.();
+          detachUntil?.();
+        }
+      });
+      await this.settle();
+      const delta = this.deps.diff.diff(cp);
+      const effect = this.effect(tool, receipt, delta, controlOnly, cp.fresh);
+      return { ...effect, data: receipt, hud: this.hud() };
+    } catch (e) {
+      if (e instanceof LeaseBusyError) {
+        return this.fail(tool, 'precondition_failed', e.message);
+      }
+      return this.fail(tool, 'backend_error', String((e as Error)?.message ?? e));
+    } finally {
+      this.lastReturnTicket = this.deps.reflex.ticket();
+    }
+  }
+
+  private effect(
+    tool: string,
+    receipt: Receipt,
+    delta: WorldDiff,
+    controlOnly: boolean,
+    cpFresh: boolean,
+  ): Pick<ActionResult, 'tool' | 'effectStatus' | 'controlStatus' | 'reason' | 'reasonDetail' | 'evidence' | 'delta'> {
+    const interrupted = receipt.code === 'cancelled';
+    const r = receiptCodeToReason(receipt.code ?? 'ok');
+    if (!receipt.accepted) {
+      return {
+        tool,
+        effectStatus: 'fail',
+        controlStatus: r === 'cancelled' ? 'cancelled' : 'blocked',
+        ...(r ? { reason: r } : { reason: 'precondition_failed' }),
+        ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
+        ...(receipt.blocker ? { evidence: [{ claim: 'driver_blocker', source: 'authoritative', value: receipt.blocker }] } : {}),
+        delta,
+      };
+    }
+    if (interrupted) {
+      return {
+        tool,
+        effectStatus: 'unobservable',
+        controlStatus: 'cancelled',
+        reason: 'cancelled',
+        ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
+        delta,
+      };
+    }
+    if (!cpFresh || delta.incomplete) {
+      return {
+        tool,
+        effectStatus: 'unobservable',
+        controlStatus: 'completed',
+        reason: 'insufficient_evidence',
+        reasonDetail: delta.incomplete ?? 'stale checkpoint',
+        evidence: [{ claim: 'delta_complete', source: 'authoritative', value: false }],
+        delta,
+      };
+    }
+    if (controlOnly) {
+      return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+    }
+    const changed = delta.blocks.changes.length > 0
+      || delta.inventory.slotDiffs.length > 0
+      || delta.drops.spawned.length > 0
+      || delta.entities.damaged.length > 0
+      || delta.entities.killed.length > 0
+      || delta.self.movedFrom !== undefined
+      || delta.self.heldChanged !== undefined;
+    return changed
+      ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
+      : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
+  }
+
+  private untilMonitor(controller: AbortController, until: Expr): () => void {
+    return this.deps.store.eventBus.on('self_tick', () => {
+      if (this.deps.lease.currentController !== controller) return;
+      if (evalTri(until, { store: this.deps.store }) === true) {
+        void this.deps.lease.preempt(3, 'cancelled', 'until satisfied').catch(() => {});
+      }
+    });
+  }
+
+  private settle(): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        unsub();
+        resolve();
+      };
+      const timer = setTimeout(finish, this.cfg.settleMs);
+      const unsub = this.deps.store.eventBus.on('self_tick', finish);
+      if (this.deps.store.eventBus.streamCursor === undefined) setTimeout(finish, this.cfg.settleMs);
+    });
+  }
+}
+
+function resolveTarget(store: WorldStore, target: Target): Vec3 | undefined {
+  const self = store.self?.value;
+  switch (target.kind) {
+    case 'self':
+      return self?.feetCell;
+    case 'cell':
+      return [Math.floor(target.pos[0]), Math.floor(target.pos[1]), Math.floor(target.pos[2])];
+    case 'object': {
+      if (!self) return undefined;
+      return store.discoveryFor(self.dimension).get(target.handle)?.pos;
+    }
+    case 'relative': {
+      if (!self) return undefined;
+      const base = target.from && target.from !== 'self'
+        ? store.discoveryFor(self.dimension).get(target.from)?.pos
+        : self.pos;
+      if (!base) return undefined;
+      const step = target.steps ?? 1;
+      const d = directionDelta(target.dir);
+      return [Math.floor(base[0]) + d[0] * step, Math.floor(base[1]) + d[1] * step, Math.floor(base[2]) + d[2] * step];
+    }
+    case 'block': {
+      if (!self) return undefined;
+      const radius = target.radius ?? 16;
+      const cells = store.activeShell?.all() ?? [];
+      for (const cell of cells) {
+        if (dist(cell.pos, self.pos) > radius) continue;
+        if (matchesSelector(store, target.match, cell.spec.id)) return cell.pos;
+      }
+      return undefined;
+    }
+    case 'entity': {
+      const selfPos = self?.pos;
+      const found = target.id !== undefined
+        ? store.entities.get(target.id)
+        : store.entityList().find((e) =>
+            (!target.type || e.type === normalizeId(target.type)) &&
+            (!selfPos || dist(e.pos, selfPos) <= (target.radius ?? 16)));
+      return found ? [Math.floor(found.pos[0]), Math.floor(found.pos[1]), Math.floor(found.pos[2])] : undefined;
+    }
+  }
+}
+
+function matchesSelector(store: WorldStore, selector: TagSelector, id: string): boolean {
+  const normalized = normalizeId(id);
+  if (selector.kind === 'block') return normalized === normalizeId(selector.id);
+  if (selector.kind === 'any_of') return selector.ids.some((x) => normalizeId(x) === normalized);
+  const tags = store.tags?.value.blocks?.[selector.tag] ?? [];
+  return tags.some((x) => normalizeId(x) === normalized);
+}
+
+function directionDelta(dir: string): Vec3 {
+  switch (dir) {
+    case 'north': return [0, 0, -1];
+    case 'south': return [0, 0, 1];
+    case 'east': return [1, 0, 0];
+    case 'west': return [-1, 0, 0];
+    case 'up': return [0, 1, 0];
+    case 'down': return [0, -1, 0];
+    case 'north-east': return [1, 0, -1];
+    case 'north-west': return [-1, 0, -1];
+    case 'south-east': return [1, 0, 1];
+    case 'south-west': return [-1, 0, 1];
+    default: return [0, 0, 0];
+  }
+}
+
+function findEmptyInventorySlot(store: WorldStore): number | undefined {
+  const used = new Set((store.inventory?.value ?? []).map((s) => s.invSlot));
+  for (let i = 0; i <= 40; i += 1) {
+    if (i === 36 || i === 37 || i === 38 || i === 39) continue;
+    if (!used.has(i)) return i;
+  }
+  return undefined;
+}
+
+export type { GuardTrip };

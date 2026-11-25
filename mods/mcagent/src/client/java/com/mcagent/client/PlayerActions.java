@@ -23,6 +23,8 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
+import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -720,6 +722,250 @@ public final class PlayerActions {
                 }
             }
         };
+    }
+
+
+    // ---------------------------------------------------------------- v2 BodyPort ops
+
+    public JsonObject bodyAim(JsonObject args) {
+        LocalPlayer p = p();
+        JsonObject target = args.has("target") && args.get("target").isJsonObject()
+                ? args.getAsJsonObject("target") : args;
+        if (target.has("yaw") && target.has("pitch")) {
+            p.setYRot(target.get("yaw").getAsFloat());
+            p.setXRot(target.get("pitch").getAsFloat());
+            return Wire.accepted("aimed");
+        }
+        BlockPos pos = readPos(target);
+        Aim.look(p, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        return Wire.accepted("aimed");
+    }
+
+    public JsonObject bodySelect(JsonObject args) {
+        int slot = optInt(args, "slot", 0);
+        if (slot < 0 || slot > 8) {
+            return Wire.rejected("invalid hotbar slot");
+        }
+        p().getInventory().selected = slot;
+        return Wire.accepted("selected");
+    }
+
+    public ControlTask bodyMine(JsonObject args) {
+        JsonObject copy = args.deepCopy();
+        copy.addProperty("breakThrough", false);
+        return digTask(copy);
+    }
+
+    public JsonObject bodyUseBlock(JsonObject args) {
+        LocalPlayer p = p();
+        BlockPos pos = readPos(args);
+        Direction dir = faceTowards(p, pos);
+        if (args.has("face") && args.get("face").isJsonPrimitive()) {
+            Direction named = Direction.byName(args.get("face").getAsString());
+            if (named != null) {
+                dir = named;
+            }
+        } else if (args.has("face") && args.get("face").isJsonArray()) {
+            JsonArray f = args.getAsJsonArray("face");
+            Direction d = Direction.fromDelta(f.get(0).getAsInt(), f.get(1).getAsInt(), f.get(2).getAsInt());
+            if (d != null) {
+                dir = d;
+            }
+        }
+        float u = 0.5F;
+        float v = 0.5F;
+        if (args.has("hitUv") && args.get("hitUv").isJsonArray()) {
+            JsonArray uv = args.getAsJsonArray("hitUv");
+            u = uv.get(0).getAsFloat();
+            v = uv.get(1).getAsFloat();
+        }
+        InteractionHand hand = "off".equals(optStr(args, "hand", "main")) ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        boolean sneak = args.has("sneak") && args.get("sneak").getAsBoolean();
+        Vec3 hit = faceCenter(pos, dir);
+        // hitUv is a face-local cursor: x/z vary on top, y varies on sides.
+        if (dir == Direction.UP || dir == Direction.DOWN) {
+            hit = new Vec3(pos.getX() + u, pos.getY() + (dir == Direction.UP ? 1.0 : 0.0), pos.getZ() + v);
+        } else if (dir == Direction.NORTH || dir == Direction.SOUTH) {
+            hit = new Vec3(pos.getX() + u, pos.getY() + v, pos.getZ() + (dir == Direction.SOUTH ? 1.0 : 0.0));
+        } else {
+            hit = new Vec3(pos.getX() + (dir == Direction.EAST ? 1.0 : 0.0), pos.getY() + v, pos.getZ() + u);
+        }
+        boolean oldSneak = p.isShiftKeyDown();
+        if (sneak) {
+            p.setShiftKeyDown(true);
+        }
+        try {
+            Aim.look(p, hit.x, hit.y, hit.z);
+            mc.gameMode.useItemOn(p, hand, new BlockHitResult(hit, dir, pos, false));
+            p.swing(hand);
+            return Wire.accepted("used block");
+        } finally {
+            if (sneak) {
+                p.setShiftKeyDown(oldSneak);
+            }
+        }
+    }
+
+    public JsonObject bodyUseEntity(JsonObject args) {
+        LocalPlayer p = p();
+        Entity e = entityById(args.get("entityId").getAsInt());
+        if (e == null) {
+            return Wire.rejected("entity not found");
+        }
+        InteractionHand hand = "off".equals(optStr(args, "hand", "main")) ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        boolean sneak = args.has("sneak") && args.get("sneak").getAsBoolean();
+        boolean oldSneak = p.isShiftKeyDown();
+        if (sneak) {
+            p.setShiftKeyDown(true);
+        }
+        try {
+            Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+            mc.gameMode.interact(p, e, hand);
+            p.swing(hand);
+            return Wire.accepted("used entity");
+        } finally {
+            if (sneak) {
+                p.setShiftKeyDown(oldSneak);
+            }
+        }
+    }
+
+    public JsonObject bodyAttack(JsonObject args) {
+        LocalPlayer p = p();
+        Entity e = entityById(args.get("entityId").getAsInt());
+        if (e == null) {
+            return Wire.rejected("entity not found");
+        }
+        Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+        mc.gameMode.attack(p, e);
+        p.swing(InteractionHand.MAIN_HAND);
+        return Wire.accepted("attacked");
+    }
+
+    public ControlTask bodyTrack(JsonObject args) {
+        int id = args.get("entityId").getAsInt();
+        int maxTicks = Math.max(1, optInt(args, "maxTicks", 100));
+        return new ControlTask("track", maxTicks * 50L + 2000) {
+            int n;
+
+            @Override
+            public boolean step() {
+                LocalPlayer p = mc.player;
+                if (p == null) {
+                    complete(Wire.rejected("no player"));
+                    return true;
+                }
+                Entity e = entityById(id);
+                if (e == null) {
+                    complete(Wire.rejected("entity not found"));
+                    return true;
+                }
+                Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+                if (++n >= maxTicks) {
+                    complete(Wire.accepted("tracked"));
+                    return true;
+                }
+                return false;
+            }
+        };
+    }
+
+    public ControlTask bodyHold(JsonObject args) {
+        int maxTicks = Math.max(1, optInt(args, "maxTicks", 100));
+        boolean off = "off".equals(optStr(args, "hand", "main"));
+        return new ControlTask("hold", maxTicks * 50L + 2000) {
+            int n;
+            boolean started;
+
+            @Override
+            public boolean step() {
+                LocalPlayer p = mc.player;
+                if (p == null) {
+                    complete(Wire.rejected("no player"));
+                    return true;
+                }
+                if (!started) {
+                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundUseItemPacket(
+                            off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, 0));
+                    started = true;
+                }
+                if (++n >= maxTicks) {
+                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
+                            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM,
+                            BlockPos.ZERO, Direction.DOWN, 0));
+                    complete(Wire.accepted("held"));
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            protected void onCancel() {
+                LocalPlayer p = mc.player;
+                if (p != null && started) {
+                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
+                            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM,
+                            BlockPos.ZERO, Direction.DOWN, 0));
+                }
+            }
+        };
+    }
+
+    public JsonObject bodyWindowClick(JsonObject args) {
+        LocalPlayer p = p();
+        int slot = optInt(args, "menuSlot", -1);
+        String mode = optStr(args, "mode", "left");
+        int button = 0;
+        ClickType type = ClickType.PICKUP;
+        switch (mode) {
+            case "left" -> { button = 0; type = ClickType.PICKUP; }
+            case "right" -> { button = 1; type = ClickType.PICKUP; }
+            case "shift_left" -> { button = 0; type = ClickType.QUICK_MOVE; }
+            case "shift_right" -> { button = 1; type = ClickType.QUICK_MOVE; }
+            case "swap_hotbar" -> { button = Math.max(0, Math.min(8, optInt(args, "hotbar", 0))); type = ClickType.SWAP; }
+            case "drop_one" -> { button = 0; type = ClickType.THROW; }
+            case "drop_stack" -> { button = 1; type = ClickType.THROW; }
+            default -> { return Wire.rejected("invalid click mode"); }
+        }
+        click(p.containerMenu.containerId, slot, button, type);
+        return Wire.accepted("clicked");
+    }
+
+    public JsonObject bodyWindowButton(JsonObject args) {
+        LocalPlayer p = p();
+        mc.gameMode.handleInventoryButtonClick(p.containerMenu.containerId, optInt(args, "buttonId", 0));
+        return Wire.accepted("button clicked");
+    }
+
+    public JsonObject bodyWindowRename(JsonObject args) {
+        LocalPlayer p = p();
+        if (p.containerMenu.containerId == 0) {
+            return Wire.rejected("invalid_window: no open window");
+        }
+        p.connection.send(new ServerboundRenameItemPacket(optStr(args, "text", "")));
+        return Wire.accepted("renamed");
+    }
+
+    public JsonObject bodyWindowTrade(JsonObject args) {
+        LocalPlayer p = p();
+        if (p.containerMenu.containerId == 0) {
+            return Wire.rejected("invalid_window: no open window");
+        }
+        p.connection.send(new ServerboundSelectTradePacket(optInt(args, "index", 0)));
+        return Wire.accepted("trade selected");
+    }
+
+    public JsonObject bodyState() {
+        LocalPlayer p = mc.player;
+        JsonObject o = new JsonObject();
+        o.addProperty("connected", p != null && mc.level != null);
+        o.addProperty("sessionControllable", false);
+        o.addProperty("backend", "client-mod");
+        o.addProperty("server", "client-mod");
+        if (p != null) {
+            o.addProperty("username", p.getGameProfile().getName());
+        }
+        return Wire.result(o);
     }
 
     public ControlTask openContainerTask(JsonObject args) {
