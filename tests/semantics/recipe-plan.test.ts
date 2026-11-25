@@ -21,6 +21,40 @@ describe('planRecipe', () => {
     expect(plan!.missing).toEqual([]);
   });
 
+
+  it('deducts a shared inventory across repeated ingredient slots', () => {
+    const response: RecipesResponse = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'crafting_shaped',
+        result: { item: 'minecraft:stick', count: 4 },
+        requiresTable: false,
+        ingredients: [
+          { items: ['minecraft:oak_planks'], count: 1 },
+          { items: ['minecraft:oak_planks'], count: 1 },
+        ],
+      }],
+    };
+    const plan = planRecipe(response, new Map([['minecraft:oak_planks', 1]]), 'minecraft:stick', 4);
+    expect(plan!.missing).toEqual([{ item: 'minecraft:oak_planks', need: 1, have: 0 }]);
+  });
+
+  it('accepts slot-bearing inventory stacks', () => {
+    const response: RecipesResponse = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'crafting_shapeless',
+        result: { item: 'minecraft:stick', count: 4 },
+        requiresTable: false,
+        ingredients: [{ items: ['minecraft:oak_planks'], count: 1 }, { items: ['minecraft:oak_planks'], count: 1 }],
+      }],
+    };
+    const plan = planRecipe(response, [
+      { invSlot: 0, item: 'minecraft:oak_planks', count: 1 },
+      { invSlot: 1, item: 'minecraft:oak_planks', count: 1 },
+    ], 'minecraft:stick', 4);
+    expect(plan!.missing).toEqual([]);
+  });
   it('reports only the chosen missing alternative', () => {
     const response: RecipesResponse = {
       fuelTicks: {},

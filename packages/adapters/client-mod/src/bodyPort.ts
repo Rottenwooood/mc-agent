@@ -23,7 +23,7 @@ export interface ClientModBodyOptions {
 }
 
 interface Pending {
-  resolve: (frame: { receipt: Receipt; result?: unknown }) => void;
+  finish: (frame: { receipt: Receipt; result?: unknown }) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanup: () => void;
 }
@@ -47,7 +47,7 @@ export class ClientModBodyAdapter implements BodyPort {
   private readonly decoder = new JsonLinesDecoder();
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
-  private readonly stopWaiters: Array<() => void> = [];
+  private readonly stopWaiters: Array<(ok: boolean) => void> = [];
   private readonly opts: ClientModBodyOptions;
 
   constructor(opts: ClientModBodyOptions = {}) {
@@ -69,15 +69,25 @@ export class ClientModBodyAdapter implements BodyPort {
     }, opts),
     track: (entityId, maxTicks, opts) => this.call('motion.track', { entityId, maxTicks }, opts),
     stop: async () => {
+      const ack = new Promise<boolean>((resolve) => {
+        let settled = false;
+        const wake = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        this.stopWaiters.push(wake);
+        setTimeout(() => {
+          wake(false);
+          const idx = this.stopWaiters.indexOf(wake);
+          if (idx >= 0) this.stopWaiters.splice(idx, 1);
+        }, 2000);
+      });
       this.sendBare('motion.stop');
-      // The server's cancel is asynchronous; locally end every pending body call now so
-      // a preempted walk/mine returns within the lease's 150ms expectation.
-      for (const [id, p] of this.pending) {
-        this.pending.delete(id);
-        clearTimeout(p.timer);
-        p.cleanup();
-        p.resolve({ receipt: cancelled() });
-      }
+      // Locally end pending body calls, but do not claim the physical stop until Java's
+      // id=0 acknowledgement arrives.
+      for (const [, p] of this.pending) p.finish({ receipt: cancelled() });
+      if (!(await ack)) throw new Error('motion.stop acknowledgement timeout');
     },
   };
 
@@ -114,9 +124,7 @@ export class ClientModBodyAdapter implements BodyPort {
 
   async close(): Promise<void> {
     for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
-      p.cleanup();
-      p.resolve({ receipt: error('socket closed') });
+      p.finish({ receipt: error('socket closed') });
     }
     this.pending.clear();
     this.socket?.destroy();
@@ -137,33 +145,33 @@ export class ClientModBodyAdapter implements BodyPort {
           return;
         }
         const id = this.nextId++;
-        const done = (receipt: Receipt, result?: unknown): void => {
+        let settled = false;
+        const finish = (frame: { receipt: Receipt; result?: unknown }): void => {
+          if (settled) return;
+          settled = true;
           const p = this.pending.get(id);
-          if (!p) return;
-          this.pending.delete(id);
-          clearTimeout(p.timer);
-          p.cleanup();
-          resolve({ receipt, ...(result !== undefined ? { result } : {}) });
+          if (p) {
+            this.pending.delete(id);
+            clearTimeout(p.timer);
+            p.cleanup();
+          }
+          resolve(frame);
         };
         const abort = (): void => {
           this.sendBare('motion.stop');
-          done(cancelled(), undefined);
+          finish({ receipt: cancelled() });
         };
         signal?.addEventListener('abort', abort, { once: true });
         const timer = setTimeout(() => {
           this.sendBare('motion.stop');
-          done(error(`timeout after ${this.opts.timeoutMs}ms`));
+          finish({ receipt: error(`timeout after ${this.opts.timeoutMs}ms`) });
         }, this.opts.timeoutMs);
         const cleanup = (): void => signal?.removeEventListener('abort', abort);
-        this.pending.set(id, {
-          resolve: (frame) => done(frame.receipt, frame.result),
-          timer,
-          cleanup,
-        });
+        this.pending.set(id, { finish, timer, cleanup });
         try {
           socket.write(encodeJsonLine({ id, op, args }));
         } catch (e) {
-          done(error(String((e as Error)?.message ?? e)));
+          finish({ receipt: error(String((e as Error)?.message ?? e)) });
         }
       }, (e: unknown) => resolve({ receipt: error(String((e as Error)?.message ?? e)) }));
     });
@@ -196,9 +204,7 @@ export class ClientModBodyAdapter implements BodyPort {
       socket.on('close', () => {
         this.socket = null;
         for (const [, p] of this.pending) {
-          clearTimeout(p.timer);
-          p.cleanup();
-          p.resolve({ receipt: error('socket closed') });
+          p.finish({ receipt: error('socket closed') });
         }
         this.pending.clear();
       });
@@ -212,17 +218,17 @@ export class ClientModBodyAdapter implements BodyPort {
       const frame = value as WireFrame;
       if (typeof frame.id !== 'number') continue;
       if (frame.id === 0) {
-        if (frame.receipt) for (const wake of this.stopWaiters.splice(0)) wake();
+        if (frame.receipt) for (const wake of this.stopWaiters.splice(0)) wake(true);
         continue;
       }
       if (frame.event === 'progress' && !frame.receipt) continue;
       const p = this.pending.get(frame.id);
       if (!p) continue;
       if (frame.error) {
-        p.resolve({ receipt: error(frame.error) });
+        p.finish({ receipt: error(frame.error) });
         continue;
       }
-      if (frame.receipt) p.resolve({ receipt: frame.receipt, ...(frame.result !== undefined ? { result: frame.result } : {}) });
+      if (frame.receipt) p.finish({ receipt: frame.receipt, ...(frame.result !== undefined ? { result: frame.result } : {}) });
     }
   }
 }

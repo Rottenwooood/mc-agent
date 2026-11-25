@@ -576,7 +576,9 @@ public final class PlayerActions {
                     if (level.getBlockState(pos).isAir()) {
                         complete(Wire.accepted("dig completed"));
                     } else {
-                        complete(Wire.rejected(digger.reason() != null ? digger.reason() : "dig failed"));
+                        String reason = digger.reason();
+                        if ("no reachable face".equals(reason)) reason = "blocked_by: no reachable face";
+                        complete(Wire.rejected(reason != null ? reason : "dig failed"));
                     }
                     return true;
                 }

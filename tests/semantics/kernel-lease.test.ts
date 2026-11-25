@@ -67,6 +67,22 @@ describe('BodyLease', () => {
     await old;
     body.stopGate = null;
   });
+
+  it('does not release the stop barrier as success when stop fails, and retries it', async () => {
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    const running = lease.acquire(3, 'old', async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    });
+    await sleep(5);
+    body.stopError = new Error('driver stuck');
+    await expect(lease.preempt(0, 'reflex_triggered')).rejects.toThrow('driver stuck');
+    await running;
+    await expect(lease.acquire(3, 'blocked', async () => 'bad')).rejects.toThrow('driver stuck');
+    body.stopError = null;
+    expect(await lease.acquire(3, 'recovered', async () => 'ok')).toBe('ok');
+  });
+
   it('watchdog may end its own P3 lease', async () => {
     const body = new FakeBodyPort();
     const lease = new BodyLease(body);

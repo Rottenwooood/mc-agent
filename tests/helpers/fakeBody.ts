@@ -19,6 +19,7 @@ export class FakeBodyPort implements BodyPort {
   readonly calls: string[] = [];
   stopCalls = 0;
   stopGate: Promise<void> | null = null;
+  stopError: Error | null = null;
   signal: AbortSignal | undefined;
   delayMs = 0;
   holdOpen = false;
@@ -50,6 +51,7 @@ export class FakeBodyPort implements BodyPort {
       this.stopCalls += 1;
       this.release();
       if (this.stopGate) await this.stopGate;
+      if (this.stopError) throw this.stopError;
     },
   };
 

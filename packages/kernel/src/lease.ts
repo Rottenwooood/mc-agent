@@ -121,18 +121,12 @@ export class BodyLease {
   }
 
   private async hardStop(entry: LeaseEntry): Promise<void> {
-    const stopped = this.body.motion.stop().catch(() => {});
-    await Promise.race([
-      Promise.all([stopped, entry.done]),
-      sleep(2000),
-    ]);
+    const stop = this.body.motion.stop();
+    await withTimeout(Promise.all([stop, entry.done]), 2000, 'body stop timed out');
   }
 
   private async stopOnly(): Promise<void> {
-    await Promise.race([
-      this.body.motion.stop().catch(() => {}),
-      sleep(2000),
-    ]);
+    await withTimeout(this.body.motion.stop(), 2000, 'body stop timed out');
   }
 
   private async claim(priority: LeasePriority, label: string): Promise<LeaseEntry> {
@@ -150,9 +144,18 @@ export class BodyLease {
         throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
       }
       if (this.barrier) {
-        await this.barrier;
-        this.barrier = null;
-        this.barrierOwner = null;
+        const prior = this.barrier;
+        try {
+          await prior;
+        } catch {
+          // A failed/timed-out stop is not confirmation. Retry the physical stop; only a
+          // successful stop (or a later explicit stop) clears the barrier for a new holder.
+          await this.stopOnly();
+        }
+        if (this.barrier === prior) {
+          this.barrier = null;
+          this.barrierOwner = null;
+        }
       }
       let resolveDone!: () => void;
       const done = new Promise<void>((resolve) => {
@@ -215,4 +218,14 @@ function preemptReason(priority: LeasePriority): FailureReason {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    p.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
 }

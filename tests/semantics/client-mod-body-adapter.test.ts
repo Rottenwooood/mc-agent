@@ -11,11 +11,13 @@ describe('ClientModBodyAdapter', () => {
   let frames: Frame[];
   let sockets: net.Socket[] = [];
   let connected = true;
+  let stopAckDelay = 0;
 
   beforeEach(async () => {
     frames = [];
     sockets = [];
     connected = true;
+    stopAckDelay = 0;
     server = net.createServer((socket) => {
       sockets.push(socket);
       let buf = '';
@@ -31,7 +33,9 @@ describe('ClientModBodyAdapter', () => {
           const frame = JSON.parse(line) as Frame;
           frames.push(frame);
           if (frame.id === 0) {
-            socket.write(JSON.stringify({ id: 0, receipt: { accepted: true, code: 'ok', detail: 'motion stopped' } }) + '\n');
+            setTimeout(() => {
+              socket.write(JSON.stringify({ id: 0, receipt: { accepted: true, code: 'ok', detail: 'motion stopped' } }) + '\n');
+            }, stopAckDelay);
             continue;
           }
           const respond = (): void => {
@@ -45,7 +49,7 @@ describe('ClientModBodyAdapter', () => {
               socket.write(JSON.stringify({ id: frame.id, receipt: { accepted: true, code: 'ok' } }) + '\n');
             }
           };
-          if (frame.op === 'motion.steer') setTimeout(respond, 200);
+          if (frame.op === 'motion.steer' || frame.op === 'motion.walk') setTimeout(respond, 200);
           else respond();
         }
       });
@@ -70,6 +74,24 @@ describe('ClientModBodyAdapter', () => {
     expect(frames[0]!.args).toMatchObject({ pos: [3, 64, 4], range: 1 });
     expect(frames[1]!.args).toMatchObject({ pos: [1, 64, 2], face: 'north', hitUv: [0.5, 0.8] });
     expect(frames[2]!.args).toMatchObject({ menuSlot: 3, mode: 'swap_hotbar', hotbar: 2 });
+    await body.close();
+  });
+
+
+  it('waits for the Java stop ack before claiming stop, and settles the old call once', async () => {
+    stopAckDelay = 150;
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    let walkSettled = false;
+    let stopSettled = false;
+    const walk = body.motion.walk([1, 64, 1], { range: 0 }).then((r) => { walkSettled = true; return r; });
+    await new Promise((r) => setTimeout(r, 40));
+    const stop = body.motion.stop().then(() => { stopSettled = true; });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(walkSettled).toBe(true);
+    expect(stopSettled).toBe(false);
+    await stop;
+    expect(stopSettled).toBe(true);
+    expect((await walk).code).toBe('cancelled');
     await body.close();
   });
 

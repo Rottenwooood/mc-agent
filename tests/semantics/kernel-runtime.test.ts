@@ -189,7 +189,7 @@ describe('IdleReflex', () => {
 });
 
 describe('L1Kernel', () => {
-  function l1(world: Awaited<ReturnType<typeof boot>>) {
+  function l1(world: Awaited<ReturnType<typeof boot>>, selfName = 'Bot') {
     const alerts = new AlertMailbox();
     const guards = new GuardEngine(world.store, world.lease);
     const reflex = new IdleReflex(world.store, world.lease, world.body, alerts);
@@ -204,7 +204,7 @@ describe('L1Kernel', () => {
       alerts,
       projector: new ObservationProjector(world.store),
       diff: new StateDiffEngine(world.store),
-    });
+    }, { selfName });
   }
 
   it('returns HUD/delta consistently and refuses wall mining at the raycast precheck', async () => {
@@ -236,6 +236,51 @@ describe('L1Kernel', () => {
     expect(mined.effectStatus).toBe('fail');
     expect(mined.reason).toBe('effect_not_observed');
     expect(world.body.calls).toContain('mine');
+    world.bus.stop();
+    world.store.stop();
+  });
+
+
+  it('does not claim an external or unattributed target change as its own mine effect', async () => {
+    const world = await boot();
+    const kernel = l1(world);
+    world.port.raycastResult = {
+      value: { block: { pos: [0, 64, 0], face: 'up', block: { id: 'minecraft:stone' }, dist: 2 } },
+      source: 'authoritative',
+      observedTick: 100,
+      coverage: { loaded: true, truncated: false },
+    };
+    world.body.holdOpen = true;
+    const running = kernel.mine([0, 64, 0]);
+    await sleep(10);
+    world.port.frames.push({
+      kind: 'block_changed', seq: 9, tick: 101, dimension: 'minecraft:overworld', pos: [0, 64, 0],
+      before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Other',
+    });
+    await sleep(20);
+    world.body.release();
+    const result = await running;
+    expect(result.effectStatus).toBe('fail');
+    expect(result.reason).toBe('attribution_uncertain');
+
+    world.port.raycastResult = {
+      value: { block: { pos: [1, 64, 0], face: 'up', block: { id: 'minecraft:stone' }, dist: 2 } },
+      source: 'authoritative',
+      observedTick: 101,
+      coverage: { loaded: true, truncated: false },
+    };
+    world.body.holdOpen = true;
+    const own = kernel.mine([1, 64, 0]);
+    await sleep(10);
+    world.port.frames.push({
+      kind: 'block_changed', seq: 10, tick: 102, dimension: 'minecraft:overworld', pos: [1, 64, 0],
+      before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Bot',
+    });
+    await sleep(20);
+    world.body.release();
+    const ownResult = await own;
+    expect(ownResult.effectStatus).toBe('pass');
+    world.body.holdOpen = false;
     world.bus.stop();
     world.store.stop();
   });

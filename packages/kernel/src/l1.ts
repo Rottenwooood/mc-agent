@@ -50,6 +50,8 @@ export interface L1Config {
   mineReach: number;
   stallTicks: number;
   maxTicks: number;
+  /** The authoritative server-side actor name for this body, when known. */
+  selfName?: string;
 }
 
 export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
@@ -122,8 +124,8 @@ export class L1Kernel {
   async recipes(item: string, opts: { includeSmelting?: boolean } = {}): Promise<ActionResult> {
     const f = await this.deps.store.recipes(item, opts);
     if (isUnknown(f)) return this.read('obs.recipes', f);
-    const counts = this.deps.store.inventoryCounts();
-    const plan = planRecipe(f.value, counts, item, 1);
+    const inventory = this.deps.store.inventory?.value ?? [];
+    const plan = planRecipe(f.value, inventory, item, 1);
     return this.ok('obs.recipes', { ...f.value, plan }, true, f);
   }
 
@@ -173,7 +175,11 @@ export class L1Kernel {
   }
 
   async stop(): Promise<ActionResult> {
-    await this.deps.lease.stop();
+    try {
+      await this.deps.lease.stop();
+    } catch (e) {
+      return this.fail('body.motion.stop', 'backend_error', String((e as Error)?.message ?? e));
+    }
     this.lastReturnTicket = this.deps.reflex.ticket();
     return this.ok('body.motion.stop', { stopped: true }, true);
   }
@@ -200,7 +206,9 @@ export class L1Kernel {
   }
 
   async useBlock(pos: Vec3, face?: Face, opts: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
-    return this.bodyAction('body.hand.use_block', 3, 'use_block', false, 'generic', async () =>
+    // A block interaction can be a button, door, trade or placement; generic world deltas
+    // cannot attribute its effect, so the control receipt is the only claim.
+    return this.bodyAction('body.hand.use_block', 3, 'use_block', true, 'generic', async () =>
       this.deps.body.hand.useBlock(pos, face ?? 'up', opts),
     );
   }
@@ -523,21 +531,53 @@ export class L1Kernel {
     if (mode === 'mine') {
       if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', delta };
       const change = delta.blocks.changes.find((c) => sameCell(c.pos, target));
-      if (!change) {
+      let finalSpec = change?.after;
+      if (!finalSpec) {
+        const observed = this.deps.store.blockAt(target);
+        if (isUnknown(observed)) {
+          return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: observed.reason, delta };
+        }
+        finalSpec = observed.value;
+      }
+      const removed = finalSpec.id === 'minecraft:air'
+        || finalSpec.id === 'minecraft:cave_air'
+        || finalSpec.id === 'minecraft:water'
+        || finalSpec.id === 'minecraft:lava';
+      if (!removed) {
         return {
           tool,
           effectStatus: 'fail',
           controlStatus: 'completed',
           reason: 'effect_not_observed',
-          reasonDetail: 'target block did not change',
-          evidence: [{ claim: 'mine_target', source: 'authoritative', value: target }],
+          reasonDetail: 'target still present',
+          evidence: [{ claim: 'mine_target_final', source: 'authoritative', value: finalSpec }],
           delta,
         };
       }
-      const air = change.after.id === 'minecraft:air' || change.after.fluid !== undefined;
-      return air
-        ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
-        : { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'target still present', delta };
+      const actor = change?.actor;
+      if (!actor || !this.cfg.selfName) {
+        return {
+          tool,
+          effectStatus: 'unobservable',
+          controlStatus: 'completed',
+          reason: 'attribution_uncertain',
+          reasonDetail: 'no actor evidence for the target change',
+          evidence: [{ claim: 'mine_actor', source: 'authoritative', value: actor ?? null }],
+          delta,
+        };
+      }
+      if (actor !== this.cfg.selfName) {
+        return {
+          tool,
+          effectStatus: 'fail',
+          controlStatus: 'completed',
+          reason: 'attribution_uncertain',
+          reasonDetail: `target changed by ${actor}`,
+          evidence: [{ claim: 'mine_actor', source: 'authoritative', value: actor }],
+          delta,
+        };
+      }
+      return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
     }
     if (mode === 'window') {
       const w = delta.window;
@@ -553,8 +593,7 @@ export class L1Kernel {
       }
       return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window still open', delta };
     }
-    const changed = delta.blocks.changes.length > 0
-      || delta.inventory.slotDiffs.length > 0
+    const changed = delta.inventory.slotDiffs.length > 0
       || delta.drops.spawned.length > 0
       || delta.entities.damaged.length > 0
       || delta.entities.killed.length > 0

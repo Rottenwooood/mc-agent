@@ -15,6 +15,7 @@ export interface KernelRuntimeOptions {
   guard?: Partial<GuardConfig>;
   reflex?: Partial<ReflexConfig>;
   l1?: Partial<L1Config>;
+  selfName?: string;
   onGuardTrip?: (trip: GuardTrip) => void;
 }
 
@@ -45,7 +46,7 @@ export class KernelRuntime {
         projector: new ObservationProjector(opts.store),
         diff: new StateDiffEngine(opts.store),
       },
-      opts.l1,
+      { ...opts.l1, ...(opts.selfName !== undefined ? { selfName: opts.selfName } : {}) },
     );
   }
 

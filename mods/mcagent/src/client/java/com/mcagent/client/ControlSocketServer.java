@@ -31,8 +31,10 @@ public final class ControlSocketServer {
     private ServerSocket server;
     private Thread thread;
     private Thread writerThread;
-    private final BlockingQueue<String> outbox = new LinkedBlockingQueue<>();
+    private record OutFrame(long connection, String line) {}
+    private final BlockingQueue<OutFrame> outbox = new LinkedBlockingQueue<>();
     private volatile BufferedWriter writer;
+    private volatile long connectionId = 0;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     public ControlSocketServer(int port, Minecraft mc, ControlDispatcher dispatcher, PlayerActions actions) {
@@ -70,6 +72,8 @@ public final class ControlSocketServer {
         } catch (IOException ignored) {
         }
         server = null;
+        connectionId += 1;
+        writer = null;
         outbox.clear();
         if (writerThread != null) writerThread.interrupt();
         writerThread = null;
@@ -78,11 +82,12 @@ public final class ControlSocketServer {
     private void writeLoop() {
         while (running.get()) {
             try {
-                String line = outbox.poll(250, TimeUnit.MILLISECONDS);
-                if (line == null) continue;
+                OutFrame frame = outbox.poll(250, TimeUnit.MILLISECONDS);
+                if (frame == null) continue;
+                if (frame.connection() != connectionId) continue;
                 BufferedWriter out = writer;
                 if (out == null) continue;
-                out.write(line);
+                out.write(frame.line());
                 out.write('\n');
                 out.flush();
             } catch (InterruptedException e) {
@@ -110,6 +115,8 @@ public final class ControlSocketServer {
     private void handle(Socket socket) throws IOException {
         BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
         BufferedWriter out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+        long conn = ++connectionId;
+        outbox.clear();
         writer = out;
         try {
             String line;
@@ -119,7 +126,7 @@ public final class ControlSocketServer {
                 try {
                     frame = JsonParser.parseString(line).getAsJsonObject();
                 } catch (RuntimeException e) {
-                    send(error(0, "bad json"));
+                    send(error(0, "bad json"), conn);
                     continue;
                 }
                 int id = frame.has("id") ? frame.get("id").getAsInt() : 0;
@@ -137,14 +144,14 @@ public final class ControlSocketServer {
                         receipt.addProperty("code", "ok");
                         receipt.addProperty("detail", "motion stopped");
                         ack.add("receipt", receipt);
-                        send(ack);
+                        send(ack, conn);
                     });
                     continue;
                 }
-                dispatch(id, op, args);
+                dispatch(id, op, args, conn);
             }
         } finally {
-            writer = null;
+            if (writer == out) writer = null;
             mc.execute(() -> {
                 dispatcher.cancelActive();
                 actions.stopMotion();
@@ -152,51 +159,51 @@ public final class ControlSocketServer {
         }
     }
 
-    private void dispatch(int id, String op, JsonObject args) {
+    private void dispatch(int id, String op, JsonObject args, long conn) {
         mc.execute(() -> {
             try {
                 switch (op) {
-                    case "motion.aim" -> inline(id, actions.bodyAim(args));
-                    case "motion.steer" -> task(id, actions.steerTask(steerArgs(args)));
-                    case "motion.walk" -> task(id, actions.gotoTask(walkArgs(args)));
-                    case "motion.track" -> task(id, actions.bodyTrack(args));
-                    case "motion.stop" -> inline(id, actions.stopMotion());
-                    case "hand.select" -> inline(id, actions.bodySelect(args));
-                    case "hand.mine" -> task(id, actions.bodyMine(args));
-                    case "hand.useBlock" -> inline(id, actions.bodyUseBlock(args));
-                    case "hand.useEntity" -> inline(id, actions.bodyUseEntity(args));
-                    case "hand.attack" -> inline(id, actions.bodyAttack(args));
-                    case "hand.hold" -> task(id, actions.bodyHold(args));
-                    case "window.click" -> inline(id, actions.bodyWindowClick(args));
-                    case "window.button" -> inline(id, actions.bodyWindowButton(args));
-                    case "window.rename" -> inline(id, actions.bodyWindowRename(args));
-                    case "window.trade" -> inline(id, actions.bodyWindowTrade(args));
-                    case "window.close" -> inline(id, actions.closeContainer());
-                    case "session.state" -> inline(id, actions.bodyState());
-                    case "session.respawn" -> inline(id, actions.respawn());
-                    case "session.chat" -> inline(id, actions.chat(args));
-                    case "session.command" -> inline(id, actions.runCommand(args));
+                    case "motion.aim" -> inline(id, actions.bodyAim(args), conn);
+                    case "motion.steer" -> task(id, actions.steerTask(steerArgs(args)), conn);
+                    case "motion.walk" -> task(id, actions.gotoTask(walkArgs(args)), conn);
+                    case "motion.track" -> task(id, actions.bodyTrack(args), conn);
+                    case "motion.stop" -> inline(id, actions.stopMotion(), conn);
+                    case "hand.select" -> inline(id, actions.bodySelect(args), conn);
+                    case "hand.mine" -> task(id, actions.bodyMine(args), conn);
+                    case "hand.useBlock" -> inline(id, actions.bodyUseBlock(args), conn);
+                    case "hand.useEntity" -> inline(id, actions.bodyUseEntity(args), conn);
+                    case "hand.attack" -> inline(id, actions.bodyAttack(args), conn);
+                    case "hand.hold" -> task(id, actions.bodyHold(args), conn);
+                    case "window.click" -> inline(id, actions.bodyWindowClick(args), conn);
+                    case "window.button" -> inline(id, actions.bodyWindowButton(args), conn);
+                    case "window.rename" -> inline(id, actions.bodyWindowRename(args), conn);
+                    case "window.trade" -> inline(id, actions.bodyWindowTrade(args), conn);
+                    case "window.close" -> inline(id, actions.closeContainer(), conn);
+                    case "session.state" -> inline(id, actions.bodyState(), conn);
+                    case "session.respawn" -> inline(id, actions.respawn(), conn);
+                    case "session.chat" -> inline(id, actions.chat(args), conn);
+                    case "session.command" -> inline(id, actions.runCommand(args), conn);
                     case "session.join", "session.leave" -> inline(id,
-                            Wire.rejected("error: session not controllable"));
-                    default -> inline(id, Wire.error("unknown op: " + op));
+                            Wire.rejected("error: session not controllable"), conn);
+                    default -> inline(id, Wire.error("unknown op: " + op), conn);
                 }
             } catch (Throwable e) {
-                inline(id, Wire.error(e.getClass().getSimpleName() + ": " + e.getMessage()));
+                inline(id, Wire.error(e.getClass().getSimpleName() + ": " + e.getMessage()), conn);
             }
         });
     }
 
-    private void task(int id, ControlTask task) {
+    private void task(int id, ControlTask task, long conn) {
         JsonObject busy = dispatcher.submit(task);
         if (busy != null) {
-            send(receipt(id, busy));
+            send(receipt(id, busy), conn);
             return;
         }
-        task.future().thenAccept(r -> send(receipt(id, r)));
+        task.future().thenAccept(r -> send(receipt(id, r), conn));
     }
 
-    private void inline(int id, JsonObject response) {
-        send(receipt(id, response));
+    private void inline(int id, JsonObject response, long conn) {
+        send(receipt(id, response), conn);
     }
 
     private static JsonObject walkArgs(JsonObject args) {
@@ -268,7 +275,7 @@ public final class ControlSocketServer {
         return "error";
     }
 
-    private void send(JsonObject frame) {
-        outbox.offer(GSON.toJson(frame));
+    private void send(JsonObject frame, long conn) {
+        outbox.offer(new OutFrame(conn, GSON.toJson(frame)));
     }
 }
