@@ -302,7 +302,7 @@ public final class HttpApi {
                 if (st.isAir()) {
                     continue;
                 }
-                if (!isExposed(level, pos)) {
+                if (!Surface.isExposed(level, pos)) {
                     continue;
                 }
                 String id = JsonViews.blockId(st);
@@ -361,8 +361,8 @@ public final class HttpApi {
         JsonObject out = new JsonObject();
         out.addProperty("epoch", ObserverMod.events.epoch());
 
-        boolean reset = epoch != ObserverMod.events.epoch() || ObserverMod.events.requiresReset(since);
-        if (reset) {
+        String resetReason = ObserverMod.events.cursorResetReason(epoch, since);
+        if (resetReason != null) {
             JsonObject cursor = new JsonObject();
             cursor.addProperty("epoch", ObserverMod.events.epoch());
             cursor.addProperty("seq", ObserverMod.events.latestSeq());
@@ -453,6 +453,7 @@ public final class HttpApi {
         BlockHitResult blockHit = level.clip(new ClipContext(from, to,
                 ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
         JsonObject out = new JsonObject();
+        out.addProperty("server_tick", ObserverMod.tick);
         Vec3 end = blockHit.getType() == HitResult.Type.MISS ? to : blockHit.getLocation();
         if (blockHit.getType() != HitResult.Type.MISS) {
             BlockPos pos = blockHit.getBlockPos();
@@ -562,6 +563,7 @@ public final class HttpApi {
             }
         }
         JsonObject out = new JsonObject();
+        out.addProperty("server_tick", ObserverMod.tick);
         out.add("recipes", recipes);
         out.add("fuel_ticks", fuelJson());
         return out;
@@ -667,16 +669,22 @@ public final class HttpApi {
             send(ex, 503, error("no player for stream"));
             return;
         }
-        ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
-        ex.getResponseHeaders().add("Cache-Control", "no-cache");
-        ex.getResponseHeaders().add("Connection", "keep-alive");
-        ex.sendResponseHeaders(200, 0);
-        OutputStream os = ex.getResponseBody();
         // epoch/seq are the client's cursor. Absent epoch means "no cursor": stream live only.
         long epoch = parseLong(q.get("epoch"), -1L);
         long since = parseLong(q.get("seq"), -1L);
-        StreamHub.Client client = h.register(os, player.getName().getString(), () -> replayPlan(epoch, since));
+        // Register (and queue the authoritative boundary) BEFORE the headers reach the client:
+        // otherwise a snapshot taken on the boundary could race a private frame published in
+        // the window between headers and registration and lose it forever.
+        StreamHub.Client client = h.register(player.getName().getString(), () -> replayPlan(epoch, since));
         try {
+            if (client.isDead()) {
+                return;
+            }
+            ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+            ex.getResponseHeaders().add("Cache-Control", "no-cache");
+            ex.getResponseHeaders().add("Connection", "keep-alive");
+            ex.sendResponseHeaders(200, 0);
+            client.attach(ex.getResponseBody());
             client.await();
         } finally {
             h.unregister(client);
@@ -693,14 +701,13 @@ public final class HttpApi {
     private static StreamHub.ReplayPlan replayPlan(long requestedEpoch, long sinceSeq) {
         long epoch = ObserverMod.events.epoch();
         long latest = ObserverMod.events.latestSeq();
-        if (requestedEpoch >= 0 && requestedEpoch != epoch) {
-            return new StreamHub.ReplayPlan(epoch, latest, "epoch_changed", List.of());
-        }
-        if (sinceSeq > latest || (sinceSeq >= 0 && ObserverMod.events.requiresReset(sinceSeq))) {
-            return new StreamHub.ReplayPlan(epoch, latest, "cursor_expired", List.of());
+        String reset = ObserverMod.events.cursorResetReason(requestedEpoch, sinceSeq);
+        if (reset != null) {
+            return new StreamHub.ReplayPlan(epoch, latest, reset, List.of());
         }
         if (sinceSeq < 0) {
-            return new StreamHub.ReplayPlan(epoch, latest, null, List.of());
+            // Fresh attach: the boundary is the snapshot point; there is no gap to replay.
+            return new StreamHub.ReplayPlan(epoch, latest, "subscribed", List.of());
         }
         List<EventLog.BlockChange> missed = ObserverMod.events.since(sinceSeq, StreamHub.MAX_QUEUE);
         if (missed.size() >= StreamHub.MAX_QUEUE) {
@@ -710,7 +717,8 @@ public final class HttpApi {
         for (EventLog.BlockChange change : missed) {
             frames.add(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
         }
-        return new StreamHub.ReplayPlan(epoch, latest, null, frames);
+        // The boundary carries the resumed cursor, so replay frames (> sinceSeq) stay usable.
+        return new StreamHub.ReplayPlan(epoch, sinceSeq, "subscribed", frames);
     }
 
     // ---- helpers ----
@@ -760,17 +768,6 @@ public final class HttpApi {
             }
         }
         return true;
-    }
-
-    /** True when the block at pos touches air or a fluid on any face (surface). */
-    private static boolean isExposed(ServerLevel level, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockState ns = level.getBlockState(pos.relative(d));
-            if (ns.isAir() || !ns.getFluidState().isEmpty()) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static ServerPlayer resolvePlayer(MinecraftServer s, JsonObject req, Map<String, String> q) {

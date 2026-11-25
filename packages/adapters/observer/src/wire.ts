@@ -157,6 +157,7 @@ export interface WireTags {
 
 export interface WireRaycast {
   ok: boolean;
+  server_tick: number;
   block?: { pos: number[]; face: string; block: WireBlockSpec; dist: number };
   entity?: { id: number; type: string; pos: number[]; dist: number };
   clear_to_target?: boolean;
@@ -174,6 +175,7 @@ export interface WireRecipe {
 
 export interface WireRecipes {
   ok: boolean;
+  server_tick: number;
   recipes: WireRecipe[];
   fuel_ticks: Record<string, number>;
 }

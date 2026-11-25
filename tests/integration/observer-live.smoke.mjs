@@ -91,12 +91,15 @@ async function main() {
   await sleep(300);
   bot.chat(`/setblock ${gap[0]} ${gap[1]} ${gap[2]} minecraft:stone`);
   await sleep(500);
-  const ev = await get(`/events?epoch=${health.event_epoch}&seq=0`);
+  const ev = await get(`/events?epoch=${health.event_epoch}&seq=0&max=2048`);
   if (ev.reset_required !== false) fail('/events reported reset for a seq gap with no eviction', ev);
   if (!Array.isArray(ev.events) || ev.events.length === 0) fail('/events returned no block change after the gap', ev);
   if (!(ev.events[0].seq > 1)) fail('no seq gap before the first block change; regression not exercised', ev.events[0]);
   if (ev.has_more !== false) fail('/events has_more should ignore non-block seq numbers', ev);
   ok(`events: gap before first block change (block seq ${ev.events[0].seq}) is not a reset`);
+  const aheadEvents = await get(`/events?epoch=${health.event_epoch}&seq=999999`);
+  if (aheadEvents.reset_required !== true) fail('/events accepted a future cursor', aheadEvents);
+  ok('events: future cursor is rejected like /stream');
 
   // Clear a box above the feet so the raycast scene is deterministic, then place the slab.
   const [sx, sy, sz] = [p.x + 3, p.y, p.z];
@@ -260,6 +263,45 @@ async function main() {
     .filter((d) => JSON.stringify(d.slot_diffs ?? []).includes('minecraft:dirt'));
   if (dirtLeak.length > 0) fail('stream leaked another player\'s inventory_changed', dirtLeak[0]);
   ok('stream: player routing isolates self_tick and inventory_changed');
+
+  // Structural surface invalidation: a sealed 1-cell cavity changes the exposure of six
+  // neighbours without changing any of them. The server must signal it without leaking
+  // the buried cell's spec, and a fresh snapshot must converge the shell.
+  const [qx, qy, qz] = [p.x + 26, p.y + 6, p.z + 10];
+  bot.chat(`/fill ${qx - 1} ${qy - 1} ${qz - 1} ${qx + 5} ${qy + 5} ${qz + 5} minecraft:air`);
+  await sleep(400);
+  bot.chat(`/fill ${qx} ${qy} ${qz} ${qx + 4} ${qy + 4} ${qz + 4} minecraft:stone`);
+  await sleep(600);
+  const cavity = [qx + 2, qy + 2, qz + 2];
+  const six = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+    .map(([dx, dy, dz]) => [cavity[0] + dx, cavity[1] + dy, cavity[2] + dz]);
+  const cavitySnapshot = () => post('/snapshot', {
+    player: USER,
+    scope: {
+      kind: 'box',
+      min: [cavity[0] - 1, cavity[1] - 1, cavity[2] - 1],
+      max: [cavity[0] + 1, cavity[1] + 1, cavity[2] + 1],
+    },
+    want: ['blocks'],
+  });
+  const beforeDig = await cavitySnapshot();
+  if ((beforeDig.blocks ?? []).length !== 0) fail('sealed cavity neighbours exposed before digging', beforeDig.blocks);
+  const markDig = frames.length;
+  bot.chat(`/setblock ${cavity[0]} ${cavity[1]} ${cavity[2]} minecraft:air`);
+  await sleep(700);
+  const dirtyDig = frames.slice(markDig).find((f) => f.event === 'stream_reset' && JSON.parse(f.data).reason === 'surface_dirty');
+  if (!dirtyDig) fail('digging a sealed cavity emitted no surface_dirty signal', frames.slice(markDig).map((f) => f.event));
+  const afterDig = await cavitySnapshot();
+  const dug = new Set((afterDig.blocks ?? []).map((b) => b.pos.join(',')));
+  for (const n of six) if (!dug.has(n.join(','))) fail('snapshot did not expose a cavity neighbour after digging', { n, count: afterDig.blocks?.length });
+  const markFill = frames.length;
+  bot.chat(`/setblock ${cavity[0]} ${cavity[1]} ${cavity[2]} minecraft:stone`);
+  await sleep(700);
+  const dirtyFill = frames.slice(markFill).find((f) => f.event === 'stream_reset' && JSON.parse(f.data).reason === 'surface_dirty');
+  if (!dirtyFill) fail('filling a sealed cavity emitted no surface_dirty signal', frames.slice(markFill).map((f) => f.event));
+  const afterFill = await cavitySnapshot();
+  if ((afterFill.blocks ?? []).length !== 0) fail('cavity neighbours still exposed after refilling', afterFill.blocks);
+  ok('stream: sealed cavity dig/fill emits surface_dirty and the shell snapshot converges');
 
   // Submit a furnace that will light and burn out (sapling: 100 ticks).
   bot.chat(`/setblock ${fx} ${fy} ${fz} minecraft:furnace`);

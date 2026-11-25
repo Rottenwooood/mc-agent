@@ -8,7 +8,6 @@ import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -119,29 +118,26 @@ public class ObserverMod implements ModInitializer {
         return null;
     }
 
-    /** True when the cell touches air or a fluid; never loads a neighbouring chunk to decide. */
-    private static boolean observable(ServerLevel level, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockPos neighbour = pos.relative(d);
-            if (!level.isLoaded(neighbour)) {
-                continue;
-            }
-            BlockState state = level.getBlockState(neighbour);
-            if (state.isAir() || !state.getFluidState().isEmpty()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static void endTick(MinecraftServer s) {
         StreamHub h = hub;
         if (h == null) {
             return;
         }
+        boolean[] structural = {false};
         List<EventLog.BlockChange> changes = events.flush(change -> {
             ServerLevel level = levelOf(s, change.dimension());
-            return level != null && observable(level, new BlockPos(change.x(), change.y(), change.z()));
+            if (level == null) {
+                return false;
+            }
+            int kind = Surface.classify(level, new BlockPos(change.x(), change.y(), change.z()),
+                    change.before(), change.after());
+            if (kind == Surface.STRUCTURAL) {
+                // A buried cell opened/closed: the six neighbours gained or lost a face, but
+                // the cell's own specs must not leak. One replayable full-shell resync covers it.
+                structural[0] = true;
+                return false;
+            }
+            return kind == Surface.VISIBLE;
         });
         for (EventLog.BlockChange change : changes) {
             h.broadcastRaw(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
@@ -157,6 +153,9 @@ public class ObserverMod implements ModInitializer {
             h.sendToPlayer(name, "self_tick", self.toString());
             t.tick(p, h, tick, events);
             et.tick(p, h, tick, events);
+        }
+        if (structural[0]) {
+            h.broadcastRaw(StreamHub.resetFrame(events.epoch(), events.latestSeq(), "surface_dirty"));
         }
         h.cursor(events.epoch(), events.latestSeq());
     }

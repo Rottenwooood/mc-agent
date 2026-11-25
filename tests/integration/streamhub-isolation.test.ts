@@ -37,6 +37,9 @@ import com.mcagent.observer.StreamHub;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -77,13 +80,44 @@ public final class StreamHubIsolation {
         @Override public void close() { closed = true; }
     }
 
+    static final class CollectingStream extends OutputStream {
+        final List<String> frames = Collections.synchronizedList(new ArrayList<>());
+
+        @Override public void write(int b) {}
+        @Override public void write(byte[] b, int off, int len) {
+            frames.add(new String(b, off, len, StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void awaitWrites(AtomicInteger counter, int target, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (counter.get() < target && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5L);
+        }
+    }
+
+    private static void awaitFrames(CollectingStream stream, int target, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (stream.frames.size() < target && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5L);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        slowPeerDoesNotBlockOthers();
+        preAttachFramesQueueBehindTheBoundary();
+        System.out.println("PASS isolation");
+    }
+
+    private static void slowPeerDoesNotBlockOthers() throws Exception {
         StreamHub hub = new StreamHub();
         hub.cursor(1L, 0L);
         BlockingStream blocked = new BlockingStream();
-        StreamHub.Client slow = hub.register(blocked, "slow", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
+        StreamHub.Client slow = hub.register("slow", () -> new StreamHub.ReplayPlan(1L, 0L, "subscribed", List.of()));
+        slow.attach(blocked);
         CountingStream fast = new CountingStream();
-        StreamHub.Client healthy = hub.register(fast, "healthy", () -> new StreamHub.ReplayPlan(1L, 0L, null, List.of()));
+        StreamHub.Client healthy = hub.register("healthy", () -> new StreamHub.ReplayPlan(1L, 0L, "subscribed", List.of()));
+        healthy.attach(fast);
 
         // Put the slow writer inside a blocking socket write before the disconnect callback runs.
         hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":0}\\n\\n");
@@ -101,15 +135,13 @@ public final class StreamHubIsolation {
         for (int i = 1; i <= 40; i++) {
             hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":" + i + "}\\n\\n");
         }
-        while (fast.writes.get() < 41 && (System.nanoTime() - start) / 1_000_000L < 3000L) {
-            Thread.sleep(5L);
-        }
+        awaitWrites(fast.writes, 42, 3000L); // boundary + first frame + 40
         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
         hub.unregister(healthy);
         hub.close();
         blocked.blocked = false;
 
-        if (fast.writes.get() < 41) {
+        if (fast.writes.get() < 42) {
             System.out.println("FAIL healthy_received=" + fast.writes.get() + " while_peer_blocked");
             System.exit(1);
         }
@@ -117,7 +149,40 @@ public final class StreamHubIsolation {
             System.out.println("FAIL healthy_delivery_ms=" + elapsedMs);
             System.exit(1);
         }
-        System.out.println("PASS healthy_received=" + fast.writes.get() + " closeFor_ms=" + closeMs + " elapsed_ms=" + elapsedMs);
+        System.out.println("PASS slow_peer healthy_received=" + fast.writes.get()
+                + " closeFor_ms=" + closeMs + " elapsed_ms=" + elapsedMs);
+    }
+
+    /**
+     * Frames can be produced between registration and the moment the response body exists.
+     * They must queue behind the authoritative boundary and be delivered after attach.
+     */
+    private static void preAttachFramesQueueBehindTheBoundary() throws Exception {
+        StreamHub hub = new StreamHub();
+        hub.cursor(1L, 4L);
+        CollectingStream collected = new CollectingStream();
+        StreamHub.Client client = hub.register("bot", () -> new StreamHub.ReplayPlan(1L, 5L, "subscribed", List.of()));
+        hub.sendToPlayer("bot", "inventory_changed", "{\\"seq\\":6,\\"tick\\":10,\\"slot_diffs\\":[]}");
+        client.attach(collected);
+        awaitFrames(collected, 2, 2000L);
+        hub.unregister(client);
+        hub.close();
+
+        if (collected.frames.size() < 2) {
+            System.out.println("FAIL preattach_frames=" + collected.frames.size());
+            System.exit(1);
+        }
+        String first = collected.frames.get(0);
+        String second = collected.frames.get(1);
+        if (!first.contains("event: stream_reset") || !first.contains("subscribed") || !first.contains("\\"seq\\":5")) {
+            System.out.println("FAIL first_frame=" + first.replace("\\n", " | "));
+            System.exit(1);
+        }
+        if (!second.contains("event: inventory_changed")) {
+            System.out.println("FAIL second_frame=" + second.replace("\\n", " | "));
+            System.exit(1);
+        }
+        System.out.println("PASS preattach_ordering boundary_then_inventory");
     }
 }
 `;
@@ -141,7 +206,9 @@ describe('StreamHub slow-subscriber isolation', () => {
 
     const run = spawnSync(java as string, ['-cp', classes, 'StreamHubIsolation'], { encoding: 'utf8', timeout: 20_000 });
     expect(run.status, run.stderr).toBe(0);
-    expect(run.stdout).toContain('PASS healthy_received=41');
+    expect(run.stdout).toContain('PASS isolation');
+    expect(run.stdout).toContain('PASS slow_peer');
+    expect(run.stdout).toContain('PASS preattach_ordering boundary_then_inventory');
     expect(run.stdout).toMatch(/closeFor_ms=[0-9]{1,3}/);
   });
 });

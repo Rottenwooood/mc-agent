@@ -46,6 +46,8 @@ export interface ObserverWorldPortOptions {
    * default is deliberately above that; a hung half-open socket must not stall consumers.
    */
   streamIdleTimeoutMs?: number;
+  /** Reconnect when the SSE response headers never arrive (half-open connect). */
+  streamConnectTimeoutMs?: number;
 }
 
 function reasonOf(e: unknown): string {
@@ -69,14 +71,14 @@ export class ObserverWorldPort implements WorldPort {
   private readonly cfg: ObserverConfig;
   private readonly player: string | undefined;
   private readonly streamIdleTimeoutMs: number;
+  private readonly streamConnectTimeoutMs: number;
   private lastCursor: EventCursor | undefined;
-  /** Last server tick observed through health/snapshot/stream; stamps request/response facts. */
-  private lastTick = 0;
 
   constructor(opts: ObserverWorldPortOptions = {}) {
     this.cfg = opts.config ?? observerConfigFromEnv();
     this.player = opts.player;
     this.streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? 45_000;
+    this.streamConnectTimeoutMs = opts.streamConnectTimeoutMs ?? 10_000;
   }
 
   private httpOpts(): { timeoutMs: number; token?: string } {
@@ -96,15 +98,12 @@ export class ObserverWorldPort implements WorldPort {
   }
 
   async health() {
-    const w = await this.get<WireHealth>('/health');
-    this.lastTick = Math.max(this.lastTick, w.server_tick);
-    return health(w);
+    return health(await this.get<WireHealth>('/health'));
   }
 
   async tags(): Promise<MaybeFact<TagTable>> {
     try {
       const w = await this.get<WireTags>('/tags');
-      this.lastTick = Math.max(this.lastTick, w.server_tick);
       return {
         value: tags(w),
         source: 'authoritative',
@@ -137,7 +136,6 @@ export class ObserverWorldPort implements WorldPort {
     try {
       const w = await this.post<WireSnapshot>('/snapshot', body);
       if (!w.coverage.loaded) return unknown('region not loaded');
-      this.lastTick = Math.max(this.lastTick, w.server_tick);
       return {
         value: snapshot(w),
         source: 'authoritative',
@@ -158,7 +156,6 @@ export class ObserverWorldPort implements WorldPort {
     params.set('max', String(max));
     if (this.player) params.set('player', this.player);
     const w = await this.get<WireEvents>('/events?' + params.toString());
-    this.lastTick = Math.max(this.lastTick, ...w.events.map((e) => e.tick), 0);
     if (w.cursor) this.lastCursor = { epoch: w.cursor.epoch, seq: w.cursor.seq };
     return eventPage(w);
   }
@@ -177,12 +174,12 @@ export class ObserverWorldPort implements WorldPort {
     if (current) this.lastCursor = current;
 
     let backoff = RECONNECT_MIN_MS;
-    let connections = 0;
     while (!signal?.aborted) {
       let sawFrame = false;
       const controller = new AbortController();
       const onAbort = (): void => controller.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const params = new URLSearchParams();
         if (this.player) params.set('player', this.player);
@@ -190,10 +187,17 @@ export class ObserverWorldPort implements WorldPort {
           params.set('epoch', String(current.epoch));
           params.set('seq', String(current.seq));
         }
-        const res = await fetch(this.cfg.baseUrl + '/stream?' + params.toString(), {
-          headers: this.cfg.token ? { Authorization: `Bearer ${this.cfg.token}` } : {},
-          signal: controller.signal,
-        });
+        // Headers can hang on a half-open socket long before any body byte arrives.
+        connectTimer = setTimeout(() => controller.abort(), this.streamConnectTimeoutMs);
+        let res: Response;
+        try {
+          res = await fetch(this.cfg.baseUrl + '/stream?' + params.toString(), {
+            headers: this.cfg.token ? { Authorization: `Bearer ${this.cfg.token}` } : {},
+            signal: controller.signal,
+          });
+        } finally {
+          if (connectTimer !== undefined) clearTimeout(connectTimer);
+        }
         if (!res.ok || !res.body) throw new Error(`stream HTTP ${res.status}`);
         const reader = res.body.getReader();
         const text = new TextDecoder();
@@ -212,11 +216,9 @@ export class ObserverWorldPort implements WorldPort {
           }
         };
         try {
-          // Unified recovery path (spec §5.1): every successful attach starts with a resync
-          // boundary, so the consumer snapshots inventory/window/entities and buffers live
-          // frames until that snapshot's serverTick. Block replay follows this boundary.
-          connections += 1;
-          yield { kind: 'stream_reset', epoch: current?.epoch ?? 0, seq: current?.seq ?? 0, reason: connections === 1 ? 'connected' : 'reconnected' };
+          // The server queues exactly one authoritative recovery boundary at registration,
+          // before any private frame. The consumer snapshots on it and buffers live frames
+          // until that snapshot's serverTick; block replay follows the boundary.
           while (!signal?.aborted) {
             const { value, done } = await readChunk();
             if (done) break;
@@ -242,7 +244,6 @@ export class ObserverWorldPort implements WorldPort {
                 current = frameCursor(frame, current) ?? current;
                 this.lastCursor = current;
               }
-              if (frame.kind === 'self_tick') this.lastTick = Math.max(this.lastTick, frame.tick);
               yield frame;
             }
           }
@@ -274,7 +275,7 @@ export class ObserverWorldPort implements WorldPort {
       return {
         value: raycast(w),
         source: 'authoritative',
-        observedTick: this.lastTick,
+        observedTick: w.server_tick,
         coverage: { loaded: true, truncated: false },
       };
     } catch (e) {
@@ -291,7 +292,7 @@ export class ObserverWorldPort implements WorldPort {
       return {
         value: convertRecipes(w),
         source: 'authoritative',
-        observedTick: this.lastTick,
+        observedTick: w.server_tick,
         coverage: { loaded: true, truncated: false },
       };
     } catch (e) {

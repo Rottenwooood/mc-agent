@@ -37,7 +37,10 @@ public final class StreamHub {
         return thread;
     });
 
-    /** What a newly registered connection should receive before live frames. */
+    /**
+     * What a newly registered connection receives before live frames: exactly one recovery
+     * boundary (its reason is always set), then the block frames missed since the cursor.
+     */
     public record ReplayPlan(long epoch, long seq, String resetReason, List<String> frames) {}
 
     @FunctionalInterface
@@ -47,7 +50,12 @@ public final class StreamHub {
     }
 
     public static final class Client {
-        private final OutputStream out;
+        /**
+         * The HTTP response body is only available after the headers are sent, but frames
+         * may already arrive between registration and that point. They queue here and the
+         * writer starts on {@link #attach}, so no private frame can precede the boundary.
+         */
+        private OutputStream out;
         /** Bound player name; private frames only go to the matching client. */
         private final String player;
         private final ArrayDeque<String> queue = new ArrayDeque<>();
@@ -57,12 +65,26 @@ public final class StreamHub {
         private boolean dead;
         private long lastWrite = System.currentTimeMillis();
 
-        private Client(OutputStream out, String player) {
-            this.out = out;
+        private Client(String player) {
             this.player = player;
             this.writer = new Thread(this::loop, "mcagent-sse-client");
             this.writer.setDaemon(true);
-            this.writer.start();
+        }
+
+        /** Binds the response body and starts draining the queue (which begins with the boundary). */
+        public void attach(OutputStream body) {
+            synchronized (this) {
+                this.out = body;
+                if (!dead) {
+                    writer.start();
+                    return;
+                }
+            }
+            closeOutputAsync();
+        }
+
+        public synchronized boolean isDead() {
+            return dead;
         }
 
         /** Queues a frame; on overflow keeps only a reset frame. */
@@ -92,10 +114,6 @@ public final class StreamHub {
                 wait(left);
             }
             return dead ? null : queue.pollFirst();
-        }
-
-        private synchronized boolean isDead() {
-            return dead;
         }
 
         private void loop() {
@@ -141,10 +159,14 @@ public final class StreamHub {
 
         /** Idempotent, non-blocking: the actual close may stall on a stopped peer. */
         private void closeOutputAsync() {
-            if (!outClosed.compareAndSet(false, true)) return;
+            OutputStream target;
+            synchronized (this) {
+                target = out;
+            }
+            if (target == null || !outClosed.compareAndSet(false, true)) return;
             CLOSER.execute(() -> {
                 try {
-                    out.close();
+                    target.close();
                 } catch (IOException ignored) {
                     // peer already gone
                 }
@@ -171,18 +193,17 @@ public final class StreamHub {
     private volatile long epoch;
     private volatile long seq;
 
-    public Client register(OutputStream out, String player, ReplaySource source) {
+    public Client register(String player, ReplaySource source) {
         synchronized (gate) {
-            Client client = new Client(out, player);
+            Client client = new Client(player);
             clients.add(client);
             try {
                 ReplayPlan plan = source.plan();
-                if (plan.resetReason() != null) {
-                    client.enqueueRaw(resetFrame(plan.epoch(), plan.seq(), plan.resetReason()));
-                } else {
-                    for (String frame : plan.frames()) {
-                        client.enqueue(frame, plan.epoch(), plan.seq());
-                    }
+                // The boundary is authoritative and always first: a consumer that snapshots on
+                // it cannot miss a private frame emitted between registration and headers.
+                client.enqueueRaw(resetFrame(plan.epoch(), plan.seq(), plan.resetReason()));
+                for (String frame : plan.frames()) {
+                    client.enqueue(frame, plan.epoch(), plan.seq());
                 }
                 return client;
             } catch (RuntimeException e) {

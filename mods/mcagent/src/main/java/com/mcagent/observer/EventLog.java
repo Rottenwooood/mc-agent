@@ -134,6 +134,24 @@ public final class EventLog {
         return sinceSeq < droppedThroughSeq;
     }
 
+    /**
+     * The single cursor verdict shared by /events and /stream. Returns null when the cursor
+     * can be resumed, otherwise the reset reason. A future sequence number is as stale as an
+     * evicted one: the client cannot be trusted to compare against this process's stream.
+     */
+    public synchronized String cursorResetReason(long requestedEpoch, long sinceSeq) {
+        if (requestedEpoch >= 0 && requestedEpoch != epoch) {
+            return "epoch_changed";
+        }
+        if (sinceSeq > seq) {
+            return "cursor_expired";
+        }
+        if (sinceSeq >= 0 && requiresReset(sinceSeq)) {
+            return "cursor_expired";
+        }
+        return null;
+    }
+
     public synchronized List<BlockChange> since(long sinceSeq, int max) {
         List<BlockChange> out = new ArrayList<>();
         for (BlockChange e : buf) {
