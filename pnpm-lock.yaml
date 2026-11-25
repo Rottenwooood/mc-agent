@@ -162,6 +162,9 @@ importers:
       '@mc-agent/foundation':
         specifier: workspace:*
         version: link:../foundation
+      '@mc-agent/schema':
+        specifier: workspace:*
+        version: link:../schema
 
 packages:
 

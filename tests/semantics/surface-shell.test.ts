@@ -1,0 +1,116 @@
+import { describe, expect, it } from 'vitest';
+import { HazardRegistry, SurfaceShell } from '@mc-agent/world/v2';
+import type { Box, MaybeFact, TagTable } from '@mc-agent/schema';
+import type { ExposedCell, ShellSnapshot, ShellSource } from '@mc-agent/world/v2';
+import { key } from '@mc-agent/world/v2';
+
+class FakeSource implements ShellSource {
+  readonly requests: Box[] = [];
+  constructor(private cells: Map<string, ExposedCell>) {}
+
+  set(cells: Map<string, ExposedCell>): void {
+    this.cells = cells;
+  }
+
+  async snapshotBox(box: Box): Promise<MaybeFact<ShellSnapshot>> {
+    this.requests.push(box);
+    const out = [...this.cells.values()].filter(
+      (c) =>
+        c.pos[0] >= box.min[0] && c.pos[0] <= box.max[0] &&
+        c.pos[1] >= box.min[1] && c.pos[1] <= box.max[1] &&
+        c.pos[2] >= box.min[2] && c.pos[2] <= box.max[2],
+    );
+    return {
+      value: { tick: 10, cells: out, truncated: false },
+      source: 'authoritative',
+      observedTick: 10,
+      coverage: { loaded: true, truncated: false },
+    };
+  }
+}
+
+function floor(): Map<string, ExposedCell> {
+  const cells = new Map<string, ExposedCell>();
+  for (let x = -30; x <= 30; x++) {
+    for (let z = -30; z <= 30; z++) {
+      cells.set(key([x, 64, z]), { pos: [x, 64, z], spec: { id: 'minecraft:stone' }, faces: [] });
+    }
+  }
+  return cells;
+}
+
+describe('SurfaceShell', () => {
+  it('fills from an exposed scan, exposes faces and patches a changed cell', async () => {
+    const source = new FakeSource(floor());
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
+    expect(await shell.refresh([0, 64, 0])).toBe(true);
+    expect(shell.ready).toBe(true);
+    const cell = shell.get([0, 64, 0]);
+    expect(cell?.spec.id).toBe('minecraft:stone');
+    expect(cell?.faces).toContain('up');
+
+    const next = floor();
+    next.delete(key([0, 64, 0]));
+    next.set(key([0, 65, 0]), { pos: [0, 65, 0], spec: { id: 'minecraft:diamond_ore' }, faces: [] });
+    source.set(next);
+    shell.patch([0, 64, 0]);
+    await shell.whenIdle();
+    expect(shell.get([0, 64, 0])).toBeUndefined();
+    expect(shell.get([0, 65, 0])?.spec.id).toBe('minecraft:diamond_ore');
+    expect(source.requests.at(-1)).toBeDefined();
+  });
+
+  it('slides the window on a chunk boundary without a half-empty seam', async () => {
+    const source = new FakeSource(floor());
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
+    await shell.refresh([0, 64, 0]);
+    expect(shell.get([0, 64, 0])?.spec.id).toBe('minecraft:stone');
+
+    expect(await shell.recenter([20, 64, 0])).toBe(true);
+    expect(shell.get([0, 64, 0])).toBeUndefined();
+    expect(shell.get([20, 64, 0])?.spec.id).toBe('minecraft:stone');
+    expect(shell.get([29, 64, 0])?.spec.id).toBe('minecraft:stone');
+    expect(shell.get([30, 64, 0])?.spec.id).toBe('minecraft:stone');
+    expect(shell.get([31, 64, 0])).toBeUndefined(); // outside the new window
+  });
+});
+
+describe('HazardRegistry', () => {
+  const tags: TagTable = {
+    blocks: {
+      'minecraft:fire': ['minecraft:fire', 'minecraft:soul_fire'],
+      'minecraft:campfires': ['minecraft:campfire'],
+      'minecraft:wither_immune': ['minecraft:bedrock'],
+    },
+    entities: {},
+    items: {},
+  };
+
+  it('is the single hazard/fluid authority', () => {
+    const hazards = new HazardRegistry(tags);
+    expect(hazards.isHazard({ id: 'minecraft:fire' })).toBe(true);
+    expect(hazards.isHazard({ id: 'minecraft:lava', fluid: { amount: 8, falling: false, source: true } })).toBe(true);
+    expect(hazards.isHazard({ id: 'minecraft:cactus' })).toBe(true);
+    expect(hazards.isHazard({ id: 'minecraft:bedrock' })).toBe(false);
+    expect(hazards.isHazard({ id: 'minecraft:stone' })).toBe(false);
+    expect(hazards.isFluid({ id: 'minecraft:water', fluid: { amount: 8, falling: false, source: true } })).toBe(true);
+  });
+
+  it('derives flow only from the fluid.amount gradient', () => {
+    const hazards = new HazardRegistry(tags);
+    const cell = (amount: number, falling = false, source = false): ExposedCell => ({
+      pos: [0, 64, 0],
+      spec: { id: 'minecraft:water', props: { level: '9' }, fluid: { amount, falling, source } },
+      faces: [],
+    });
+    const cells = new Map<string, ExposedCell>([
+      [key([0, 64, 0]), cell(6)],
+      [key([1, 64, 0]), cell(2)],
+      [key([-1, 64, 0]), cell(5)],
+    ]);
+    const shell = { get: (pos: [number, number, number]) => cells.get(key(pos)) };
+    expect(hazards.fluidFlowDir(shell, [0, 64, 0])).toBe('east');
+    expect(hazards.fluidFlowDir({ get: () => cell(8, false, true) }, [0, 64, 0])).toBeUndefined();
+    expect(hazards.fluidFlowDir({ get: () => cell(8, true, true) }, [0, 64, 0])).toBe('down');
+  });
+});

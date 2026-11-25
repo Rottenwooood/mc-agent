@@ -1,0 +1,155 @@
+// Test doubles for the world layer: a controllable WorldPort and an async frame source.
+
+import type {
+  EventCursor,
+  EventPage,
+  MaybeFact,
+  RaycastResult,
+  RecipesResponse,
+  SnapshotRequest,
+  StreamFrame,
+  TagTable,
+  WorldPort,
+  WorldSnapshot,
+} from '@mc-agent/schema';
+import { unknown } from '@mc-agent/schema';
+
+export class FrameSource {
+  private readonly queue: StreamFrame[] = [];
+  private readonly waiters: Array<(frame: StreamFrame | null) => void> = [];
+  private ended = false;
+
+  push(frame: StreamFrame): void {
+    const waiter = this.waiters.shift();
+    if (waiter) waiter(frame);
+    else this.queue.push(frame);
+  }
+
+  end(): void {
+    this.ended = true;
+    for (const waiter of this.waiters.splice(0)) waiter(null);
+  }
+
+  async *iterate(signal?: AbortSignal): AsyncIterable<StreamFrame> {
+    for (;;) {
+      if (signal?.aborted) return;
+      if (this.queue.length > 0) {
+        yield this.queue.shift()!;
+        continue;
+      }
+      if (this.ended) return;
+      const frame = await new Promise<StreamFrame | null>((resolve) => this.waiters.push(resolve));
+      if (frame === null) return;
+      yield frame;
+    }
+  }
+}
+
+export type SnapshotHandler = (req: SnapshotRequest) => MaybeFact<WorldSnapshot> | Promise<MaybeFact<WorldSnapshot>>;
+
+export class FakeWorldPort implements WorldPort {
+  snapshotHandler: SnapshotHandler = () => unknown('no snapshot configured');
+  tagResult: MaybeFact<TagTable> = {
+    value: { blocks: {}, entities: {}, items: {} },
+    source: 'authoritative',
+    observedTick: 0,
+    coverage: { loaded: true, truncated: false },
+  };
+  raycastResult: MaybeFact<RaycastResult> = unknown('no raycast');
+  recipesResult: MaybeFact<RecipesResponse> = unknown('no recipes');
+
+  readonly snapshotRequests: SnapshotRequest[] = [];
+  readonly streamCalls: Array<EventCursor | undefined> = [];
+  tagCalls = 0;
+  readonly frames = new FrameSource();
+
+  async health() {
+    return { ok: true, serverTick: 0, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 };
+  }
+
+  async tags(): Promise<MaybeFact<TagTable>> {
+    this.tagCalls += 1;
+    return this.tagResult;
+  }
+
+  async snapshot(req: SnapshotRequest): Promise<MaybeFact<WorldSnapshot>> {
+    this.snapshotRequests.push(req);
+    return this.snapshotHandler(req);
+  }
+
+  async events(): Promise<EventPage> {
+    return { cursor: { epoch: 1, seq: 0 }, hasMore: false, events: [] };
+  }
+
+  stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame> {
+    this.streamCalls.push(cursor);
+    return this.frames.iterate(signal);
+  }
+
+  async raycast(): Promise<MaybeFact<RaycastResult>> {
+    return this.raycastResult;
+  }
+
+  async recipes(): Promise<MaybeFact<RecipesResponse>> {
+    return this.recipesResult;
+  }
+}
+
+export function fact<T>(value: T, observedTick = 0): MaybeFact<T> {
+  return { value, source: 'authoritative', observedTick, coverage: { loaded: true, truncated: false } };
+}
+
+export function selfState(over: Partial<import('@mc-agent/schema').SelfState> = {}): import('@mc-agent/schema').SelfState {
+  return {
+    pos: [0.5, 64, 0.5],
+    feetCell: [0, 64, 0],
+    eyeHeight: 1.62,
+    vel: [0, 0, 0],
+    yaw: 0,
+    pitch: 0,
+    facing: 'south',
+    dimension: 'minecraft:overworld',
+    biome: 'minecraft:plains',
+    dayTime: 6000,
+    weather: 'clear',
+    hp: 20,
+    maxHp: 20,
+    food: 20,
+    airTicks: 300,
+    maxAirTicks: 300,
+    airPct: 100,
+    blockLight: 0,
+    skyLight: 15,
+    light: 15,
+    onGround: true,
+    inLava: false,
+    inWater: false,
+    attackCooldown: 1,
+    windowId: 0,
+    windowType: 'minecraft:inventory',
+    mainHand: null,
+    offHand: null,
+    effects: [],
+    ...over,
+  };
+}
+
+export function emptySnapshot(over: Partial<WorldSnapshot> = {}): WorldSnapshot {
+  return {
+    serverTick: 100,
+    dimension: 'minecraft:overworld',
+    coverage: { loaded: true, truncated: false },
+    ...over,
+  };
+}
+
+/** Simple flat floor of stone at `y`, exposed from above, for shell/scan tests. */
+export function floorCells(minX: number, maxX: number, y: number, minZ: number, maxZ: number) {
+  const out: Array<{ pos: [number, number, number]; spec: { id: string }; exposed: boolean }> = [];
+  for (let x = minX; x <= maxX; x++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      out.push({ pos: [x, y, z], spec: { id: 'minecraft:stone' }, exposed: true });
+    }
+  }
+  return out;
+}

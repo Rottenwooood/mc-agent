@@ -1,0 +1,33 @@
+// @mc-agent/world/v2 — the single world state and observation projection (spec §5).
+
+export { EventBus } from './eventBus.js';
+export type { EventBusOptions, WorldFrameKind, WorldFrameMap } from './eventBus.js';
+export { WorldStore } from './store.js';
+export type { WorldStoreOptions } from './store.js';
+export { SurfaceShell, computeFaces } from './surfaceShell.js';
+export type { SurfaceShellOptions } from './surfaceShell.js';
+export { HazardRegistry } from './hazard.js';
+export type { HazardCellSource } from './hazard.js';
+export { StateDiffEngine } from './diff.js';
+export { ObservationProjector } from './projector.js';
+export { DiscoveryGraph } from './discovery.js';
+export type { DiscoveryEntry, DiscoveryKind, DiscoveryQuery } from './discovery.js';
+export type {
+  BlockChangeRecord,
+  CheckpointDrop,
+  ExposedCell,
+  InventoryProjection,
+  InventorySummary,
+  LookResult,
+  ObjectAffordance,
+  ReadCellsResult,
+  ShellSnapshot,
+  ShellSource,
+  StateCheckpoint,
+  ToolSummary,
+  VoxelLayer,
+  VoxelProjection,
+  VoxelStateOverride,
+  WorldObject,
+} from './types.js';
+export { key, inBox, expandBox, boxDiff, dist, timeOfDay } from './util.js';

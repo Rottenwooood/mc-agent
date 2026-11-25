@@ -1,0 +1,189 @@
+import { describe, expect, it } from 'vitest';
+import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
+import type { MaybeFact, SnapshotRequest, WorldSnapshot } from '@mc-agent/schema';
+import { isUnknown } from '@mc-agent/schema';
+import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
+
+type Cell = { pos: [number, number, number]; spec: { id: string; props?: Record<string, string>; fluid?: { amount: number; falling: boolean; source: boolean } } };
+
+function world(): Cell[] {
+  const cells: Cell[] = [];
+  for (let x = -30; x <= 30; x++) {
+    for (let z = -30; z <= 30; z++) cells.push({ pos: [x, 64, z], spec: { id: 'minecraft:stone' } });
+  }
+  const extra: Cell[] = [
+    { pos: [3, 64, 0], spec: { id: 'minecraft:diamond_ore' } },
+    { pos: [4, 64, 0], spec: { id: 'minecraft:diamond_ore' } },
+    { pos: [-3, 64, -1], spec: { id: 'minecraft:oak_log' } },
+    { pos: [-3, 65, -1], spec: { id: 'minecraft:oak_log' } },
+    { pos: [0, 64, 3], spec: { id: 'minecraft:water', fluid: { amount: 8, falling: false, source: true } } },
+    { pos: [1, 64, 3], spec: { id: 'minecraft:water', fluid: { amount: 4, falling: false, source: false } } },
+    { pos: [2, 64, -2], spec: { id: 'minecraft:crafting_table' } },
+    { pos: [1, 64, -1], spec: { id: 'minecraft:oak_stairs', props: { facing: 'north', half: 'bottom' } } },
+  ];
+  const index = new Map(cells.map((c) => [c.pos.join(','), c]));
+  for (const e of extra) index.set(e.pos.join(','), e);
+  return [...index.values()];
+}
+
+function snapshotWorld(req: SnapshotRequest): MaybeFact<WorldSnapshot> {
+  const box = req.scope.kind === 'box' ? req.scope : { min: [-24, 48, -24] as const, max: [24, 80, 24] as const };
+  const blocks = world()
+    .filter(
+      (c) =>
+        c.pos[0] >= box.min[0] && c.pos[0] <= box.max[0] &&
+        c.pos[1] >= box.min[1] && c.pos[1] <= box.max[1] &&
+        c.pos[2] >= box.min[2] && c.pos[2] <= box.max[2],
+    )
+    .map((c) => ({ pos: c.pos, spec: c.spec, exposed: true }));
+  return fact(emptySnapshot({ serverTick: 100, blocks }));
+}
+
+function resync(): MaybeFact<WorldSnapshot> {
+  return fact(
+    emptySnapshot({
+      serverTick: 100,
+      self: selfState({
+        mainHand: { item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 10, maxDamage: 250 } },
+        blockLight: 4,
+        light: 15,
+      }),
+      inventory: [
+        { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 10, maxDamage: 250 } },
+        { invSlot: 1, item: 'minecraft:iron_axe', count: 1 },
+        { invSlot: 9, item: 'minecraft:stone', count: 24 },
+        { invSlot: 36, item: 'minecraft:diamond_boots', count: 1 },
+        { invSlot: 40, item: 'minecraft:shield', count: 1 },
+      ],
+      window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+      entities: [
+        {
+          id: 7,
+          type: 'minecraft:zombie',
+          pos: [3, 64, 0],
+          vel: [0, 0, 0],
+          yaw: 0,
+          pitch: 0,
+          hp: 20,
+          hostile: true,
+          projectile: false,
+          onGround: true,
+        },
+        {
+          id: 8,
+          type: 'minecraft:item',
+          pos: [1, 64, 1],
+          vel: [0, 0, 0],
+          yaw: 0,
+          pitch: 0,
+          hostile: false,
+          projectile: false,
+          onGround: true,
+          itemDrop: { item: 'minecraft:dirt', count: 2 },
+        },
+      ],
+    }),
+  );
+}
+
+async function make() {
+  const port = new FakeWorldPort();
+  port.tagResult = {
+    value: { blocks: { 'minecraft:fire': ['minecraft:fire'] }, entities: {}, items: {} },
+    source: 'authoritative',
+    observedTick: 0,
+    coverage: { loaded: true, truncated: false },
+  };
+  port.snapshotHandler = (req) => (req.want.includes('blocks') ? snapshotWorld(req) : resync());
+  const bus = new EventBus(port, { retryMs: 5 });
+  const store = new WorldStore(port, bus);
+  await store.bootstrap();
+  return { port, bus, store, projector: new ObservationProjector(store) };
+}
+
+describe('ObservationProjector', () => {
+  it('builds a budgeted HUD with threats, drops and held item', async () => {
+    const { bus, store, projector } = await make();
+    const hud = projector.buildHud();
+    expect(JSON.stringify(hud).length).toBeLessThanOrEqual(600);
+    expect(hud.timeOfDay).toBe('day 12:00');
+    expect(hud.self.held).toBe('minecraft:iron_pickaxe(240/250)');
+    expect(hud.self.light).toBe(15);
+    expect(hud.threats[0]).toMatchObject({ id: 7, type: 'minecraft:zombie' });
+    expect(hud.dropsNear[0]).toMatchObject({ id: 8, item: 'minecraft:dirt', count: 2 });
+    bus.stop();
+    store.stop();
+  });
+
+  it('projects brief and standard views with budgets and affordances', async () => {
+    const { bus, store, projector } = await make();
+    const brief = await projector.projectLook({ detail: 'brief' });
+    expect(isUnknown(brief)).toBe(false);
+    if (isUnknown(brief)) return;
+    expect(brief.value.extended).toBe(false);
+    expect(brief.value.text.length).toBeLessThanOrEqual(1200);
+    expect(brief.value.text).toContain('look brief');
+    expect(brief.value.text).toContain('ores=2');
+
+    const standard = await projector.projectLook();
+    expect(isUnknown(standard)).toBe(false);
+    if (isUnknown(standard)) return;
+    expect(standard.value.text.length).toBeLessThanOrEqual(3200);
+    expect(standard.value.backgroundSummary).toContain('stone');
+    const ore = standard.value.objects?.find((o) => o.kind === 'ore');
+    expect(ore).toBeDefined();
+    expect(ore?.needTool).toBe('pickaxe');
+    expect(ore?.haveTool).toBe(true);
+    expect(ore?.bbox[1][1]).toBe(64);
+    const stairs = standard.value.objects?.find((o) => o.label.includes('oak_stairs'));
+    expect(stairs?.stateSummary).toContain('facing=north');
+    const log = standard.value.objects?.find((o) => o.kind === 'log');
+    expect(log?.size).toBe(2);
+
+    const tight = await projector.projectLook({ detail: 'standard', maxChars: 180 });
+    expect(isUnknown(tight)).toBe(false);
+    if (!isUnknown(tight)) {
+      expect(tight.value.text.length).toBeLessThanOrEqual(180);
+      expect(tight.value.omittedCount ?? 0).toBeGreaterThan(0);
+    }
+    bus.stop();
+    store.stop();
+  });
+
+  it('projects a voxel slice with state overrides and fluid flow', async () => {
+    const { bus, store, projector } = await make();
+    const voxel = await projector.projectLook({ detail: 'voxel', radius: 5, height: 3 });
+    expect(isUnknown(voxel)).toBe(false);
+    if (isUnknown(voxel)) return;
+    expect(voxel.value.voxel?.layers).toHaveLength(3);
+    expect(voxel.value.voxel?.stateOverrides.some((o) => o.props.facing === 'north')).toBe(true);
+    expect(voxel.value.voxel?.stateOverrides.some((o) => o.fluid !== undefined)).toBe(true);
+    expect(voxel.value.text).toContain('legend:');
+    expect(voxel.value.text).toContain('@');
+    bus.stop();
+    store.stop();
+  });
+
+  it('marks a radius beyond the shell as extended and projects the inventory', async () => {
+    const { bus, store, projector } = await make();
+    const extended = await projector.projectLook({ detail: 'brief', radius: 30 });
+    expect(isUnknown(extended)).toBe(false);
+    if (!isUnknown(extended)) expect(extended.value.extended).toBe(true);
+
+    const summary = projector.projectInventory();
+    expect(isUnknown(summary)).toBe(false);
+    if (!isUnknown(summary) && summary.value.detail === 'summary') {
+      expect(summary.value.summary.counts['minecraft:stone']).toBe(24);
+      expect(summary.value.summary.tools.some((t) => t.item === 'minecraft:iron_pickaxe')).toBe(true);
+      expect(summary.value.summary.offhand).toEqual({ item: 'minecraft:shield', count: 1 });
+      expect(summary.value.summary.text.length).toBeGreaterThan(0);
+    }
+    const slots = projector.projectInventory('slots');
+    expect(isUnknown(slots)).toBe(false);
+    if (!isUnknown(slots) && slots.value.detail === 'slots') {
+      expect(slots.value.slots.map((s) => s.invSlot)).toEqual([0, 1, 9, 36, 40]);
+    }
+    bus.stop();
+    store.stop();
+  });
+});
