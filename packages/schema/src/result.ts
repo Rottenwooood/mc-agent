@@ -128,9 +128,18 @@ export interface CompoundActionResult<T = unknown> extends ActionResult<T> {
  * Returns a new object; the input is never mutated.
  */
 export function compactDelta(delta: WorldDelta): WorldDelta {
+  const summary: Record<string, number> = {};
+  for (const change of delta.blocks.changes) {
+    const key = `${change.before.id}->${change.after.id}`;
+    summary[key] = (summary[key] ?? 0) + 1;
+  }
+  const truncated = delta.blocks.truncated
+    ?? (delta.blocks.changes.length > 0
+      ? { total: delta.blocks.changes.length, summary }
+      : undefined);
   return {
     span: delta.span,
-    blocks: { changes: [], ...(delta.blocks.truncated ? { truncated: delta.blocks.truncated } : {}) },
+    blocks: { changes: [], ...(truncated ? { truncated } : {}) },
     inventory: { slotDiffs: [], netCounts: delta.inventory.netCounts },
     ...(delta.window
       ? {

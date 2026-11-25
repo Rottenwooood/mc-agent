@@ -18,15 +18,19 @@ public final class StreamHub {
 
     private static final int MAX_QUEUE = 256;
     private static final long IDLE_MS = 5L;
+    private static final long PING_MS = 15_000L;
 
     public static final class Client {
         private final OutputStream out;
+        /** Bound player name; private frames only go to the matching client. */
+        private final String player;
         private final ArrayDeque<String> queue = new ArrayDeque<>();
         private final CountDownLatch closed = new CountDownLatch(1);
         private boolean dead;
 
-        private Client(OutputStream out) {
+        private Client(OutputStream out, String player) {
             this.out = out;
+            this.player = player;
         }
 
         private synchronized void enqueue(String frame, long epoch, long seq) {
@@ -36,6 +40,14 @@ public final class StreamHub {
                 queue.addLast(frame("stream_reset",
                         "{\"epoch\":" + epoch + ",\"seq\":" + seq + ",\"reason\":\"slow_consumer\"}"));
                 return;
+            }
+            queue.addLast(frame);
+        }
+
+        private synchronized void enqueueRaw(String frame) {
+            if (dead) return;
+            if (queue.size() >= MAX_QUEUE) {
+                queue.clear();
             }
             queue.addLast(frame);
         }
@@ -99,6 +111,7 @@ public final class StreamHub {
     private volatile boolean running = true;
     private volatile long epoch;
     private volatile long seq;
+    private long lastPing;
 
     public StreamHub() {
         writer = new Thread(this::loop, "mcagent-sse-writer");
@@ -106,10 +119,25 @@ public final class StreamHub {
         writer.start();
     }
 
-    public Client register(OutputStream out) {
-        Client client = new Client(out);
+    public Client register(OutputStream out, String player) {
+        Client client = new Client(out, player);
         clients.add(client);
         return client;
+    }
+
+    /** Queues a reset frame for one client (stale cursor or slow consumer). */
+    public void reset(Client client, String reason) {
+        client.enqueueRaw(frame("stream_reset",
+                "{\"epoch\":" + epoch + ",\"seq\":" + seq + ",\"reason\":\"" + reason + "\"}"));
+    }
+
+    public void closeFor(String player) {
+        for (Client client : clients) {
+            if (player.equals(client.player)) {
+                clients.remove(client);
+                client.close();
+            }
+        }
     }
 
     public void unregister(Client client) {
@@ -122,6 +150,7 @@ public final class StreamHub {
         this.seq = seq;
     }
 
+    /** World frames (block changes, stream resets) go to every subscriber. */
     public void broadcast(String event, String data) {
         String frame = frame(event, data);
         for (Client client : clients) {
@@ -129,10 +158,27 @@ public final class StreamHub {
         }
     }
 
+    /** Player-private frames (self/inventory/window/entities) go only to that player's clients. */
+    public void sendToPlayer(String player, String event, String data) {
+        String frame = frame(event, data);
+        for (Client client : clients) {
+            if (player.equals(client.player)) {
+                client.enqueue(frame, epoch, seq);
+            }
+        }
+    }
+
     private void loop() {
         while (running) {
             for (Client client : clients) {
                 client.drain();
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastPing >= PING_MS) {
+                lastPing = now;
+                for (Client client : clients) {
+                    client.enqueueRaw(": ping\n\n");
+                }
             }
             try {
                 Thread.sleep(IDLE_MS);

@@ -15,6 +15,7 @@ import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.npc.Villager;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
@@ -242,13 +243,12 @@ public final class JsonViews {
         o.addProperty("type", windowType(menu));
         o.add("carried", item(menu.getCarried()));
         JsonArray slots = new JsonArray();
-        int start = playerStart(menu);
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             JsonObject s = new JsonObject();
             s.addProperty("menu_slot", i);
-            s.addProperty("section", section(menu, i, start));
-            Integer inv = invIndex(menu, i, start);
+            Integer inv = invIndex(slot);
+            s.addProperty("section", section(menu, i, inv));
             if (inv != null) {
                 s.addProperty("inv_index", inv);
             }
@@ -271,7 +271,7 @@ public final class JsonViews {
                 JsonObject opt = new JsonObject();
                 opt.addProperty("cost", enchant.costs[i]);
                 int clueId = enchant.enchantClue[i];
-                if (clueId > 0) {
+                if (clueId >= 0) {
                     Enchantment clue = enchantmentById(clueId);
                     ResourceLocation clueKey = clue == null ? null : BuiltInRegistries.ENCHANTMENT.getKey(clue);
                     if (clueKey != null) {
@@ -287,8 +287,10 @@ public final class JsonViews {
         }
         if (menu instanceof MerchantMenu merchant) {
             JsonArray offers = new JsonArray();
+            int index = 0;
             for (MerchantOffer offer : merchant.getOffers()) {
                 JsonObject of = new JsonObject();
+                of.addProperty("index", index++);
                 of.add("cost_a", item(offer.getCostA()));
                 if (!offer.getCostB().isEmpty()) {
                     of.add("cost_b", item(offer.getCostB()));
@@ -317,22 +319,29 @@ public final class JsonViews {
         return id == null ? "unknown" : id.toString();
     }
 
-    private static int playerStart(AbstractContainerMenu menu) {
-        if (menu instanceof InventoryMenu) return 9;
-        if (menu instanceof CraftingMenu) return 10;
-        if (menu instanceof AbstractFurnaceMenu) return 3;
-        if (menu instanceof EnchantmentMenu) return 2;
-        if (menu instanceof AnvilMenu) return 3;
-        if (menu instanceof MerchantMenu) return 3;
-        return Math.max(0, menu.slots.size() - 36);
+    /**
+     * Player inventory slots are identified by their container, not by a guessed offset:
+     * vanilla's Inventory already numbers 0..8 hotbar, 9..35 main, 36..39 armour (feet->head)
+     * and 40 offhand. This also covers hoppers, brewing stands, stonecutters, horses and mods.
+     */
+    private static Integer invIndex(Slot slot) {
+        if (!(slot.container instanceof Inventory)) {
+            return null;
+        }
+        int index = slot.getContainerSlot();
+        return index >= 0 && index <= 40 ? index : null;
     }
 
-    private static String section(AbstractContainerMenu menu, int i, int start) {
+    private static String section(AbstractContainerMenu menu, int i, Integer inv) {
+        if (inv != null) {
+            if (inv >= 36 && inv <= 39) return "armor";
+            if (inv == 40) return "offhand";
+            if (inv <= 8) return "hotbar";
+            return "main";
+        }
         if (menu instanceof InventoryMenu) {
             if (i == 0) return "craft_out";
             if (i <= 4) return "craft_in";
-            if (i <= 8) return "armor";
-            if (i == 45) return "offhand";
         } else if (menu instanceof CraftingMenu) {
             if (i == 0) return "craft_out";
             if (i <= 9) return "craft_in";
@@ -352,29 +361,7 @@ public final class JsonViews {
             if (i == 1) return "trade_in2";
             if (i == 2) return "trade_out";
         }
-        if (i < start) {
-            return "container";
-        }
-        Integer inv = invIndex(menu, i, start);
-        if (inv == null) return "container";
-        if (inv >= 36 && inv <= 39) return "armor";
-        if (inv == 40) return "offhand";
-        if (inv <= 8) return "hotbar";
-        return "main";
-    }
-
-    private static Integer invIndex(AbstractContainerMenu menu, int i, int start) {
-        if (menu instanceof InventoryMenu) {
-            if (i >= 9 && i <= 35) return i;
-            if (i >= 36 && i <= 44) return i - 36;
-            if (i >= 5 && i <= 8) return 36 + (8 - i); // 8 feet..5 head -> 36..39
-            if (i == 45) return 40;
-            return null;
-        }
-        int delta = i - start;
-        if (delta < 0) return null;
-        if (delta <= 26) return 9 + delta;
-        return delta - 27;
+        return "container";
     }
 
     // ---- helpers ----

@@ -4,6 +4,7 @@ import {
   CLICK_MODES,
   FAILURE_REASONS,
   INVENTORY_MENU,
+  LOOK_DEFAULTS,
   RECEIPT_CODES,
   cardinalBasis,
   compactDelta,
@@ -11,6 +12,12 @@ import {
   matchBlockSpec,
   normalizeId,
   receiptCodeToReason,
+  isUnknown,
+  kleeneAnd,
+  kleeneNot,
+  kleeneOr,
+  triToEffect,
+  unknown,
   type CardinalDir,
   type WorldDelta,
 } from '@mc-agent/schema';
@@ -184,6 +191,14 @@ describe('compactDelta', () => {
     expect(c.blocks.changes).not.toBe(delta.blocks.changes);
   });
 
+  it('summarises block changes before dropping detail', () => {
+    const c = compactDelta(delta);
+    expect(c.blocks.truncated).toEqual({
+      total: 1,
+      summary: { 'minecraft:stone->minecraft:air': 1 },
+    });
+  });
+
   it('keeps truncation summaries', () => {
     const withTruncation: WorldDelta = {
       ...delta,
@@ -226,3 +241,57 @@ function cross(a: readonly number[], b: readonly number[]): number[] {
 function len(a: readonly number[]): number {
   return Math.hypot(a[0]!, a[1]!, a[2]!);
 }
+
+
+describe('LookParams defaults', () => {
+  it('pins the single source of defaults', () => {
+    expect(LOOK_DEFAULTS).toEqual({
+      detail: 'standard',
+      briefRadius: 24,
+      standardRadius: 20,
+      voxelRadius: 5,
+      voxelHeight: 3,
+      focus: 'general',
+      briefMaxChars: 1200,
+      standardMaxChars: 3200,
+      hudMaxChars: 600,
+    });
+    expect(Object.isFrozen(LOOK_DEFAULTS)).toBe(true);
+  });
+});
+
+describe('Kleene three-valued helpers', () => {
+  it('and: false dominates, unknown survives', () => {
+    expect(kleeneAnd([true, true])).toBe(true);
+    expect(kleeneAnd([true, false, undefined])).toBe(false);
+    expect(kleeneAnd([true, undefined])).toBeUndefined();
+    expect(kleeneAnd([])).toBe(true);
+  });
+
+  it('or: true dominates, unknown survives', () => {
+    expect(kleeneOr([false, undefined])).toBeUndefined();
+    expect(kleeneOr([false, true])).toBe(true);
+    expect(kleeneOr([false, false])).toBe(false);
+    expect(kleeneOr([])).toBe(false);
+  });
+
+  it('not preserves unknown', () => {
+    expect(kleeneNot(undefined)).toBeUndefined();
+    expect(kleeneNot(true)).toBe(false);
+    expect(kleeneNot(false)).toBe(true);
+  });
+
+  it('maps to effect status without collapsing unknown', () => {
+    expect(triToEffect(true)).toBe('pass');
+    expect(triToEffect(false)).toBe('fail');
+    expect(triToEffect(undefined)).toBe('unobservable');
+  });
+
+  it('builds and detects Unknown facts', () => {
+    const u = unknown('stream stale');
+    expect(isUnknown(u)).toBe(true);
+    expect(isUnknown({ value: 1 })).toBe(false);
+    expect(isUnknown(null)).toBe(false);
+    expect(u.reason).toBe('stream stale');
+  });
+});

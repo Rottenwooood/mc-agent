@@ -2,11 +2,16 @@ package com.mcagent.observer;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mcagent.observer.mixin.AbstractFurnaceMenuAccessor;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.AbstractFurnaceMenu;
+import net.minecraft.world.inventory.ContainerData;
+import net.minecraft.world.inventory.EnchantmentMenu;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,12 +28,19 @@ public final class PlayerDiffTracker {
         final int windowId;
         final List<ItemStack> window;
         final ItemStack carried;
+        /** Furnace lit/duration/progress/total, null when the menu has none. */
+        final int[] furnace;
+        /** Enchantment option costs, null when the menu has none. */
+        final int[] enchantCosts;
 
-        Snapshot(List<ItemStack> inventory, int windowId, List<ItemStack> window, ItemStack carried) {
+        Snapshot(List<ItemStack> inventory, int windowId, List<ItemStack> window, ItemStack carried,
+                 int[] furnace, int[] enchantCosts) {
             this.inventory = inventory;
             this.windowId = windowId;
             this.window = window;
             this.carried = carried;
+            this.furnace = furnace;
+            this.enchantCosts = enchantCosts;
         }
     }
 
@@ -61,7 +73,16 @@ public final class PlayerDiffTracker {
         for (int i = 0; i < menu.slots.size(); i++) {
             window.add(menu.slots.get(i).getItem().copy());
         }
-        return new Snapshot(inv, menu.containerId, window, menu.getCarried().copy());
+        int[] furnace = null;
+        if (menu instanceof AbstractFurnaceMenu furnaceMenu) {
+            ContainerData data = ((AbstractFurnaceMenuAccessor) furnaceMenu).mcagent$data();
+            furnace = new int[] {data.get(0), data.get(1), data.get(2), data.get(3)};
+        }
+        int[] enchantCosts = null;
+        if (menu instanceof EnchantmentMenu enchant) {
+            enchantCosts = enchant.costs.clone();
+        }
+        return new Snapshot(inv, menu.containerId, window, menu.getCarried().copy(), furnace, enchantCosts);
     }
 
     private static void emitInventory(Snapshot before, Snapshot after, StreamHub hub, long tick, long seq) {
@@ -90,7 +111,9 @@ public final class PlayerDiffTracker {
     private static void emitWindow(Snapshot before, Snapshot after, ServerPlayer player, StreamHub hub, long tick, long seq) {
         boolean identity = before.windowId != after.windowId
                 || before.window.size() != after.window.size()
-                || !same(before.carried, after.carried);
+                || !same(before.carried, after.carried)
+                || !Arrays.equals(before.furnace, after.furnace)
+                || !Arrays.equals(before.enchantCosts, after.enchantCosts);
         boolean slots = false;
         if (!identity) {
             for (int i = 0; i < before.window.size(); i++) {

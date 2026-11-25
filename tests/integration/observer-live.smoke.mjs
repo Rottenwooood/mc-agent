@@ -1,0 +1,245 @@
+#!/usr/bin/env node
+// Live observer smoke test. Requires a running Fabric dev server with the mcagent mod
+// (tools/server-up.sh) and the ops entry for username "Agent" (already in run/ops.json).
+//
+//   node tests/integration/observer-live.smoke.mjs
+//
+// Covers: /health, /snapshot (pos + spec.props on a top slab), /raycast (hit, face,
+// out-of-range), /recipes (crafting + fuel ticks), /stream (self_tick, inventory_changed,
+// block_changed furnace lit true->false, entity_delta spawn).
+
+import { createRequire } from 'node:module';
+import { SseDecoder } from '../../packages/foundation/dist/index.js';
+
+const require = createRequire(import.meta.url);
+const mineflayer = require('../../packages/adapters/mineflayer/node_modules/mineflayer');
+
+const BASE = process.env.MCAGENT_OBSERVER ?? 'http://127.0.0.1:8765';
+const HOST = process.env.MCAGENT_HOST ?? '127.0.0.1';
+const PORT = Number(process.env.MCAGENT_PORT ?? 25565);
+const USER = process.env.MCAGENT_USER ?? 'Agent';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fail(msg, extra) {
+  console.error(`FAIL ${msg}${extra === undefined ? '' : ' :: ' + JSON.stringify(extra)}`);
+  process.exitCode = 1;
+  throw new Error(msg);
+}
+
+function ok(msg) {
+  console.log(`ok   ${msg}`);
+}
+
+async function get(path) {
+  const res = await fetch(BASE + path);
+  if (!res.ok) fail(`GET ${path} -> ${res.status}`);
+  return res.json();
+}
+
+async function post(path, body) {
+  const res = await fetch(BASE + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) fail(`POST ${path} -> ${res.status}`);
+  return res.json();
+}
+
+async function waitHealth(timeoutMs = 180_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  while (Date.now() < deadline) {
+    try {
+      const h = await get('/health');
+      if (h.ok) return h;
+      last = JSON.stringify(h);
+    } catch (e) {
+      last = String(e?.message ?? e);
+    }
+    await sleep(1000);
+  }
+  fail('observer did not come up', last);
+}
+
+async function main() {
+  const health = await waitHealth();
+  ok(`health server_tick=${health.server_tick} epoch=${health.event_epoch}`);
+
+  const bot = mineflayer.createBot({ host: HOST, port: PORT, username: USER, auth: 'offline', version: '1.20.1' });
+  bot.on('error', (e) => console.error('bot error:', e?.message ?? e));
+  bot.on('kicked', (r) => console.error('bot kicked:', JSON.stringify(r)));
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('bot spawn timeout')), 90_000);
+    bot.once('spawn', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+  await sleep(1500);
+  const p = bot.entity.position.floored();
+  ok(`bot spawned at ${p.x},${p.y},${p.z}`);
+
+  // Clear a box above the feet so the raycast scene is deterministic, then place the slab.
+  const [sx, sy, sz] = [p.x + 3, p.y, p.z];
+  const [fx, fy, fz] = [p.x + 5, p.y, p.z];
+  bot.chat(`/fill ${p.x - 1} ${p.y} ${p.z - 1} ${p.x + 7} ${p.y + 4} ${p.z + 3} minecraft:air`);
+  await sleep(400);
+  bot.chat(`/setblock ${sx} ${sy} ${sz} minecraft:oak_slab[type=top]`);
+  await sleep(400);
+
+  const snap = await post('/snapshot', {
+    player: USER,
+    scope: { kind: 'box', min: [sx, sy, sz], max: [sx, sy, sz] },
+    want: ['self', 'blocks'],
+    include_props: true,
+  });
+  if (!snap.self || !Array.isArray(snap.self.pos) || !Array.isArray(snap.self.feet_cell)) {
+    fail('snapshot self missing pos/feet_cell', snap.self);
+  }
+  if (typeof snap.self.block_light !== 'number' || typeof snap.self.sky_light !== 'number') {
+    fail('snapshot self missing light layers', snap.self);
+  }
+  const slab = (snap.blocks ?? []).find((b) => b.pos?.[0] === sx && b.pos?.[1] === sy && b.pos?.[2] === sz);
+  if (!slab) fail('snapshot did not return the slab block', snap.blocks);
+  if (slab.spec?.id !== 'minecraft:oak_slab') fail('slab id mismatch', slab);
+  if (slab.spec?.props?.type !== 'top') fail('slab props.type !== top (props missing or wrong)', slab);
+  ok('snapshot blocks carry pos + spec.props (top slab)');
+
+  // Raycast: centre hit, then the same target with the reported face, then an out-of-range target.
+  const hit1 = await post('/raycast', { player: USER, target_pos: [sx, sy, sz], max_distance: 8 });
+  if (!hit1.block || hit1.block.pos?.[0] !== sx || hit1.clear_to_target !== true) {
+    fail('raycast centre hit failed', hit1);
+  }
+  const face = hit1.block.face;
+  const hit2 = await post('/raycast', { player: USER, target_pos: [sx, sy, sz], face, max_distance: 8 });
+  if (hit2.clear_to_target !== true || hit2.block?.face !== face) {
+    fail('raycast face check failed', { face, hit2 });
+  }
+  const far = await post('/raycast', { player: USER, target_pos: [p.x + 40, p.y, p.z], max_distance: 8 });
+  if (far.clear_to_target !== false) fail('raycast out-of-range target reported clear', far);
+  ok('raycast: hit, face match, out-of-range rejected');
+
+  const recipes = await post('/recipes', { item: 'minecraft:crafting_table', include_smelting: true });
+  if (!Array.isArray(recipes.recipes) || recipes.recipes.length === 0) fail('no crafting_table recipes', recipes);
+  if (recipes.fuel_ticks['minecraft:coal'] !== 1600) fail('coal fuel ticks wrong', recipes.fuel_ticks['minecraft:coal']);
+  if (recipes.fuel_ticks['minecraft:oak_sapling'] !== 100) fail('sapling fuel ticks wrong', recipes.fuel_ticks['minecraft:oak_sapling']);
+  const smelt = recipes.recipes.find((r) => r.kind === 'smelting');
+  if (recipes.recipes.some((r) => r.requires_table === undefined)) fail('recipe missing requires_table');
+  ok(`recipes: ${recipes.recipes.length} entries, fuel table ok${smelt ? ', smelting present' : ''}`);
+
+  const tags = await get('/tags');
+  if (!tags.items || !Array.isArray(tags.items['minecraft:logs'])) fail('tags missing item tag table', Object.keys(tags));
+  ok('tags: blocks/entities/items present');
+
+  // Subscribe once; every frame below is asserted against this stream.
+  const ac = new AbortController();
+  const res = await fetch(`${BASE}/stream?player=${encodeURIComponent(USER)}`, { signal: ac.signal });
+  if (!res.ok || !res.body) fail(`stream -> ${res.status}`);
+  const frames = [];
+  const decoder = new SseDecoder();
+  const reader = res.body.getReader();
+  const pump = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      for (const ev of decoder.push(Buffer.from(value).toString('utf8'))) frames.push(ev);
+    }
+  })();
+  await sleep(600);
+
+  // Player routing: a second bot must not leak its self_tick into Agent's stream.
+  const bot2 = mineflayer.createBot({ host: HOST, port: PORT, username: 'Setup', auth: 'offline', version: '1.20.1' });
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('second bot spawn timeout')), 60_000);
+    bot2.once('spawn', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+  bot.chat(`/tp Setup ${p.x + 20} ${p.y} ${p.z}`);
+  await sleep(1200);
+  const mark = frames.length;
+  await sleep(1200);
+  const agentPos = bot.entity.position;
+  const leaked = frames
+    .slice(mark)
+    .filter((f) => f.event === 'self_tick')
+    .map((f) => JSON.parse(f.data))
+    .filter((d) => Math.hypot(d.self.pos[0] - agentPos.x, d.self.pos[2] - agentPos.z) > 8);
+  if (leaked.length > 0) fail('stream leaked another player\'s self_tick', leaked[0].self.pos);
+  ok('stream: player routing isolates self_tick');
+
+  // Submit a furnace that will light and burn out (sapling: 100 ticks).
+  bot.chat(`/setblock ${fx} ${fy} ${fz} minecraft:furnace`);
+  await sleep(400);
+  bot.chat(`/item replace block ${fx} ${fy} ${fz} container.0 with minecraft:raw_iron 1`);
+  bot.chat(`/item replace block ${fx} ${fy} ${fz} container.1 with minecraft:oak_sapling 1`);
+  bot.chat(`/give ${USER} minecraft:stone 1`);
+  bot.chat(`/summon minecraft:pig ${p.x + 6} ${p.y} ${p.z + 2}`);
+
+  const deadline = Date.now() + 14_000;
+  const has = (pred) => frames.some(pred);
+  while (Date.now() < deadline) {
+    const litFlip = has((f) => {
+      if (f.event !== 'block_changed') return false;
+      try {
+        const d = JSON.parse(f.data);
+        return d.pos?.[0] === fx && d.pos?.[1] === fy && d.pos?.[2] === fz
+          && d.before?.props?.lit === 'true' && d.after?.props?.lit === 'false';
+      } catch {
+        return false;
+      }
+    });
+    const pig = has((f) => {
+      if (f.event !== 'entity_delta') return false;
+      try {
+        const d = JSON.parse(f.data);
+        return (d.spawned ?? []).some((e) => e.type === 'minecraft:pig');
+      } catch {
+        return false;
+      }
+    });
+    if (litFlip && pig && has((f) => f.event === 'self_tick') && has((f) => f.event === 'inventory_changed')) break;
+    await sleep(250);
+  }
+
+  const kinds = new Set(frames.map((f) => f.event));
+  if (!kinds.has('self_tick')) fail('no self_tick frame', [...kinds]);
+  if (!kinds.has('inventory_changed')) fail('no inventory_changed frame', [...kinds]);
+  if (!kinds.has('entity_delta')) fail('no entity_delta frame', [...kinds]);
+  if (!kinds.has('block_changed')) fail('no block_changed frame', [...kinds]);
+  const lit = frames
+    .filter((f) => f.event === 'block_changed')
+    .map((f) => JSON.parse(f.data))
+    .find((d) => d.pos?.[0] === fx && d.before?.props?.lit === 'true' && d.after?.props?.lit === 'false');
+  if (!lit) fail('furnace lit true->false frame missing', [...kinds]);
+  if (!lit.dimension) fail('block_changed frame missing dimension', lit);
+  const selfTick = JSON.parse(frames.find((f) => f.event === 'self_tick').data);
+  if (!selfTick.self?.pos || typeof selfTick.self?.air_pct !== 'number') fail('self_tick payload incomplete', selfTick);
+  ok(`stream: ${frames.length} frames, furnace lit true->false, entity_delta, inventory_changed`);
+
+  // Default dimension must come from the player, not a hard-coded overworld.
+  bot.chat('/execute in minecraft:the_nether run tp Agent 0 100 0');
+  await sleep(2500);
+  const dimSnap = await post('/snapshot', { player: USER, want: ['self'] });
+  if (dimSnap.self?.dimension !== 'minecraft:the_nether') {
+    fail('snapshot default dimension is not the player dimension', dimSnap.self?.dimension);
+  }
+  ok('snapshot: default dimension follows the player');
+  bot.chat(`/execute in minecraft:overworld run tp Agent ${p.x} ${p.y} ${p.z}`);
+  await sleep(1500);
+
+  ac.abort();
+  await pump.catch(() => {});
+  bot2.quit();
+  bot.quit();
+  await sleep(300);
+  console.log('SMOKE PASS');
+}
+
+main().catch((e) => {
+  console.error(e?.stack ?? e);
+  process.exitCode = 1;
+});

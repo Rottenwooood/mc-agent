@@ -21,7 +21,6 @@ export class SseDecoder {
   private dataLines: string[] = [];
   private lastId: string | undefined;
   private retryMs: number | undefined;
-  private pendingCr = false;
 
   push(chunk: string): SseEvent[] {
     if (chunk.length === 0) return [];
@@ -29,12 +28,10 @@ export class SseDecoder {
     const out: SseEvent[] = [];
     // Hold a trailing CR: the next chunk may start with LF and the pair is one break.
     let text = this.buffer;
-    if (text.endsWith('\r')) {
-      this.pendingCr = true;
-      text = text.slice(0, -1);
-    } else {
-      this.pendingCr = false;
-    }
+    // A trailing CR is held in the buffer: the next chunk may start with LF (one break)
+    // or with anything else (a bare CR line break).
+    const heldCr = text.endsWith('\r');
+    if (heldCr) text = text.slice(0, -1);
     text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
     for (;;) {
@@ -45,14 +42,13 @@ export class SseDecoder {
       const dispatched = this.line(line);
       if (dispatched) out.push(dispatched);
     }
-    this.buffer = text;
+    this.buffer = heldCr ? text + '\r' : text;
     return out;
   }
 
   /** Signals end of stream; an unterminated event is dropped and all state cleared. */
   end(): void {
     this.buffer = '';
-    this.pendingCr = false;
     this.eventName = '';
     this.dataLines = [];
   }

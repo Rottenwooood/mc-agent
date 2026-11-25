@@ -38,6 +38,9 @@ public class ObserverMod implements ModInitializer {
 
     private static volatile StreamHub hub = null;
     private static volatile PlayerDiffTracker tracker = new PlayerDiffTracker();
+    private static volatile EntityDiffTracker entityTracker = new EntityDiffTracker();
+    /** Monotonic sequence for non-block frames; EventLog.seq only advances on block changes. */
+    private static long streamSeq = 0L;
 
     @Override
     public void onInitialize() {
@@ -46,6 +49,8 @@ public class ObserverMod implements ModInitializer {
             tick = 0L;
             events.bumpEpoch();
             tracker = new PlayerDiffTracker();
+            entityTracker = new EntityDiffTracker();
+            streamSeq = 0L;
             hub = new StreamHub();
             HttpApi.start(s, hub);
             LOGGER.info("[{}] server started; observer HTTP+SSE at {}", MOD_ID, HttpApi.address());
@@ -60,9 +65,18 @@ public class ObserverMod implements ModInitializer {
             server = null;
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> {
+            String name = handler.player.getName().getString();
             PlayerDiffTracker t = tracker;
             if (t != null) {
                 t.forget(handler.player.getUUID());
+            }
+            EntityDiffTracker et = entityTracker;
+            if (et != null) {
+                et.forget(handler.player.getUUID());
+            }
+            StreamHub h = hub;
+            if (h != null) {
+                h.closeFor(name);
             }
         });
         ServerTickEvents.START_SERVER_TICK.register(s -> tick += 1L);
@@ -72,7 +86,8 @@ public class ObserverMod implements ModInitializer {
                 return;
             }
             String actor = (player == null) ? "unknown" : player.getName().getString();
-            recordBlockChange(level, pos, state, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), actor);
+            // Read the real post-state: breaking a waterlogged block yields water, not air.
+            recordBlockChange(level, pos, state, level.getBlockState(pos), actor);
         });
         LOGGER.info("[{}] initialized", MOD_ID);
     }
@@ -113,13 +128,16 @@ public class ObserverMod implements ModInitializer {
             h.broadcast("block_changed", frame.toString());
         }
         PlayerDiffTracker t = tracker;
+        EntityDiffTracker et = entityTracker;
         for (ServerPlayer p : s.getPlayerList().getPlayers()) {
+            String name = p.getName().getString();
             JsonObject self = new JsonObject();
             self.addProperty("tick", tick);
             self.addProperty("dimension", p.level().dimension().location().toString());
             self.add("self", JsonViews.self(p));
-            h.broadcast("self_tick", self.toString());
-            t.tick(p, h, tick, events.latestSeq());
+            h.sendToPlayer(name, "self_tick", self.toString());
+            t.tick(p, h, tick, ++streamSeq);
+            et.tick(p, h, tick, ++streamSeq);
         }
     }
 

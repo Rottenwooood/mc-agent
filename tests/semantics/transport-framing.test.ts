@@ -37,6 +37,12 @@ describe('SseDecoder', () => {
     expect(d.push('\ndata: two\r\n\r\n')).toEqual([{ event: 'message', data: 'one\ntwo' }]);
   });
 
+  it('treats a bare CR split across chunks as one line break', () => {
+    const d = new SseDecoder();
+    expect(d.push('data: one\r')).toEqual([]);
+    expect(d.push('data: two\n\n')).toEqual([{ event: 'message', data: 'one\ntwo' }]);
+  });
+
   it('dispatches nothing for an event with no data', () => {
     const d = new SseDecoder();
     expect(d.push('event: x\n\n')).toEqual([]);

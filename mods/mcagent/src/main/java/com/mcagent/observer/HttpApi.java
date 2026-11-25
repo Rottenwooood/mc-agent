@@ -216,7 +216,9 @@ public final class HttpApi {
             throw new IllegalStateException("server not running");
         }
 
-        String dim = str(req, "dimension", q.getOrDefault("dimension", "minecraft:overworld"));
+        ServerPlayer player = resolvePlayer(s, req, q);
+        String dim = str(req, "dimension", q.getOrDefault("dimension",
+                player != null ? player.level().dimension().location().toString() : "minecraft:overworld"));
         ServerLevel level = null;
         for (ServerLevel l : s.getAllLevels()) {
             if (l.dimension().location().toString().equals(dim)) {
@@ -228,21 +230,22 @@ public final class HttpApi {
             return error("unknown dimension: " + dim);
         }
 
-        ServerPlayer player = resolvePlayer(s, req, q);
-
         JsonObject scope = req.has("scope") && req.get("scope").isJsonObject() ? req.getAsJsonObject("scope") : new JsonObject();
         String kind = str(scope, "kind", "egocentric");
         int[] min = new int[3];
         int[] max = new int[3];
         int[] center = resolveCenter(scope, player);
-        int r = scope.has("r") ? scope.get("r").getAsInt() : 16;
+        int r = scope.has("r") ? scope.get("r").getAsInt()
+                : scope.has("radius") ? scope.get("radius").getAsInt() : 16;
+        int h = scope.has("height") ? scope.get("height").getAsInt() : r;
         if ("box".equals(kind) && scope.has("min") && scope.has("max")) {
             readVec(scope.getAsJsonArray("min"), min);
             readVec(scope.getAsJsonArray("max"), max);
         } else {
             for (int i = 0; i < 3; i++) {
-                min[i] = center[i] - r;
-                max[i] = center[i] + r;
+                int extent = i == 1 ? h : r;
+                min[i] = center[i] - extent;
+                max[i] = center[i] + extent;
             }
         }
         if (max[1] > level.getMaxBuildHeight() - 1) max[1] = level.getMaxBuildHeight() - 1;
@@ -305,7 +308,13 @@ public final class HttpApi {
                     truncated = true;
                     break outer;
                 }
-                blocks.add(JsonViews.spec(st, includeProps));
+                JsonObject b = new JsonObject();
+                b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
+                b.add("spec", JsonViews.spec(st, includeProps));
+                if (exposedOnly) {
+                    b.addProperty("exposed", true);
+                }
+                blocks.add(b);
                 emitted += 1;
             }
             out.add("blocks", blocks);
@@ -399,6 +408,7 @@ public final class HttpApi {
         out.addProperty("server_tick", ObserverMod.tick);
         out.add("blocks", registryTags(s.registryAccess().registryOrThrow(Registries.BLOCK)));
         out.add("entities", registryTags(s.registryAccess().registryOrThrow(Registries.ENTITY_TYPE)));
+        out.add("items", registryTags(s.registryAccess().registryOrThrow(Registries.ITEM)));
         return out;
     }
 
@@ -432,17 +442,28 @@ public final class HttpApi {
         }
         ServerLevel level = player.serverLevel();
         double maxDistance = req.has("max_distance") ? req.get("max_distance").getAsDouble() : 5.0;
+        Direction face = req.has("face") ? parseFace(req.get("face").getAsString()) : null;
         Vec3 from = player.getEyePosition();
-        Vec3 to = req.has("target_pos")
-                ? readVec3(req.getAsJsonArray("target_pos"), from.add(player.getViewVector(1.0F).scale(maxDistance)))
-                : from.add(player.getViewVector(1.0F).scale(maxDistance));
+
+        BlockPos targetBlock = null;
+        Vec3 aim;
+        if (req.has("target_pos")) {
+            targetBlock = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), from));
+            aim = new Vec3(targetBlock.getX() + 0.5, targetBlock.getY() + 0.5, targetBlock.getZ() + 0.5);
+            if (face != null) {
+                aim = aim.add(face.getStepX() * 0.49, face.getStepY() * 0.49, face.getStepZ() * 0.49);
+            }
+        } else {
+            aim = from.add(player.getViewVector(1.0F).scale(maxDistance));
+        }
+        double aimDistance = from.distanceTo(aim);
+        Vec3 to = aimDistance > maxDistance ? from.add(aim.subtract(from).normalize().scale(maxDistance)) : aim;
 
         BlockHitResult blockHit = level.clip(new ClipContext(from, to,
                 ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
         JsonObject out = new JsonObject();
-        Vec3 end = to;
+        Vec3 end = blockHit.getType() == HitResult.Type.MISS ? to : blockHit.getLocation();
         if (blockHit.getType() != HitResult.Type.MISS) {
-            end = blockHit.getLocation();
             BlockPos pos = blockHit.getBlockPos();
             JsonObject b = new JsonObject();
             b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
@@ -452,10 +473,11 @@ public final class HttpApi {
             out.add("block", b);
         }
 
-        double reach = Math.max(1.0, from.distanceTo(end));
-        AABB box = new AABB(from, end).inflate(1.0);
+        // level.clip only sees blocks; entities are found separately along the clipped segment.
+        double dist = from.distanceTo(end);
+        AABB box = new AABB(from, end).inflate(0.3);
         EntityHitResult entityHit = ProjectileUtil.getEntityHitResult(player, from, end, box,
-                e -> !e.isSpectator() && e.isPickable() && e != player, reach * reach);
+                e -> !e.isSpectator() && e.isPickable() && e != player, dist * dist);
         if (entityHit != null && entityHit.getEntity() != null) {
             Entity e = entityHit.getEntity();
             JsonObject j = new JsonObject();
@@ -467,13 +489,26 @@ public final class HttpApi {
             out.add("entity", j);
         }
 
-        if (req.has("target_pos")) {
-            BlockPos target = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), to));
-            boolean clear = blockHit.getType() != HitResult.Type.MISS
-                    && blockHit.getBlockPos().equals(target);
-            out.addProperty("clear_to_target", clear);
+        if (targetBlock != null) {
+            boolean withinReach = aimDistance <= maxDistance + 1.0E-6;
+            boolean hitTarget = blockHit.getType() != HitResult.Type.MISS
+                    && blockHit.getBlockPos().equals(targetBlock);
+            boolean faceMatches = face == null || blockHit.getDirection() == face;
+            out.addProperty("clear_to_target", withinReach && hitTarget && faceMatches);
         }
         return out;
+    }
+
+    private static Direction parseFace(String name) {
+        return switch (name) {
+            case "up" -> Direction.UP;
+            case "down" -> Direction.DOWN;
+            case "north" -> Direction.NORTH;
+            case "south" -> Direction.SOUTH;
+            case "east" -> Direction.EAST;
+            case "west" -> Direction.WEST;
+            default -> null;
+        };
     }
 
     private static JsonObject recipes(HttpExchange ex) throws Exception {
@@ -599,8 +634,18 @@ public final class HttpApi {
             return;
         }
         StreamHub h = hub;
-        if (h == null) {
+        MinecraftServer s = ObserverMod.server;
+        if (h == null || s == null) {
             send(ex, 503, error("stream not ready"));
+            return;
+        }
+        Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        String requested = q.get("player");
+        ServerPlayer player = requested != null
+                ? s.getPlayerList().getPlayerByName(requested)
+                : (s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0));
+        if (player == null) {
+            send(ex, 503, error("no player for stream"));
             return;
         }
         ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
@@ -608,7 +653,12 @@ public final class HttpApi {
         ex.getResponseHeaders().add("Connection", "keep-alive");
         ex.sendResponseHeaders(200, 0);
         OutputStream os = ex.getResponseBody();
-        StreamHub.Client client = h.register(os);
+        StreamHub.Client client = h.register(os, player.getName().getString());
+        long epoch = parseLong(q.get("epoch"), ObserverMod.events.epoch());
+        long since = parseLong(q.get("seq"), -1L);
+        if (epoch != ObserverMod.events.epoch() || (since >= 0 && ObserverMod.events.requiresReset(since))) {
+            h.reset(client, "cursor_expired");
+        }
         try {
             client.await();
         } finally {
