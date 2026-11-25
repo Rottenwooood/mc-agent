@@ -69,17 +69,18 @@ describe('SurfaceShell', () => {
     expect(source.requests.at(-1)).toBeDefined();
   });
 
-  it('batches the frontier on chunk boundaries from the actual coverage', async () => {
+  it('fills the whole current chunk plus radius and shifts on a chunk boundary', async () => {
     const source = new FakeSource(floor());
     const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
     await shell.refresh([0, 64, 0]);
     const before = source.requests.length;
-    await shell.recenter([15, 64, 0]); // same chunk: no HTTP, leading strip stays unknown
+    await shell.recenter([15, 64, 0]); // same chunk: memory already covers the default view
     expect(source.requests.length).toBe(before);
-    expect(shell.get([25, 64, 6])).toBeUndefined();
-    await shell.recenter([16, 64, 0]); // chunk boundary: one batched frontier update
+    expect(shell.get([5, 64, 6])?.spec.id).toBe('minecraft:stone');
+    expect(shell.get([26, 64, 6])).toBeUndefined(); // just past chunk + radius
+    await shell.recenter([16, 64, 0]); // chunk boundary: batched frontier update
     expect(shell.covers({ min: [6, 64, -5], max: [26, 64, 5] })).toBe(true);
-    expect(shell.get([25, 64, 6])?.spec.id).toBe('minecraft:stone');
+    expect(shell.get([26, 64, 6])?.spec.id).toBe('minecraft:stone');
   });
 
   it('resolves whenIdle after a refresh abandons a hanging patch', async () => {

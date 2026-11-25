@@ -74,10 +74,17 @@ export class SurfaceShell {
     return this.cells.has(key(pos));
   }
 
-  windowBox(center: Vec3 = this.centerPos ?? [0, 0, 0]): Box {
+  /**
+   * The filled window is the current chunk expanded by the observation radius. A player
+   * walking anywhere inside that chunk therefore stays inside memory coverage; only a
+   * chunk crossing shifts the window and pays for the new frontier.
+   */
+  private coverageBox(center: Vec3): Box {
+    const cx = Math.floor(center[0] / 16) * 16;
+    const cz = Math.floor(center[2] / 16) * 16;
     return {
-      min: [center[0] - this.radius, center[1] - this.halfHeight, center[2] - this.radius],
-      max: [center[0] + this.radius, center[1] + this.halfHeight, center[2] + this.radius],
+      min: [cx - this.radius, center[1] - this.halfHeight, cz - this.radius],
+      max: [cx + 15 + this.radius, center[1] + this.halfHeight, cz + 15 + this.radius],
     };
   }
 
@@ -94,9 +101,9 @@ export class SurfaceShell {
   }
 
   /**
-   * Follows the player on every feet-cell change. The frontier is computed from the
-   * actual filled coverage, not from the previous desired window, so walking within a
-   * chunk cannot leave a hole that is nevertheless reported as covered.
+   * Follows the player on every feet-cell change. The vertical band is checked because a
+   * chunk window is anchored at the bootstrap height; horizontal walking inside a chunk
+   * reuses memory, while a chunk crossing fills the difference against actual coverage.
    */
   recenter(center: Vec3): Promise<boolean> {
     const run = this.syncChain.then(() => this.doRecenter(center));
@@ -118,7 +125,7 @@ export class SurfaceShell {
     this.scheduled = false;
     this.pending = [];
     this.releaseIdle();
-    const window = this.windowBox(center);
+    const window = this.coverageBox(center);
     const res = await this.source.snapshotBox(this.dimension, expandBox(window, 1), { includeProps: true });
     if (isUnknown(res) || res.value.truncated) {
       this.valid = false;
@@ -145,14 +152,15 @@ export class SurfaceShell {
     const sameChunk =
       Math.floor(prev[0] / 16) === Math.floor(center[0] / 16) &&
       Math.floor(prev[2] / 16) === Math.floor(center[2] / 16);
-    if (sameChunk) {
-      // The frozen spec shifts the filled frontier on chunk boundaries. The uncovered
-      // leading strip stays outside `coverage`, so reads report a gap (Unknown) instead
-      // of issuing one HTTP request per walked block.
+    const band: Box = {
+      min: [center[0], center[1] - this.halfHeight, center[2]],
+      max: [center[0], center[1] + this.halfHeight, center[2]],
+    };
+    if (sameChunk && this.covers(band)) {
       this.centerPos = center;
       return true;
     }
-    const next = this.windowBox(center);
+    const next = this.coverageBox(center);
     const additions = boxDiff(next, this.coverage);
     for (const addition of additions) {
       const res = await this.source.snapshotBox(this.dimension, expandBox(addition, 1), { includeProps: true });

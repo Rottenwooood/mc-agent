@@ -148,6 +148,32 @@ describe('ObservationProjector', () => {
     store.stop();
   });
 
+  it('serves the default standard view after walking five cells inside one chunk', async () => {
+    const { port, bus, store, projector } = await make();
+    bus.start();
+    const blocks = () => port.snapshotRequests.filter((r) => r.want.includes('blocks')).length;
+    const before = blocks();
+    port.frames.push({
+      kind: 'self_tick',
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      self: selfState({ pos: [5.5, 64, 0.5], feetCell: [5, 64, 0] }),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    await store.activeShell?.whenIdle();
+    expect(blocks()).toBe(before);
+
+    const standard = await projector.projectLook();
+    expect(isUnknown(standard)).toBe(false);
+    if (!isUnknown(standard)) {
+      expect(standard.value.extended).toBe(false);
+      expect(standard.value.text).toContain('look standard');
+    }
+    expect(blocks()).toBe(before);
+    bus.stop();
+    store.stop();
+  });
+
   it('projects a voxel slice with state overrides and fluid flow', async () => {
     const { bus, store, projector } = await make();
     const voxel = await projector.projectLook({ detail: 'voxel', radius: 5, height: 3 });

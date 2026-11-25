@@ -297,10 +297,11 @@ describe('WorldStore dimension and freshness boundaries', () => {
     await settle(60);
     await store.activeShell?.whenIdle();
     const before = blockCalls();
-    // Same chunk: the frontier is not refetched; the uncovered leading strip is Unknown
-    // rather than an HTTP read.
-    const gap = await store.readCells({ min: [-9, 52, -24], max: [39, 76, 24] });
-    expect(isUnknown(gap)).toBe(true);
+    // Same chunk: the chunk-wide coverage already includes the default view, so walking
+    // does not refetch the frontier and the read stays on memory.
+    const mem = await store.readCells({ min: [-9, 52, -24], max: [39, 76, 24] });
+    expect(isUnknown(mem)).toBe(false);
+    if (!isUnknown(mem)) expect(mem.value.extended).toBe(false);
     expect(blockCalls()).toBe(before);
 
     port.frames.push({
@@ -470,25 +471,94 @@ describe('WorldStore recovery epochs and failed restores', () => {
     store.stop();
   });
 
-  it('does not reopen readiness after a failed recovery', async () => {
+  it('keeps same-epoch action evidence across a surface_dirty reset', async () => {
     const port = new FakeWorldPort();
+    let egocentric = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     port.snapshotHandler = (req) => {
       if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30));
-      return { unknown: true, reason: 'observer down' } as unknown as ReturnType<typeof fact<WorldSnapshot>>;
+      egocentric += 1;
+      if (egocentric === 3) return gate.then(() => resyncFact({ serverTick: 200 }));
+      return resyncFact({ serverTick: egocentric === 4 ? 200 : 100 });
     };
     const bus = new EventBus(port, { retryMs: 5 });
     const store = new WorldStore(port, bus);
     await store.bootstrap();
     bus.start();
-    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
-    await settle(40);
+
+    // Establish epoch 1 so the checkpoint is made inside a readable epoch.
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 5, reason: 'subscribed' });
+    await settle(60);
+    expect(store.streamEpoch).toBe(1);
+    const engine = new StateDiffEngine(store);
+    const cp = engine.checkpoint();
+
+    // A reconnect starts a slow restore, a legal action is buffered, then the server
+    // appends a same-epoch surface_dirty boundary at the action's sequence.
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 9, reason: 'subscribed' });
+    await settle(20);
+    port.frames.push({
+      kind: 'block_changed',
+      seq: 10,
+      tick: 105,
+      dimension: 'minecraft:overworld',
+      pos: [2, 64, 2],
+      before: { id: 'minecraft:stone' },
+      after: { id: 'minecraft:air' },
+      actor: 'Agent',
+    });
+    await settle(10);
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 10, reason: 'surface_dirty' });
+    await settle(20);
+    release();
+    await settle(250);
+
+    expect(store.streamEpoch).toBe(1);
+    const delta = engine.diff(cp);
+    const positions = delta.blocks.changes.map((c) => c.pos.join(','));
+    expect(positions).toContain('2,64,2');
+    expect(delta.incomplete).toBeUndefined();
+    bus.stop();
+    store.stop();
+  });
+
+  it('retries a failed recovery on a timer without reopening readiness', async () => {
+    const port = new FakeWorldPort();
+    let egocentric = 0;
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30));
+      egocentric += 1;
+      return { unknown: true, reason: 'observer down' } as unknown as ReturnType<typeof fact<WorldSnapshot>>;
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus, { recoveryRetryMs: 200 });
+    await store.bootstrap();
+    bus.start();
+    for (let i = 0; i < 8; i += 1) {
+      port.frames.push({
+        kind: 'self_tick',
+        tick: 101 + i,
+        dimension: 'minecraft:overworld',
+        self: selfState({ pos: [0.5 + i, 64, 0.5], feetCell: [i, 64, 0] }),
+      });
+    }
+    await settle(60);
     expect(store.isFresh()).toBe(false);
     expect(store.self).toBeUndefined();
     expect(store.inventory).toBeUndefined();
+    // Healthy ticks do not each start a restore; the timed retry is the only extra call.
+    expect(egocentric).toBe(3);
 
-    port.snapshotHandler = (req) => (req.want.includes('blocks') ? blockFact(req, floorCells(-30, 30, 64, -30, 30)) : resyncFact({}));
-    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 0, reason: 'subscribed' });
-    await settle(150);
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30));
+      egocentric += 1;
+      return resyncFact({});
+    };
+    await settle(320);
+    expect(egocentric).toBeGreaterThan(3);
     expect(store.isFresh()).toBe(true);
     expect(store.self).toBeDefined();
     expect(store.inventory?.value.length).toBeGreaterThan(0);

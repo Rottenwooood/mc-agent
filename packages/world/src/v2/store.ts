@@ -36,12 +36,15 @@ export interface WorldStoreOptions {
   maxBlockLog?: number;
   /** Facts older than this are not readable (§3.6: >10 ticks without self_tick = Unknown). */
   freshnessMs?: number;
+  /** Spacing between automatic resync attempts after a failed restore. */
+  recoveryRetryMs?: number;
   onError?: (e: unknown) => void;
 }
 
 const FACT_COVERAGE = { loaded: true, truncated: false } as const;
 const EMPTY_ENTITIES: ReadonlyMap<number, EntityFact> = new Map();
 const DEFAULT_FRESHNESS_MS = 500;
+const DEFAULT_RECOVERY_RETRY_MS = 500;
 
 export interface RemovedEntity {
   type: string;
@@ -74,10 +77,15 @@ export class WorldStore implements ShellSource {
   private stopped = false;
   private lastObservationWall = 0;
   private recoveryFailed = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Reset that triggered the next resync; the bus cursor may already be ahead. */
   private boundary: EventCursor | null = null;
   /** Incremented by every reset so an in-flight restore can be discarded as a unit. */
   private taskToken = 0;
+  /** Epoch of the latest reset, used to tell a reconnect within one epoch from a new one. */
+  private latestResetEpoch: number | null = null;
+  /** Highest block sequence recorded as evidence, separate from the general frame cursor. */
+  private lastBlockSeq = 0;
 
   constructor(
     private readonly port: WorldPort,
@@ -91,12 +99,15 @@ export class WorldStore implements ShellSource {
     this.unsubs.push(this.bus.on('entity_delta', (f) => this.onFrame(f)));
     this.unsubs.push(
       this.bus.on('stream_reset', (f) => {
-        // A new reset invalidates the in-flight restore as a unit: its snapshot and buffered
-        // (old-epoch) frames must never be mixed with the new epoch. A fresh buffer collects
-        // only frames that arrive after this boundary.
+        // Every reset invalidates the in-flight restore. Crossing an epoch also discards its
+        // buffer; a reset within the same epoch keeps buffered action evidence, which the
+        // server's snapshot cannot reconstruct.
+        const sameEpoch = this.latestResetEpoch === f.epoch;
+        this.latestResetEpoch = f.epoch;
         this.boundary = { epoch: f.epoch, seq: f.seq };
         this.taskToken += 1;
-        this.buffer = [];
+        if (sameEpoch) this.buffer ??= [];
+        else this.buffer = [];
         if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
           // The server could not replay this gap: evidence before this point is incomplete.
           this.droppedThroughSeq = Math.max(this.droppedThroughSeq, f.seq);
@@ -164,6 +175,7 @@ export class WorldStore implements ShellSource {
 
   stop(): void {
     this.stopped = true;
+    this.clearRecoveryRetry();
     for (const unsub of this.unsubs.splice(0)) unsub();
   }
 
@@ -174,6 +186,8 @@ export class WorldStore implements ShellSource {
       this.resyncAgain = true;
       return this.resyncPromise;
     }
+    // A reset or a manual resync supersedes a pending timed retry; a failure schedules one.
+    this.clearRecoveryRetry();
     this.resyncPromise = this.doResync().finally(() => {
       this.resyncPromise = null;
       if (this.resyncAgain && !this.stopped) {
@@ -185,8 +199,9 @@ export class WorldStore implements ShellSource {
   }
 
   private async doResync(): Promise<void> {
-    // Freeze this task's boundary, token and buffer. A later reset replaces all three, and
-    // this task then discards its own snapshot/frames instead of mixing epochs.
+    // Freeze this task's boundary and token; a later reset supersedes the task. The buffer
+    // is shared across resets of one epoch so buffered action evidence survives, and is
+    // replaced only when the reset crosses into a new epoch.
     const token = this.taskToken;
     const buffer = this.buffer ?? (this.buffer = []);
     const cursor = this.boundary ?? this.bus.streamCursor;
@@ -199,16 +214,10 @@ export class WorldStore implements ShellSource {
         want: ['self', 'entities', 'inventory', 'window'],
         maxItems: 2048,
       });
-      if (token !== this.taskToken) {
-        this.discard(buffer);
-        return;
-      }
+      if (token !== this.taskToken) return;
       if (!isUnknown(snap) && snap.value.self !== undefined) break;
       await sleep(200);
-      if (token !== this.taskToken) {
-        this.discard(buffer);
-        return;
-      }
+      if (token !== this.taskToken) return;
     }
     if (!snap || isUnknown(snap) || snap.value.self === undefined) {
       // A recovery with a gap must not reopen global readiness. Self ticks may still keep
@@ -218,8 +227,10 @@ export class WorldStore implements ShellSource {
       if (this.buffer === buffer) this.buffer = null;
       for (const frame of buffer) this.applyFrame(frame);
       this.opts.onError?.('snapshot failed');
+      this.scheduleRecoveryRetry();
       return;
     }
+    this.clearRecoveryRetry();
     this.applySnapshot(snap.value);
     this.recoveryFailed = false;
     if (cursor) {
@@ -229,6 +240,7 @@ export class WorldStore implements ShellSource {
         this.seq = cursor.seq;
         this.droppedThroughSeq = cursor.seq;
         this.blockLog.length = 0;
+        this.lastBlockSeq = 0;
       } else {
         this.seq = Math.max(this.seq, cursor.seq);
       }
@@ -239,10 +251,7 @@ export class WorldStore implements ShellSource {
       await shell.refresh(self.feetCell);
       await shell.whenIdle();
     }
-    if (token !== this.taskToken) {
-      this.discard(buffer);
-      return;
-    }
+    if (token !== this.taskToken) return;
     const cutTick = snap.value.serverTick;
     if (this.buffer === buffer) this.buffer = null;
     for (const frame of buffer) {
@@ -251,17 +260,14 @@ export class WorldStore implements ShellSource {
       if (frame.kind === 'block_changed') {
         // The snapshot covers the state at cutTick but not the evidence history. A
         // replayed block change at or before cutTick is still recorded for the diff.
-        if (frame.seq > this.seq) this.recordBlock(frame, t !== undefined && t > cutTick);
+        // Evidence is deduplicated by block sequence, not by the shared frame cursor:
+        // a same-epoch reset can advance the cursor past a buffered change.
+        if (frame.seq > this.lastBlockSeq) this.recordBlock(frame, t !== undefined && t > cutTick);
         continue;
       }
       if (t !== undefined && t <= cutTick) continue;
       this.applyFrame(frame);
     }
-  }
-
-  /** Drops a superseded restore without touching the newer task's buffer. */
-  private discard(buffer: StreamFrame[]): void {
-    if (this.buffer === buffer) this.buffer = null;
   }
 
   private applySnapshot(snap: WorldSnapshot): void {
@@ -309,7 +315,7 @@ export class WorldStore implements ShellSource {
         return;
       }
       case 'block_changed':
-        if (frame.seq > this.seq) this.recordBlock(frame, true);
+        if (frame.seq > this.lastBlockSeq) this.recordBlock(frame, true);
         return;
       case 'inventory_changed': {
         this.tick = Math.max(this.tick, frame.tick);
@@ -363,6 +369,7 @@ export class WorldStore implements ShellSource {
   private recordBlock(frame: Extract<StreamFrame, { kind: 'block_changed' }>, patchShell: boolean): void {
     this.tick = Math.max(this.tick, frame.tick);
     this.seq = Math.max(this.seq, frame.seq);
+    this.lastBlockSeq = Math.max(this.lastBlockSeq, frame.seq);
     this.blockLog.push({
       seq: frame.seq,
       tick: frame.tick,
@@ -555,6 +562,24 @@ export class WorldStore implements ShellSource {
 
   playerCursor(): EventCursor | undefined {
     return this.bus.streamCursor;
+  }
+
+  /** One timed attempt, not one task per tick: normal ticks never start a restore. */
+  private scheduleRecoveryRetry(): void {
+    if (this.stopped || this.retryTimer) return;
+    const timer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.stopped && this.recoveryFailed) void this.resync();
+    }, this.opts.recoveryRetryMs ?? DEFAULT_RECOVERY_RETRY_MS);
+    (timer as { unref?: () => void }).unref?.();
+    this.retryTimer = timer;
+  }
+
+  private clearRecoveryRetry(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
   }
 }
 
