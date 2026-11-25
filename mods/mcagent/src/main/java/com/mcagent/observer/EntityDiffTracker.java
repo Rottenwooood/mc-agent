@@ -6,6 +6,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -23,11 +24,11 @@ public final class EntityDiffTracker {
     private static final double RADIUS = 48.0;
 
     private record Snap(int id, String type, double x, double y, double z,
-                        double hp, boolean onGround) {}
+                        double hp, boolean onGround, int itemCount) {}
 
     private final Map<UUID, Map<Integer, Snap>> snapshots = new HashMap<>();
 
-    public void tick(ServerPlayer player, StreamHub hub, long tick, long seq) {
+    public void tick(ServerPlayer player, StreamHub hub, long tick, EventLog log) {
         ServerLevel level = player.serverLevel();
         List<Entity> nearby = level.getEntities(player, player.getBoundingBox().inflate(RADIUS),
                 e -> e != player && e.isAlive());
@@ -61,7 +62,7 @@ public final class EntityDiffTracker {
             return;
         }
         JsonObject frame = new JsonObject();
-        frame.addProperty("seq", seq);
+        frame.addProperty("seq", log.nextSeq());
         frame.addProperty("tick", tick);
         frame.addProperty("dimension", level.dimension().location().toString());
         frame.add("spawned", spawned);
@@ -76,7 +77,9 @@ public final class EntityDiffTracker {
 
     private static Snap snapshot(Entity e) {
         double hp = e instanceof LivingEntity living ? living.getHealth() : -1.0;
-        return new Snap(e.getId(), entityType(e), e.getX(), e.getY(), e.getZ(), hp, e.onGround());
+        // Two item stacks merging in place keeps position and health; only the count changes.
+        int itemCount = e instanceof ItemEntity item ? item.getItem().getCount() : -1;
+        return new Snap(e.getId(), entityType(e), e.getX(), e.getY(), e.getZ(), hp, e.onGround(), itemCount);
     }
 
     private static boolean changed(Snap old, Snap now) {
@@ -84,6 +87,7 @@ public final class EntityDiffTracker {
         if (!old.type.equals(now.type)) return true;
         if (old.hp != now.hp) return true;
         if (old.onGround != now.onGround) return true;
+        if (old.itemCount != now.itemCount) return true;
         double dx = old.x - now.x;
         double dy = old.y - now.y;
         double dz = old.z - now.z;

@@ -37,6 +37,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -449,10 +450,7 @@ public final class HttpApi {
         Vec3 aim;
         if (req.has("target_pos")) {
             targetBlock = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), from));
-            aim = new Vec3(targetBlock.getX() + 0.5, targetBlock.getY() + 0.5, targetBlock.getZ() + 0.5);
-            if (face != null) {
-                aim = aim.add(face.getStepX() * 0.49, face.getStepY() * 0.49, face.getStepZ() * 0.49);
-            }
+            aim = aimAt(level, targetBlock, face);
         } else {
             aim = from.add(player.getViewVector(1.0F).scale(maxDistance));
         }
@@ -497,6 +495,34 @@ public final class HttpApi {
             out.addProperty("clear_to_target", withinReach && hitTarget && faceMatches);
         }
         return out;
+    }
+
+    /**
+     * Aim at the real geometry of the target, not the block cube: a bottom slab, carpet,
+     * torch or crop occupies only part of its cell, so the cell centre or a 0.5 offset can
+     * miss it entirely (or aim past it into air).
+     */
+    private static Vec3 aimAt(ServerLevel level, BlockPos pos, Direction face) {
+        VoxelShape shape = level.getBlockState(pos).getShape(level, pos);
+        double cx = 0.5, cy = 0.5, cz = 0.5;
+        if (!shape.isEmpty()) {
+            AABB box = shape.bounds();
+            cx = (box.minX + box.maxX) / 2.0;
+            cy = (box.minY + box.maxY) / 2.0;
+            cz = (box.minZ + box.maxZ) / 2.0;
+            if (face != null) {
+                double eps = 0.005;
+                switch (face) {
+                    case UP -> cy = box.maxY - eps;
+                    case DOWN -> cy = box.minY + eps;
+                    case EAST -> cx = box.maxX - eps;
+                    case WEST -> cx = box.minX + eps;
+                    case SOUTH -> cz = box.maxZ - eps;
+                    case NORTH -> cz = box.minZ + eps;
+                }
+            }
+        }
+        return new Vec3(pos.getX() + cx, pos.getY() + cy, pos.getZ() + cz);
     }
 
     private static Direction parseFace(String name) {

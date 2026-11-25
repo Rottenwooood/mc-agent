@@ -7,7 +7,6 @@ import java.util.ArrayDeque;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /**
  * SSE fan-out. One writer thread drains per-connection bounded queues so the server tick
@@ -99,7 +98,7 @@ public final class StreamHub {
         /** Blocks the HTTP handler thread until the peer goes away. */
         public void await() {
             try {
-                closed.await(1, TimeUnit.DAYS);
+                closed.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

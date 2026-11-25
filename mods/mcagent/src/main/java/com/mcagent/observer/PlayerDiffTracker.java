@@ -46,15 +46,15 @@ public final class PlayerDiffTracker {
 
     private final Map<UUID, Snapshot> snapshots = new HashMap<>();
 
-    public void tick(ServerPlayer player, StreamHub hub, long tick, long seq) {
+    public void tick(ServerPlayer player, StreamHub hub, long tick, EventLog log) {
         Snapshot previous = snapshots.get(player.getUUID());
         Snapshot current = capture(player);
         snapshots.put(player.getUUID(), current);
         if (previous == null) {
             return;
         }
-        emitInventory(previous, current, hub, tick, seq);
-        emitWindow(previous, current, player, hub, tick, seq);
+        emitInventory(previous, current, player, hub, tick, log);
+        emitWindow(previous, current, player, hub, tick, log);
     }
 
     public void forget(UUID player) {
@@ -85,7 +85,8 @@ public final class PlayerDiffTracker {
         return new Snapshot(inv, menu.containerId, window, menu.getCarried().copy(), furnace, enchantCosts);
     }
 
-    private static void emitInventory(Snapshot before, Snapshot after, StreamHub hub, long tick, long seq) {
+    private static void emitInventory(Snapshot before, Snapshot after, ServerPlayer player,
+                                      StreamHub hub, long tick, EventLog log) {
         JsonArray diffs = new JsonArray();
         int n = Math.max(before.inventory.size(), after.inventory.size());
         for (int i = 0; i < n; i++) {
@@ -102,13 +103,14 @@ public final class PlayerDiffTracker {
             return;
         }
         JsonObject payload = new JsonObject();
-        payload.addProperty("seq", seq);
+        payload.addProperty("seq", log.nextSeq());
         payload.addProperty("tick", tick);
         payload.add("slot_diffs", diffs);
-        hub.broadcast("inventory_changed", payload.toString());
+        hub.sendToPlayer(player.getName().getString(), "inventory_changed", payload.toString());
     }
 
-    private static void emitWindow(Snapshot before, Snapshot after, ServerPlayer player, StreamHub hub, long tick, long seq) {
+    private static void emitWindow(Snapshot before, Snapshot after, ServerPlayer player,
+                                   StreamHub hub, long tick, EventLog log) {
         boolean identity = before.windowId != after.windowId
                 || before.window.size() != after.window.size()
                 || !same(before.carried, after.carried)
@@ -127,10 +129,10 @@ public final class PlayerDiffTracker {
             return;
         }
         JsonObject payload = new JsonObject();
-        payload.addProperty("seq", seq);
+        payload.addProperty("seq", log.nextSeq());
         payload.addProperty("tick", tick);
         payload.add("window", JsonViews.window(player));
-        hub.broadcast("window_changed", payload.toString());
+        hub.sendToPlayer(player.getName().getString(), "window_changed", payload.toString());
     }
 
     private static boolean same(ItemStack a, ItemStack b) {

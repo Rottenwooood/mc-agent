@@ -39,8 +39,6 @@ public class ObserverMod implements ModInitializer {
     private static volatile StreamHub hub = null;
     private static volatile PlayerDiffTracker tracker = new PlayerDiffTracker();
     private static volatile EntityDiffTracker entityTracker = new EntityDiffTracker();
-    /** Monotonic sequence for non-block frames; EventLog.seq only advances on block changes. */
-    private static long streamSeq = 0L;
 
     @Override
     public void onInitialize() {
@@ -50,8 +48,8 @@ public class ObserverMod implements ModInitializer {
             events.bumpEpoch();
             tracker = new PlayerDiffTracker();
             entityTracker = new EntityDiffTracker();
-            streamSeq = 0L;
             hub = new StreamHub();
+            hub.cursor(events.epoch(), 0L);
             HttpApi.start(s, hub);
             LOGGER.info("[{}] server started; observer HTTP+SSE at {}", MOD_ID, HttpApi.address());
         });
@@ -115,7 +113,6 @@ public class ObserverMod implements ModInitializer {
             return;
         }
         List<EventLog.BlockChange> changes = events.flush();
-        h.cursor(events.epoch(), events.latestSeq());
         for (EventLog.BlockChange change : changes) {
             JsonObject frame = new JsonObject();
             frame.addProperty("seq", change.seq());
@@ -136,9 +133,10 @@ public class ObserverMod implements ModInitializer {
             self.addProperty("dimension", p.level().dimension().location().toString());
             self.add("self", JsonViews.self(p));
             h.sendToPlayer(name, "self_tick", self.toString());
-            t.tick(p, h, tick, ++streamSeq);
-            et.tick(p, h, tick, ++streamSeq);
+            t.tick(p, h, tick, events);
+            et.tick(p, h, tick, events);
         }
+        h.cursor(events.epoch(), events.latestSeq());
     }
 
     /** Registry id (e.g. minecraft:mangrove_log), consistent with /snapshot. */

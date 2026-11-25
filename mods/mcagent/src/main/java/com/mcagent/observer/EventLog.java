@@ -50,6 +50,16 @@ public final class EventLog {
         return seq;
     }
 
+    /**
+     * Allocates the next number of the single global stream sequence. Every emitted frame
+     * (block change, inventory, window, entity delta) takes its number from here, so a
+     * consumer cursor is valid for both /events and /stream.
+     */
+    public synchronized long nextSeq() {
+        seq += 1L;
+        return seq;
+    }
+
     /** Oldest committed seq still retained; if empty, one past the latest. */
     public synchronized long earliestSeq() {
         BlockChange first = buf.peekFirst();
@@ -82,8 +92,8 @@ public final class EventLog {
         }
         List<BlockChange> out = new ArrayList<>(pending.size());
         for (Pending p : pending.values()) {
-            seq += 1L;
-            BlockChange e = new BlockChange(seq, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
+            long n = nextSeq();
+            BlockChange e = new BlockChange(n, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
                     p.before(), p.after(), p.actor());
             buf.addLast(e);
             while (buf.size() > capacity) {

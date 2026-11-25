@@ -23,8 +23,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function fail(msg, extra) {
   console.error(`FAIL ${msg}${extra === undefined ? '' : ' :: ' + JSON.stringify(extra)}`);
-  process.exitCode = 1;
-  throw new Error(msg);
+  // Open bot/socket handles would otherwise keep the process alive until the outer timeout.
+  process.exit(1);
 }
 
 function ok(msg) {
@@ -86,7 +86,7 @@ async function main() {
   const [fx, fy, fz] = [p.x + 5, p.y, p.z];
   bot.chat(`/fill ${p.x - 1} ${p.y} ${p.z - 1} ${p.x + 7} ${p.y + 4} ${p.z + 3} minecraft:air`);
   await sleep(400);
-  bot.chat(`/setblock ${sx} ${sy} ${sz} minecraft:oak_slab[type=top]`);
+  bot.chat(`/setblock ${sx} ${sy} ${sz} minecraft:oak_slab[type=bottom]`);
   await sleep(400);
 
   const snap = await post('/snapshot', {
@@ -104,8 +104,8 @@ async function main() {
   const slab = (snap.blocks ?? []).find((b) => b.pos?.[0] === sx && b.pos?.[1] === sy && b.pos?.[2] === sz);
   if (!slab) fail('snapshot did not return the slab block', snap.blocks);
   if (slab.spec?.id !== 'minecraft:oak_slab') fail('slab id mismatch', slab);
-  if (slab.spec?.props?.type !== 'top') fail('slab props.type !== top (props missing or wrong)', slab);
-  ok('snapshot blocks carry pos + spec.props (top slab)');
+  if (slab.spec?.props?.type !== 'bottom') fail('slab props.type !== bottom (props missing or wrong)', slab);
+  ok('snapshot blocks carry pos + spec.props (bottom slab)');
 
   // Raycast: centre hit, then the same target with the reported face, then an out-of-range target.
   const hit1 = await post('/raycast', { player: USER, target_pos: [sx, sy, sz], max_distance: 8 });
@@ -117,9 +117,13 @@ async function main() {
   if (hit2.clear_to_target !== true || hit2.block?.face !== face) {
     fail('raycast face check failed', { face, hit2 });
   }
+  const hitUp = await post('/raycast', { player: USER, target_pos: [sx, sy, sz], face: 'up', max_distance: 8 });
+  if (hitUp.block?.face !== 'up' || hitUp.clear_to_target !== true) {
+    fail('raycast missed the top face of a bottom slab (real shape not used)', hitUp);
+  }
   const far = await post('/raycast', { player: USER, target_pos: [p.x + 40, p.y, p.z], max_distance: 8 });
   if (far.clear_to_target !== false) fail('raycast out-of-range target reported clear', far);
-  ok('raycast: hit, face match, out-of-range rejected');
+  ok('raycast: hit, face match, bottom-slab up face, out-of-range rejected');
 
   const recipes = await post('/recipes', { item: 'minecraft:crafting_table', include_smelting: true });
   if (!Array.isArray(recipes.recipes) || recipes.recipes.length === 0) fail('no crafting_table recipes', recipes);
@@ -159,7 +163,18 @@ async function main() {
     });
   });
   bot.chat(`/tp Setup ${p.x + 20} ${p.y} ${p.z}`);
-  await sleep(1200);
+  bot.chat('/give Setup minecraft:dirt 1');
+  const gaveUp = Date.now() + 4000;
+  let setupHasDirt = false;
+  while (Date.now() < gaveUp) {
+    if (bot2.inventory.items().some((i) => i.name === 'dirt')) {
+      setupHasDirt = true;
+      break;
+    }
+    await sleep(150);
+  }
+  if (!setupHasDirt) fail('give Setup dirt did not take effect; isolation assertion would be vacuous');
+  await sleep(800);
   const mark = frames.length;
   await sleep(1200);
   const agentPos = bot.entity.position;
@@ -169,7 +184,12 @@ async function main() {
     .map((f) => JSON.parse(f.data))
     .filter((d) => Math.hypot(d.self.pos[0] - agentPos.x, d.self.pos[2] - agentPos.z) > 8);
   if (leaked.length > 0) fail('stream leaked another player\'s self_tick', leaked[0].self.pos);
-  ok('stream: player routing isolates self_tick');
+  const dirtLeak = frames
+    .filter((f) => f.event === 'inventory_changed')
+    .map((f) => JSON.parse(f.data))
+    .filter((d) => JSON.stringify(d.slot_diffs ?? []).includes('minecraft:dirt'));
+  if (dirtLeak.length > 0) fail('stream leaked another player\'s inventory_changed', dirtLeak[0]);
+  ok('stream: player routing isolates self_tick and inventory_changed');
 
   // Submit a furnace that will light and burn out (sapling: 100 ticks).
   bot.chat(`/setblock ${fx} ${fy} ${fz} minecraft:furnace`);
@@ -218,7 +238,20 @@ async function main() {
   if (!lit.dimension) fail('block_changed frame missing dimension', lit);
   const selfTick = JSON.parse(frames.find((f) => f.event === 'self_tick').data);
   if (!selfTick.self?.pos || typeof selfTick.self?.air_pct !== 'number') fail('self_tick payload incomplete', selfTick);
-  ok(`stream: ${frames.length} frames, furnace lit true->false, entity_delta, inventory_changed`);
+  const seqs = frames
+    .map((f) => {
+      try {
+        return JSON.parse(f.data).seq;
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((v) => typeof v === 'number');
+  for (let i = 1; i < seqs.length; i++) {
+    if (seqs[i] <= seqs[i - 1]) fail('stream seq is not strictly increasing', { prev: seqs[i - 1], cur: seqs[i] });
+  }
+  ok(`stream: ${frames.length} frames, seq ${seqs[0]}..${seqs[seqs.length - 1]} strictly increasing`);
+  ok('stream: furnace lit true->false, entity_delta, inventory_changed');
 
   // Default dimension must come from the player, not a hard-coded overworld.
   bot.chat('/execute in minecraft:the_nether run tp Agent 0 100 0');
@@ -241,5 +274,5 @@ async function main() {
 
 main().catch((e) => {
   console.error(e?.stack ?? e);
-  process.exitCode = 1;
+  process.exit(1);
 });
