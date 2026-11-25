@@ -6,7 +6,7 @@
 
 ### 1.1 硬不变量
 
-1. **观测收敛与非作弊**：服务端只读 Mod (`mods/mcagent/server`) 是**唯一权威观测源**。严禁透视未暴露方块（仅扫描与空气/流体相邻的表面壳）；严禁偷看未打开容器的内部槽位（窗口状态仅在玩家实际打开该容器时可读）；服务端 Mod 绝不修改世界。
+1. **观测收敛与非作弊**：服务端只读 Mod (`mods/mcagent/src/main`) 是**唯一权威观测源**。严禁透视未暴露方块（仅扫描与空气/流体相邻的表面壳）；严禁偷看未打开容器的内部槽位（窗口状态仅在玩家实际打开该容器时可读）；服务端 Mod 绝不修改世界。
 2. **客户端驱动零探针**：彻底删除客户端所有只读方法（`ClientReads.java` 与 Mineflayer 读方法），`raycast`、`recipes`、`window`、`worldInfo` 全部由服务端只读 Mod 权威提供。
 3. **双后端零业务漂移**：同时保留 `mineflayer`（无头评测主力）与 `client-mod`（真实客户端/未来视觉接缝），但二者均退化为实现同一套 `BodyPort` 的哑驱动，严禁在驱动层写合成/熔炼/挖穿/安全策略。
 4. **全系统唯一 IR**：只有 L3 编排层存在声明式 `Flow IR`；L0 是薄接口 `BodyPort`，L1/L2 是普通 TypeScript 实现（全仓只写一份）。
@@ -48,7 +48,7 @@
                    │ HTTP + SSE (只读权威)                             │ BodyPort (哑驱动)
                    ▼                                                  ├─────────────────────┐
 ┌────────────────────────────────────┐                                ▼                     ▼
-│   mods/mcagent/server (Fabric)     │                ┌──────────────────────┐ ┌────────────────────────┐
+│  mods/mcagent/src/main (Fabric)    │                ┌──────────────────────┐ ┌────────────────────────┐
 │ - 表面壳 + 完整 BlockState 属性     │                │ MineflayerBodyAdapter│ │ ClientModBodyAdapter   │
 │ - 掉落物/实体/背包/已开窗口元数据   │                │ (~280 行 JS)         │ │ (TS ~150行 + Java ~600)│
 │ - 权威 Raycast + RecipeManager     │                │ 严禁穿墙 + 纯步行     │ │ 持久化 JSON-Lines 长连  │
@@ -86,23 +86,26 @@ mc-agent/
 
 ```
 
+`mods/mcagent` 的 `src/main` / `src/client` 由 Fabric Loom 的 `splitEnvironmentSourceSets()` 固定，不得改成 `server` / `client`；`packages/*` 的目录名可沿用现有 `contracts` / `execution` / `tasks` / `interfaces/mcp` / `adapters/telemetry` 只做内部重写，正文的目标名仅用于指代。
+
 ---
 
-## 2. 服务端只读观测 Mod 升级规范 (`mods/mcagent/server`)
+## 2. 服务端只读观测 Mod 升级规范 (`mods/mcagent/src/main`)
 
 ### 2.1 核心升级与缺陷修复
 
-1. **消除 `MAX_ITEMS_CAP = 8192` 静默截断**：`/snapshot` 按请求参数 `max_items` 上限提升至 `65536`（仅在 `exposed_only=true` 或带 `block_ids` 时允许高上限），若确实触发截断必须在 `coverage.truncated` 显式置 `true`。
-2. **完整 `BlockState` 属性暴露**：所有方块均附带精简后的 `props`（只序列化非空属性，如 `{ "facing": "north", "half": "top", "lit": "true", "age": "7", "level": "3", "waterlogged": "false" }`）。流体等级 `level` 是解决水流识别、定位水源的关键。
+1. **消除 `MAX_ITEMS_CAP = 8192` 失效截断**：`/snapshot` 按请求参数 `max_items` 上限提升至 `65536`（仅在 `exposed_only=true` 或带 `block_ids` 时允许高上限），若确实触发截断必须在 `coverage.truncated` 显式置 `true`。属性由独立开关 `include_props` 控制（默认 `false`，只在 `exposed_only=true` 的壳扫描或 voxel 扫描时开启），避免 6 万方块带属性的 JSON 体积。
+2. **完整 `BlockState` 属性暴露**：所有方块均附带精简后的 `props`（只序列化非空属性，如 `{ "facing": "north", "half": "top", "lit": "true", "age": "7", "level": "3", "waterlogged": "false" }`）。流体等级 `level` 是解决水流识别、定位水源的关键。流体格额外输出 `{ amount, falling, source }`：`amount` 取 `FluidState.getAmount()`（8=源或下落，7..1=流动），`BlockState.props.level` 是另一套刻度（0=源，1..7=流动，8..15=下落），两者必须同时给出，禁止只给其一。
 3. **物品栈与实体元数据**：
 * 物品：`{ slot, item, count, damage?, max_damage?, enchants?: Record<string, number>, custom_name?, potion? }`。
 * 实体：`{ id, type, pos, vel, yaw, pitch, hp?, max_hp?, hostile, projectile, on_ground, item_drop?: { item, count }, extra?: { baby?, sheared?, profession? } }`。
 
 
-4. **合法窗口观测（严守非作弊）**：服务端读取 `player.containerMenu`——仅返回玩家**当前已打开窗口**（`containerId == 0` 为玩家背包；`> 0` 为箱子/工作台/熔炉/附魔台/铁砧/村民交易），包含每个槽位的 `menu_slot`、`section`、`inv_index`、光标物品 `carried`，以及窗口可见属性（熔炉 `lit_time`, `lit_duration`, `cooking_progress`, `cooking_total_time`；附魔台 `costs[3], clues[3], levels[3]`；村民 `offers[]`）。未打开的方块容器**绝不提供读取接口**。
+4. **合法窗口观测（严守非作弊）**：服务端读取 `player.containerMenu`——仅返回玩家**当前已打开窗口**（`containerId == 0` 为玩家背包；`> 0` 为箱子/工作台/熔炉/附魔台/铁砧/村民交易），包含每个槽位的 `menu_slot`、`section`、`inv_index`、光标物品 `carried`，以及窗口可见属性（熔炉 `lit_time`, `lit_duration`, `cooking_progress`, `cooking_total_time`；附魔台 `costs[3], clues[3], levels[3]`；村民 `offers[]`）。未打开的方块容器**绝不提供读取接口**。熔炉那四个原始值在私有 `ContainerData` 里，公开的 `getBurnProgress()` / `getLitProgress()` / `isLit()` 给不出 tick，需一个 `@Accessor("data")` 的只读 mixin 读 `0..3`。
 5. **全量块变更捕获与 Mixin 并发修复**：
 * 删除 `BlockItemPlaceMixin` 中有重入隐患的实例字段 `mcagent$before`，改用 `ThreadLocal<ArrayDeque<BlockState>>` 栈记录玩家放置归因。
-* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），全部写入 `EventLog` 并实时推送 SSE！归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。
+* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），全部写入 `EventLog` 并实时推送 SSE！归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同坐标的多次变更合并为一条（取最终 `after`），防止爆炸/水流冲爆 4096 环形缓冲。
+6. **背包与窗口事件的产出**：服务端每 tick 对每个在线玩家的 `Inventory` 与 `player.containerMenu.slots` 做缓存快照对比，槽位或 `carried` 变化即产出 `inventory_changed` / `window_changed` 帧（含 `windowId`、`type`、变化的 `menuSlot` 与前后物品）。这是 `body.window.*` 的权威确认来源，不依赖 S2C 回包。
 
 
 
@@ -112,10 +115,10 @@ mc-agent/
 | --- | --- | --- |
 | `/health` | `GET` | `{ ok, server_tick, mc, mod_version, event_epoch, event_seq }` |
 | `/tags` | `GET` | 官方 `blocks` / `entities` / `items` 标签表（启动后不变，客户端缓存） |
-| `/snapshot` | `POST` | 单 tick 原子局部快照。`want` 支持：`self`, `blocks`, `entities`, `inventory`, `window`。`self` 增加 `vel`, `air`, `max_air`, `light`, `biome`, `attack_cooldown`, `window_id`, `window_type`, `effects[]`, `main_hand`, `off_hand` |
+| `/snapshot` | `POST` | 单 tick 原子局部快照。`want` 支持：`self`, `blocks`, `entities`, `inventory`, `window`；`include_props` 默认 `false`，决定 `blocks` 是否附带 `props`。`self` 增加 `vel`, `air`, `max_air`, `light`, `biome`, `attack_cooldown`, `window_id`, `window_type`, `effects[]`, `main_hand`, `off_hand` |
 | `/events` | `GET` | 游标拉取 `?epoch=E&seq=S&max=N`（断线补齐用） |
-| `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：每 2 tick（10Hz）或有事件时推送 `block_changed`、`entity_delta`、`self_tick`、`inventory_changed`、`window_changed` 事件帧，支撑 TS 侧实时 `SurfaceShell` 与 `<100ms` Guard 抢占 |
-| `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `ServerLevel.clip(ClipContext.Block.OUTLINE, Fluid.NONE)`，返回精确 `{ hit_type, hit_pos?, hit_face?, hit_vec?, clear_to_target, distance }` |
+| `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：`self_tick` 每 tick（20Hz）推送，`block_changed` / `entity_delta` / `inventory_changed` / `window_changed` 有变更即推；每帧带 `dimension` 与 `(epoch, seq)`。独立写线程 + 每连接有界队列，慢连接丢帧并置 `reset_required`，不得占用 `HttpApi` 的请求线程池；支撑 TS 侧实时 `SurfaceShell` 与 `≤150ms`（3 tick）Guard 抢占 |
+| `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载），返回精确 `{ hit_type, hit_pos?, hit_face?, hit_vec?, clear_to_target, distance }` |
 | `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表 |
 
 ---
@@ -210,9 +213,11 @@ export interface WindowState {
 
 ```ts
 // packages/schema/src/ports.ts
+// 只保留双端原生支持的 7 种：drag(mode 5)、double_click(mode 6)、swap_offhand(button 40)
+// 在 prismarine-windows 里被断言拒绝或未实现（见 §4.3）
 export type ClickMode =
   | 'left' | 'right' | 'shift_left' | 'shift_right'
-  | 'swap_hotbar' | 'swap_offhand' | 'drop_one' | 'drop_stack' | 'double_click';
+  | 'swap_hotbar' | 'drop_one' | 'drop_stack';
 
 export interface ControlFlags {
   forward?: boolean; back?: boolean; left?: boolean; right?: boolean;
@@ -241,27 +246,27 @@ export interface BodyState {
 export interface BodyPort {
   readonly motion: {
     aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<Receipt>;
-    steer(controls: ControlFlags, maxTicks: number): Promise<Receipt>;
+    steer(controls: ControlFlags, maxTicks: number, opts?: { signal?: AbortSignal }): Promise<Receipt>;
     /** 严禁改地形(canDig=false, canPlace=false)；寻路前必须快速预检，无解立刻返回 no_path */
-    walk(pos: Vec3, opts: { range: number; maxNodes?: number; thinkTimeoutMs?: number }): Promise<Receipt>;
-    /** 在后端 20Hz tick 循环中持续把视角锁在目标实体中心，maxTicks 到或目标消失或收到 stop() 即返回 */
-    track(entityId: number, maxTicks: number): Promise<Receipt>;
+    walk(pos: Vec3, opts: { range: number; maxNodes?: number; thinkTimeoutMs?: number; signal?: AbortSignal }): Promise<Receipt>;
+    /** 在后端 20Hz tick 循环中持续把视角锁在目标实体中心，maxTicks 到、目标消失或 signal/stop() 即返回 */
+    track(entityId: number, maxTicks: number, opts?: { signal?: AbortSignal }): Promise<Receipt>;
     /** 最高优先级 1-tick 硬急停：清按键、停步行、停挖掘、松物品使用、取消挂起任务 */
     stop(): Promise<void>;
   };
   // 双端强制先转向绑定视角，严格 LOS，禁止穿墙与自动挖挡路块
   readonly hand: {
     select(slot: number): Promise<Receipt>;
-    mine(pos: Vec3, face: Face): Promise<Receipt>;
+    mine(pos: Vec3, face: Face, opts?: { signal?: AbortSignal }): Promise<Receipt>;
     useBlock(pos: Vec3, face: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<Receipt>;
     useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<Receipt>;
     attack(entityId: number): Promise<Receipt>;
-    hold(hand: Hand, maxTicks: number): Promise<Receipt>;
+    hold(hand: Hand, maxTicks: number, opts?: { signal?: AbortSignal }): Promise<Receipt>;
   };
-  // 1:1 原版容器协议，等待服务端槽位同步确认
+  // 1:1 原版容器协议；普通槽位发包后最多等 1 tick，结果槽等更新或超时，
+  // 权威确认由服务端 window_changed / inventory_changed 给出（见 §2.1-6）
   readonly window: {
     click(menuSlot: number, mode: ClickMode, hotbar?: number): Promise<Receipt>;
-    drag(mode: 'even' | 'one', menuSlots: number[]): Promise<Receipt>;
     button(buttonId: number): Promise<Receipt>;
     rename(text: string): Promise<Receipt>;
     trade(index: number): Promise<Receipt>;
@@ -363,6 +368,9 @@ export interface ActionResult<T = unknown> {
   failedPhase?: string;
   reportMode: ReportMode;
   escalatedFrom?: 'compact';   // compact 模式遇错自动升级为 detail 时标出
+  /** 判断依据：每条断言的来源与三态归因；与 effectStatus 正交，必须保留 */
+  evidence?: Array<{ claim: string; source: Source; value?: unknown }>;
+  attribution?: 'self_confirmed' | 'self_temporal' | 'foreign' | 'unattributed' | 'unknown';
   data?: T;
   trace?: StepTraceEntry[];    // detail 模式必带；compact 成功时省略，失败时强制展开
   delta?: WorldDelta;          // compact 模式可折叠 blocks.changes 与 inventory.slotDiffs，保留 netCounts
@@ -482,13 +490,15 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 * 先同步调用 `bot.pathfinder.getPathTo(moves, goal, opts.thinkTimeoutMs ?? 300)` 做 **Fail-Fast 预检**：若 `res.status !== 'success'` 立刻返回 `{ accepted: false, code: 'no_path' }`，绝不盲走。
 * 行进中监听 `body.motion.stop()` 信号，触发立即 `bot.pathfinder.stop(); bot.clearControlStates()`。
 
-3. **协议级 `body.window.click` / `body.window.drag`**：
-* 直接封装 `bot.clickWindow(menuSlot, mouseButton, mode)`（左键 `0,0`、右键 `1,0`、Shift `0,1`、交换快捷栏 `hotbar,2`、副手 `40,2`、丢 1 个 `0,4`、丢整组 `1,4`、双击 `0,6`）。
-* 每次点击后等待 Mineflayer 收到服务端 `windowItems` / `setSlot` 或最多 2 tick 节流，绝不使用写死的 `sleep(800)`。
+3. **协议级 `body.window.click`（仅 7 种原生模式）**：
+* 只封装双端原生支持的 7 种：左键 `0,0`、右键 `1,0`、Shift `0,1`（shift_left）、Shift 右键（`1,1`，shift_right）、交换快捷栏 `hotbar,2`、丢 1 个 `0,4`、丢整组 `1,4`。
+* **不提供 `drag`（mode 5）、`double_click`（mode 6）、`swap_offhand`（button 40）**：`prismarine-windows` 的 `acceptClick` 对 `mouseButton > 8` 直接断言失败，`dragClick` / `doubleClick` 是 `assert.ok(false, 'unimplemented')`；副手装备改由 L2 用三次左键完成（见 §7.2-2）。
+* 普通槽位发包后最多等 1 tick（50ms）节流；`craft_out` / `trade_out` / `anvil_out` 这类服务端计算槽才等待槽位更新（1 tick 起步，超时视为无变化）。**权威确认不在 S2C 回包**：1.17+ 服务端用客户端预测的 `changedSlots` 更新 `remoteSlots`，预测一致时根本不下发 `set_slot` / `window_items`，确认一律读服务端 `window_changed` / `inventory_changed`。
+* 铁砧改名走 `name_item` 帧，字段是 `name`（1.20.1 的 `protocol.json` 里包名就是 `name_item`；mineflayer 的 `anvil.js` 已有同样写法），客户端侧发 `ServerboundRenameItemPacket`；不要按 Mojang 类名写成 `rename_item` / `itemName`。
 
 4. **20Hz 锁头跟踪 `body.motion.track(entityId, maxTicks)`**：
 * 每个 tick 读实体最新坐标，`bot.lookAt(entityCenter, true)` 一 tick 一次，全程不发任何跨层调度。
-* `body.motion.stop()` 或实体消失即退出，返回 `{ accepted: true, code: 'ok' | 'cancelled' }`。
+* `abort` 信号、`body.motion.stop()` 或实体消失即退出，返回 `{ accepted: true, code: 'ok' | 'cancelled' }`。
 
 ### 4.4 双后端一致性测试套件 (`tests/conformance/body-port.conformance.ts`)
 
@@ -525,18 +535,19 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 4. **`StateDiffEngine`**：
 * 提供 `checkpoint(): StateCheckpoint`（捕获当前 `eventSeq`、背包快照、窗口快照、实体血量快照、自身状态、附近掉落物）。
 * 动作结束调用 `diff(cp: StateCheckpoint): WorldDelta`，零重复代码产出唯一标准 `WorldDelta`。
+* 现有 `packages/execution/src/contract/engine.ts:16-17` 的两个模块级 `let`（`changeCursor`、`changeBaselineReady`）必须迁入该实例，遵守 §1.1-7。
 
 
 5. **`ObservationProjector`（观测中间抽象层）**：
 * 负责将 `WorldStore` 的原始表面壳投影为三档 LOD 视图 + 伴随式 HUD：
-* **`buildHud(alerts): AmbientHud`**：每次工具返回强制附带，严格控制在 ~100 tokens 内（`threats` 仅限 12 格内敌对/投射物/紧邻危险块，`dropsNear` 仅限 8 格内）。
+* **`buildHud(alerts): AmbientHud`**：每次工具返回强制附带，严格控制在 `maxChars` 默认 600 字符内（`threats` 仅限 12 格内敌对/投射物/紧邻危险块，`dropsNear` 仅限 8 格内），超出按该优先级裁剪并标 `omitted`。
 * **`projectLook(params: LookParams)`**：
-* `detail = 'brief'`（默认 `radius = 32`）：按 8 罗盘扇区 + `up/down` 聚合地貌高度差、主地表方块、流体/洞口、重要资源（矿/树/功能块/生物）计数，~150–250 tokens。
+* `detail = 'brief'`（默认 `radius = 32`）：按 8 罗盘扇区 + `up/down` 聚合地貌高度差、主地表方块、流体/洞口、重要资源（矿/树/功能块/生物）计数，`maxChars` 默认 1200。
 * `detail = 'standard'`（**默认档位**，默认 `radius = 20`）：
 * **背景显著性折叠**：将出现频次最高且非任务焦点的普通地形块（如 `stone`, `dirt`, `grass_block`, `deepslate`, `netherrack`）折叠为 1 行 `backgroundSummary`，绝不逐块输出。
 * **语义对象聚合**：对其余暴露块做连通分量聚合（按 `focus` 权重排序，如 `mining` 优先 `#ores`+岩浆+洞穴，`farming` 优先耕地/作物/水源，`building` 优先人造块/容器，`combat` 优先实体/掩体）。
 * 每个对象附带便宜 Affordance：`{ handle, label, anchor, size, dir, edgeDist, bbox, touchable, losHint, needTool, haveTool, stateSummary?, hazardsAdjacent? }`，其中 `anchor` 是该对象最近的暴露格、`bbox` 是精确包围盒，二者直接可作几何施工的锚点。
-* 受 `maxTokens`（默认 800）硬预算控制，超出自动截断低显著性尾部并标 `omittedCount`。
+* 受 `maxChars`（默认 3200）硬预算控制，超出自动截断低显著性尾部并标 `omittedCount`。
 
 
 * `detail = 'voxel'`（默认 `radius = 5, height = 3`）：裁剪 3D 字符层切片（`.` 空气、`#` 埋藏实心、`@` 自己、字母按 `legend` 映射、水/岩浆标出流向或 `level`），另附一张**稀疏 `stateOverrides` 表**（只列具有非默认属性的关键格，如楼梯朝向、半砖上下、门开关、作物 `age`）。
@@ -559,6 +570,17 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 2. **`obs.look(detail="standard")`**：每个聚合对象的 `anchor`（最近暴露格）与 `bbox: [min, max]` 本身就是精确坐标（如一堵墙的 `bbox.min` 直接当左下角锚点）。
 3. **`obs.look(detail="voxel")`**：带 `origin` 与逐层字符格，任意格坐标即 `origin + [dx, dy, dz]`。
 4. **相对自身派生**：用 `{ query: { kind: 'self', field: 'feet_pos' } }` + `basis(self.facing)` 推出"我正前方 2 格的地面"作为锚点，连 `obs.look` 都不用多调一次。
+
+`basis(facing)` 的冻结表（`+X` 东、`+Y` 上、`+Z` 南，`right = fwd × up`，`up = (0,1,0)` 恒定）：
+
+| facing | yaw | fwd | right |
+| --- | --- | --- | --- |
+| `north` | 180 | `(0,0,-1)` | `(1,0,0)` |
+| `east` | 270 | `(1,0,0)` | `(0,0,1)` |
+| `south` | 0 | `(0,0,1)` | `(-1,0,0)` |
+| `west` | 90 | `(-1,0,0)` | `(0,0,-1)` |
+
+四个对角方向取相邻两轴的归一化和，`right` 按同一叉乘推导。
 
 ---
 
@@ -649,8 +671,7 @@ export class ProgressWatchdog {
 | `body.hand.use_entity` | `{ entityId: number, hand?: Hand, sneak?: boolean }` | 右键实体（喂食、剪毛、挤奶、骑乘、开交易） |
 | `body.hand.attack` | `{ entityId: number }` | 单次挥击（先 `aim` 到实体中心） |
 | `body.hand.hold` | `{ hand?: Hand, ticks?: number, until?: Expr }` | 按住使用（吃/喝/拉弓/举盾），`until` 满足或 `ticks` 到即松手 |
-| `body.window.click` | `{ menuSlot: number, mode: ClickMode, hotbar?: number }` | 原版协议单次槽位点击，服务端权威校验槽位/光标变化 |
-| `body.window.drag` | `{ mode: 'even' | 'one', menuSlots: number[] }` | 原版拖拽分堆 |
+| `body.window.click` | `{ menuSlot: number, mode: ClickMode, hotbar?: number }` | 原版协议单次槽位点击（7 种原生模式）；普通槽位等 1 tick，结果槽等更新或超时；权威校验读服务端窗口事件 |
 | `body.window.button` | `{ buttonId: number }` | 点击窗口按钮（附魔/切石/织布） |
 | `body.window.rename` | `{ text: string }` | 铁砧重命名 |
 | `body.window.trade` | `{ index: number }` | 选择村民交易项 |
@@ -723,12 +744,13 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 2. **`act.inv.equip`** `{ item: string | TagSelector, dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet', bestForBlock?: string, report = 'detail' }`
 * 读 `WorldStore.inventory`（支持选最佳挖掘工具，自动跳过耐久为 1 的工具若可选）。
-* 若在快捷栏 `0..8` 且 `dest === 'hand'`，直接 `body.hand.select(slot)`（0 延迟）；否则通过 `body.window.click(..., 'swap_hotbar')` / `'swap_offhand'` / `'shift_left'` 完成。权威断言 `obs.self.held`。
+* 若在快捷栏 `0..8` 且 `dest === 'hand'`，直接 `body.hand.select(slot)`（0 延迟）；否则通过 `body.window.click(..., 'swap_hotbar')` / `'shift_left'` 完成。`dest === 'offhand'` 在窗口 0 用标准三步左键：拿起源格 → 点 `menuSlot=45` → 若光标仍有换下的旧物就点回源格。权威断言 `obs.self.held`。
 
 3. **`act.inv.distribute`** `{ item: string, layout: Array<{ slot: number; count: number }>, clearOthers?: boolean, report = 'detail' }`
 * **精准解决 36 格任意指定组合分配**。
 * 参数 `slot` 为玩家逻辑格 `0..35`（内部确定性映射为窗口 0 的 `menuSlot`：`slot < 9 ? 36 + slot : slot`）。
-* 阶段：校验总数充足 → 确保 `windowId === 0`（若开着别的窗口先 `body.window.close`）→ 在 `try/finally` 内：先处理当前已超过目标数的格（拿起多余），再遍历欠缺格（优先利用 `body.window.drag('even' | 'one', ...)` 批量优化，剩余尾数用 `body.window.click('left')` 整放与 `body.window.click('right')` 单放）→ `finally` 保证光标剩余物品安全放回空位 → 逐格权威断言所有目标格 `{ item, count }` 精确匹配。
+* 阶段：校验总数充足 → 确保 `windowId === 0`（若开着别的窗口先 `body.window.close`）→ 在 `try/finally` 内：先处理当前已超过目标数的格（拿起多余），再遍历欠缺格（`body.window.click('left')` 整组放入、`body.window.click('right')` 每次 1 件；不提供 drag，见 §3.3）→ `finally` 保证光标剩余物品安全放回空位 → 逐格权威断言所有目标格 `{ item, count }` 精确匹配。
+* 点击预算：以 Phase 3 验收的 64 块石头为例，最坏 1 次拿起 + 64 次右键 = 65 次点击；普通槽位不等回包、按 1 tick 节流，约 3 秒。一般情形随目标件数线性增长。
 
 4. **`act.block.mine`** `{ target, autoApproach = true, allowModifyApproach = false, breakThrough = false, equipBest = true, report = 'detail' }`
 * 解析目标并权威确认非空气 → 若距离 > 4.5 且 `autoApproach` 则调 `act.nav.goto(range: 3.5)` → `act.inv.equip({ bestForBlock })` → 调服务端 `/raycast` 检查 LOS：
@@ -1010,7 +1032,7 @@ steps:
 | **`obs`** | 观测层 | `obs.<verb>` | 不占锁 | 服务端只读 Mod 投影（零副作用，多档 LOD） |
 | **`watch`** | L1 异步层 | `watch.<verb>` | 不占锁 | 后台异步世界监视器（仅 `watch.await` 挂起等待） |
 | **`body`** | **L1 具身层** | `body.<channel>.<verb>` | 独占 | **严格 3 段，1:1 映射 `BodyPort**`；单步原语、无隐式寻路、无黑盒策略 |
-| **`act`** | **L2 标准层** | `act.<domain>.<verb>` | 独占 | **严格 3 段**；TS 白盒一键动作，统一支持 `report: detail | compact`（失败自动升 `detail`） |
+| **`act`** | **L2 标准层** | `act.<domain>.<verb>` | 独占 | **严格 3 段**；TS 白盒一键动作，统一支持 `report: detail/compact`（失败自动升 `detail`） |
 | **`flow`** | **L3 引擎层** | `flow.<verb>` | 按需 | Flow IR 解释、静态校验，以及 L3 动作库生命周期管理 |
 | **`lib`** | **L3 动作库** | `lib.<scope>.<name>` | 独占 | **仅存放已激活的可调用 L3 动作**（`lib.std.*` 内置模范库 / `lib.agent.*` 自建库），支持 `report` |
 | **`skill`** | 文本层 | `skill.<verb>` | 不占锁 | 纯文本方法论/踩坑笔记（不可执行） |
@@ -1024,10 +1046,10 @@ steps:
 | `obs.*` | `obs.look` / `obs.inventory` / `obs.inspect` / `obs.raycast` / `obs.recipes` / `obs.memory` | 观测中间层（带默认值与多档 LOD） |
 | `body.motion.*` | `body.motion.aim` / `body.motion.steer` / `body.motion.walk` / `body.motion.track` / `body.motion.stop` | L1 运动与视角 |
 | `body.hand.*` | `body.hand.select` / `body.hand.mine` / `body.hand.use_block` / `body.hand.use_entity` / `body.hand.attack` / `body.hand.hold` | L1 手部微操 |
-| `body.window.*` | `body.window.click` / `body.window.drag` / `body.window.button` / `body.window.rename` / `body.window.trade` / `body.window.close` | L1 协议级槽位微操 |
+| `body.window.*` | `body.window.click` / `body.window.button` / `body.window.rename` / `body.window.trade` / `body.window.close` | L1 协议级槽位微操 |
 | `watch.*` | `watch.add` / `watch.remove` / `watch.list` / `watch.await` | 异步世界监视器 |
 | `body.session.*` | `body.session.join` / `body.session.leave` / `body.session.respawn` / `body.session.chat` / `body.session.command` | 身体生命周期与元操作 |
-| `act.nav.*` / `act.block.*` / `act.inv.*` / `act.work.*` / `act.farm.*` | `act.nav.goto`、`act.block.mine`、`act.block.place`、`act.inv.equip`、`act.inv.distribute`、`act.inv.collect`、`act.inv.transfer`、`act.work.craft`、`act.work.smelt_load`、`act.work.smelt_take`、`act.work.enchant`、`act.work.anvil`、`act.work.trade`、`act.farm.till`、`act.farm.plant`、`act.farm.harvest` | **L2 白盒直觉标准库**（LLM 日常主力，统一 `report: detail | compact`） |
+| `act.nav.*` / `act.block.*` / `act.inv.*` / `act.work.*` / `act.farm.*` | `act.nav.goto`、`act.block.mine`、`act.block.place`、`act.inv.equip`、`act.inv.distribute`、`act.inv.collect`、`act.inv.transfer`、`act.work.craft`、`act.work.smelt_load`、`act.work.smelt_take`、`act.work.enchant`、`act.work.anvil`、`act.work.trade`、`act.farm.till`、`act.farm.plant`、`act.farm.harvest` | **L2 白盒直觉标准库**（LLM 日常主力，统一 `report: detail/compact`） |
 | `flow.*` | `flow.run`、`flow.validate`、`flow.define`、`flow.list`、`flow.inspect`、`flow.test`、`flow.promote`、`flow.rollback`、`flow.retire` | L3 编排、校验与动作库生命周期 |
 | `lib.*` / `skill.*` | `lib.std.blueprint3d`、`lib.std.mine_cluster`、`lib.std.staircase_down`、`lib.std.farm_cycle`、`lib.std.wood_strip`、`lib.std.smelt_pipeline`、`lib.std.parkour_jump`、`lib.std.combat_melee`、`lib.agent.<name>`、`skill.write` / `skill.list` / `skill.read` | 已激活 L3 动作与文本技能 |
 | *(动态注册)* | 所有 `active` 状态的 L3 动作（如 `lib.std.blueprint3d`、`lib.std.mine_cluster` 及 Agent 自建 `lib.agent.*`） | 与内置工具同级调用，变更时发 `tools/list_changed` |
@@ -1099,12 +1121,13 @@ export class ResidentRuntime {
 
 1. **Phase 1 — 契约与服务端 Mod 升级**
 * 实现 `@mc-agent/schema` 与 `@mc-agent/foundation`，含补齐后的 `Expr` 算子（`%`、`basis`、`vec_scale`、`grid2d_expand`）与 `QuerySpec` 查询（`crosshair`、`entities`、`block_prop` 及扩充的 `self` 字段）。
-* 升级 `mods/mcagent/server`：补齐 `BlockState`、物品/实体/已开窗口元数据、`/raycast`、`/recipes`、`LevelChunkSetBlockMixin` + `/stream` SSE，修复 `BlockItemPlaceMixin` 并发隐患。
+* 升级 `mods/mcagent/src/main`：补齐 `BlockState`、物品/实体/已开窗口元数据、`/raycast`、`/recipes`、`LevelChunkSetBlockMixin` + `/stream` SSE，修复 `BlockItemPlaceMixin` 并发隐患；`EventLog` 加 `dimension` 与同 tick 合并；每 tick 对比 `inventory`/`containerMenu` 产出 `inventory_changed`/`window_changed`；熔炉 `ContainerData` accessor；`/raycast` 用 `ClipContext`。
+* 同步迁移存量资产：`.mc-agent/actions.json`（2 个动作引用旧原子名）、`prompts/mc-agent-system.md`（旧工具名）、`tests/semantics/client-mod-adapter.test.ts` 与两个契约测试。
 * 验收：单测验证 SSE 实时推送熔炉 `lit: true -> false` 与半砖 `BlockState`。
 
 2. **Phase 2 — 世界引擎、内核与双薄驱动**
 * 实现 `@mc-agent/world`（活 `SurfaceShell`、`StateDiffEngine`、`ObservationProjector`）与 `@mc-agent/kernel`（`BodyLease`、`GuardEngine`、`IdleReflex`、`ProgressWatchdog`、`WatcherManager`、L1 原语）。
-* 重写精简 `MineflayerBodyAdapter` 与 `mods/mcagent/client`（TCP JSON-Lines + 删光 `ProductionTasks`/`ClientReads`）。
+* 重写精简 `MineflayerBodyAdapter` 与 `mods/mcagent/src/client`（TCP JSON-Lines + 删光 `ProductionTasks`/`ClientReads`）。
 * 验收：运行 `tests/conformance/` 全部 5 组一致性用例，**双后端全绿**（特别是禁穿墙、1-tick 抢占（含 `body.motion.track` 被 `body.motion.stop()` 打断）、精准半砖与精准槽位点击）。
 
 3. **Phase 3 — L2 白盒标准库与 L3 Flow IR**

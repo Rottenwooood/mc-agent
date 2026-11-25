@@ -8,11 +8,11 @@
 
 架构本身可落地：分层方向（schema → world → kernel → stdlib/flow → mcp）与仓库现有分层同构，只差重命名与补齐；Flow IR、证据判定、三值逻辑、动作库门禁这些核心设计在仓库里已有可用实现，不是从零发明。
 
-95 条逐项判定：**成立 73、需修正 20、不可行 2**。两条不可行都落在接口实现细节上，不推翻分层，但必须改规范的写法：
+95 条逐项判定：**成立 72、需修正 21、不可行 2**（第二轮核对后，§1.1-7 由成立改为需修正）。两条不可行都落在接口实现细节上，不推翻分层，但必须改规范的写法：
 
 - 不可行 2 项：`body.window.drag` / `double_click` / `swap_offhand` 走 `bot.clickWindow` 公开 API（`prismarine-windows` 断言拒绝且两处方法未实现）；`window.click` 无条件"等待服务端槽位同步确认"（部分点击服务端不回应）。
 - 需修正里最重的一条是设计冲突：`ActionResult` 丢掉 `evidence`/`attribution`，而仓库的判断依据与测试都建立在这两项上。
-- 其余 19 条集中在服务端事件维度、SSE 背压、熔炉窗口字段、`/raycast` 签名、`basis()` 约定、10Hz 与 `<100ms` 的口径、目录树与现布局不符。
+- 其余 20 条集中在服务端事件维度、SSE 背压、熔炉窗口字段、`/raycast` 签名、`basis()` 约定、10Hz 与 `<100ms` 的口径、目录树与现布局不符。
 
 §3 把这些收敛成 11 条可直接改的句子（S1–S11），§4 给出 2 条不可行的替代表达，§5 列出 5 条不阻塞但会影响验收的性能风险。
 
@@ -53,7 +53,7 @@
 | §1.1-4 唯一 IR、L1/L2 各一份 | 成立 | 已有 proto-IR：`packages/contracts/src/method.ts:30-93`；`packages/tasks/src/executor.ts` 是唯一的执行器。 |
 | §1.1-5 不时停语义 | 需修正 | 机制可建（常驻定时器已存在，`context.ts:37-76`），但"GuardEngine 实时抢占"当前无 AbortSignal 通道，见 §6 行。 |
 | §1.1-6 三值逻辑、双轴、`pass ⇒ changed` | 成立 | `packages/contracts/src/predicate.ts:7-28`、`packages/contracts/src/result.ts:5-28`；`no_op` 已用于同态目标（`actions/blocks.ts:99-101`）。 |
-| §1.1-7 零模块级可变状态 | 成立 | TS 侧状态都挂在 `AppContext`（`apps/agent/src/context.ts:17-28,78-101`）；`World` 的缓存是实例字段（`packages/world/src/index.ts:28-32`）。 |
+| §1.1-7 零模块级可变状态 | 需修正 | 大部分状态挂在 `AppContext`（`apps/agent/src/context.ts:17-28,78-101`），但 `packages/execution/src/contract/engine.ts:16-17` 有两个文件级可变变量 `let changeCursor` / `let changeBaselineReady`——`changeCursor` 正是本不变量点名要挂到实例上的游标。 |
 | §1.3 目录树（`mods/mcagent/server`、`packages/schema` 等） | 需修正 | 实际是 `src/main` + `src/client` 单工程（`build.gradle:8-20`）、`packages/{contracts,execution,tasks,interfaces/mcp,adapters/telemetry}`。改名可行，但 `@mc-agent/contracts` 被 75 个文件引用，属机械迁移，规范应写成"目标名 + 迁移面"。 |
 
 ### 2.2 §2 服务端只读 Mod
@@ -85,7 +85,7 @@
 | §3.2 `InvSlot 0..40` 与 `MenuSlot` 换算表 | 成立（逐项核对无误） | 窗口 0：`RESULT_SLOT=0`、`CRAFT 1..4`、`ARMOR 5..8`、`INV 9..35`、`USE_ROW 36..44`、`SHIELD=45`（javap `InventoryMenu`）；mineflayer 侧 `slots=46, inventoryStart=9, end=44, hotbarStart=36`（`prismarine-windows/index.js:45`、`lib/Window.js:5-18`）；护甲 `head:5,torso:6,legs:7,feet:8`、副手 45（mineflayer `simple_inventory.js:11-20`）。规范给的方向（feet→8…head→5）与之相符。 |
 | §3.2 "`window.slots` 索引即 menuSlot" | 成立 | 同上；`getChangedSlots`/`acceptClick` 直接用同一索引（`mineflayer/lib/plugins/inventory.js:581-620`）。 |
 | §3.3 `BodyPort` 四通道 | 成立 | 现 `ControlPort` 是 30+ 平铺方法（`contracts/src/ports.ts:122-178`），改四通道是纯重构。 |
-| §3.3 `windowClick` 八种 `ClickMode` | 不可行（原文） | `prismarine-windows` 的 `acceptClick` 断言 `mouseButton <= 8`（`lib/Window.js:25-32`），`swap_offhand` 需要的 button 40 被拒；`dragClick`/`doubleClick` 直接 `assert.ok(false,'unimplemented')`（`lib/Window.js:199-207`）。可行路径是绕开 `bot.clickWindow`，手写 `window_click` 帧（自己维护 `stateId`/`changedSlots`）。规范必须写明这一点。 |
+| §3.3 `windowClick` 的 `ClickMode` | 不可行（原文，已按反馈改为 7 种） | `prismarine-windows` 的 `acceptClick` 断言 `mouseButton <= 8`（`lib/Window.js:25-32`），`swap_offhand` 需要的 button 40 被拒；`dragClick`/`doubleClick` 直接 `assert.ok(false,'unimplemented')`（`lib/Window.js:199-207`）。可行路径是绕开 `bot.clickWindow`，手写 `window_click` 帧（自己维护 `stateId`/`changedSlots`）。规范必须写明这一点。 |
 | §3.3 `window.click` "等待服务端槽位同步确认" | 不可行（原文） | mineflayer 的 `clickWindow` 只在 inventory 的 0–4、crafting 的 0–9、merchant 的结果槽才等更新（`lib/plugins/inventory.js:476-509`），其它窗口点完即返回；且"无状态变化"的点击服务端不会回任何包，无条件等待必然超时。规范应改为"按预测槽位等待更新，或 N tick 超时视为无变化"。 |
 | §3.4 `ActionResult` / `WorldDelta` | 需修正（设计冲突） | 现有返回值带 `effects/evidence/attribution/resources/timing`（`execution/src/result.ts:1-50`、`contracts/src/result.ts:1-106`），仓库定位就是 "evidence-judged actions"（`package.json:5`）。规范的新形状只有 `delta`，无法表达 `ambiguous`/`controlOnly` 的因果。建议：保留 `evidence`/`attribution`，把 `delta` 作为附加字段。 |
 | §3.4 `ControlStatus` 五种 | 需修正 | 现有声明有第六种 `'uncertain'`（`contracts/src/result.ts:12-19`），全仓未产出，删除无害；但规范应显式说明"删除 `uncertain`"。 |
@@ -146,12 +146,12 @@
 | §7.1 `GlassBoxRunner` + `formatReport` | 成立 | 现 `run_method` 已有 budget/deadline/validate（`interfaces/mcp/src/tools.ts:106-160`），`report` 是薄层。 |
 | §7.2-1 `act.nav.goto`（纯步行→TS 层 A*） | 成立 | A* 已有两份参考实现（`mods/.../Nav.java` 有界 A*；mineflayer pathfinder 可做纯步行预检）；前提是 `SurfaceShell` 变成可读（§2.5）。 |
 | §7.2-2 `act.inv.equip` | 成立 | 快捷栏切换已有（`controlPort.ts:448-462`）；护甲槽 5..8 映射已验证。 |
-| §7.2-3 `act.inv.distribute` 36 格精确分配 | 需修正 | 依赖 §2.3 的点击确认语义改写；`window.drag` 在 mineflayer 端不可用（`Window.js:199-202`），"优先 drag"会直接抛错，必须改成"drag 可选、默认用 click"。按每次点击一个 RTT 估算，36 格非均匀分配约需 150–400 次点击，实机 10–40s。 |
+| §7.2-3 `act.inv.distribute` 36 格精确分配 | 需修正 | 依赖 §2.3 的点击确认语义改写；`window.drag` 在 mineflayer 端不可用（`Window.js:199-202`），规范已删除 drag，改为 `left` 整组 + `right` 单件。以 64 件上限计最坏 65 次点击、按 1 tick 节流约 3 秒（原先写的 150–400 次 / 10–40s 作废）。 |
 | §7.2-4 `act.block.mine` | 成立 | `/raycast` + `equip` + 单块 dig 的组合；`breakThrough` 需要拆成"先挖挡路块"的循环。 |
 | §7.2-5 `act.block.place` | 成立 | `_genericPlace` 的 `half`/`delta` 足以精确控制半砖与朝向；避让自身碰撞箱需要一次 `motion.steer`。 |
 | §7.2-6 `act.work.craft`（TS 按槽位协议） | 成立 | `clickWindow` 对 crafting/inventory 有明确的等更新路径（`inventory.js:481-488`），正是规范要的"等服务端确认"；大批量 shift 取输出可行。 |
 | §7.2-7 `act.work.smelt_load`/`smelt_take` 完全异步 | 成立 | 依赖 Watcher + `lit` 属性；`smelt` 现状是同步轮询 60s（`containers.ts:82-130`、`controlPort.ts:644-676`），可删。 |
-| §7.2-8 `act.inv.transfer/collect/farm/enchant/anvil/trade` | 成立（`anvil` 改名需 raw 帧） | `select_trade` 有现成帧（`mineflayer/lib/plugins/villager.js:18`）；mineflayer 无 `rename_item` 封装（`grep` 为空），需手写 `bot._client.write('rename_item', {itemName})`，客户端侧对应 `ServerboundRenameItemPacket`。 |
+| §7.2-8 `act.work.transfer/collect/farm/enchant/anvil/trade` | 成立 | `select_trade` 有现成帧（`mineflayer/lib/plugins/villager.js:18`）；铁砧改名的包是 `name_item`、字段 `name`（1.20.1 继承 `data/pc/1.20/protocol.json`），mineflayer 的 `anvil.js:27` 已按这个写法发送，适配器照抄即可；客户端侧对应 `ServerboundRenameItemPacket`。 |
 | §7.2 "全部升级为可权威验证的 state_effect" | 成立 | 服务端可读 `enchantments/damage/custom_name`，`ItemStack` 元数据齐全。 |
 
 ### 2.8 §8 L3 与知识库
@@ -194,20 +194,20 @@
 | S2 | §2.2 `/stream` | 承诺 `inventory_changed`/`window_changed`，但 §2.1 没有产出机制 | 增加"每 tick 对 `containerMenu` 与背包做槽位 diff"的条目 |
 | S3 | §2.1-4 | 熔炉四个字段是私有 `ContainerData`，不是公开字段 | 明确需要一个 accessor mixin |
 | S4 | §2.2 `/raycast` | `ServerLevel.clip(Block.OUTLINE, Fluid.NONE)` 不存在 | 改为 `new ClipContext(...)` + `level.clip(ctx)` |
-| S5 | §3.3 `ClickMode`、§4.3-3 | `swap_offhand`(button 40)、`drag`(mode 5)、`double_click`(mode 6) 会被 `prismarine-windows` 拒绝或未实现 | 明确这三项在 mineflayer 端走 raw `window_click`（或两段左键等价实现） |
+| S5 | §3.3 `ClickMode`、§4.3-3 | `swap_offhand`(button 40)、`drag`(mode 5)、`double_click`(mode 6) 会被 `prismarine-windows` 拒绝或未实现 | 直接从 `ClickMode` 与 `BodyPort.window` 删掉这三项，只留 7 种原生模式；副手装备用三次左键；铁砧改名用 `name_item`/`name` |
 | S6 | §3.3 `windowClick` | "等待服务端槽位同步确认"对无状态变化的点击不可能 | 改为"等预测槽位更新，超时 N tick 视为已接受" |
 | S7 | §6.1 | `<100ms` 与 10Hz SSE 矛盾 | 改为 ≤150ms，或把 `self_tick` 提到 20Hz |
 | S8 | §5.2、§8.2 | `basis(facing)` 与 8 方向、右手系的对应关系未定义 | 写死 yaw→fwd 表与 `right = fwd × up` |
 | S9 | §5.1 HUD | "~100 tokens" 不可测 | 改为字符预算 + `omitted` 标记 |
-| S10 | §1.3、§2 | 目录树与现工程布局不符（`src/main`/`src/client`，`packages/contracts` 等） | 写作"目标名 + 迁移映射"，并说明 75 个文件的引用面 |
+| S10 | §1.3、§2 | 正文写 `mods/mcagent/server`，实际是 `src/main`；TS 包名与现目录不同 | Mod 目录**不能**改（`splitEnvironmentSourceSets()` 固定 `src/main`/`src/client`）；TS 包名可沿用现有目录只做内部重写，正文的目标名仅作指代 |
 | S11 | §3.4 | `ActionResult` 丢 `evidence`/`attribution` | 保留这两项，`delta` 作为附加字段 |
 
 ## 4. 不可行项（按原文无法实现）
 
 | 编号 | 条目 | 硬原因 | 可行替代 |
 | --- | --- | --- | --- |
-| X1 | `body.window.click(..,'swap_offhand')`、`body.window.click(..,'double_click')`、`body.window.drag(..)` 通过 `bot.clickWindow` | `prismarine-windows` `acceptClick` 断言 `mouseButton<=8`（`lib/Window.js:25-32`）；`dragClick`/`doubleClick` 是 `assert.ok(false,'unimplemented')`（`:199-207`） | 手写 `window_click` 帧；`swap_offhand` 亦可用"左键取→左键放副手槽 45→左键回位"等价实现 |
-| X2 | `window.click` 无条件等待"服务端槽位同步确认" | 无状态变化的点击服务端不回包；mineflayer 只为 3 类窗口的结果槽等更新（`inventory.js:476-509`） | 预测槽位 + 超时；确认判据改为"槽位 diff 或超时" |
+| X1 | `body.window.click(..,'swap_offhand')`、`body.window.click(..,'double_click')`、`body.window.drag(..)` 通过 `bot.clickWindow` | `prismarine-windows` `acceptClick` 断言 `mouseButton<=8`（`lib/Window.js:25-32`）；`dragClick`/`doubleClick` 是 `assert.ok(false,'unimplemented')`（`:199-207`） | 已采纳：从 `ClickMode` 与 `BodyPort.window` 删除这三项，只留 7 种原生模式；副手装备用三次左键 |
+| X2 | `window.click` 无条件等待"服务端槽位同步确认" | 1.17+ 服务端用客户端预测的 `changedSlots` 更新 `remoteSlots`，预测一致时不下发 `set_slot`/`window_items`（javap `AbstractContainerMenu.remoteSlots/synchronizeSlotToRemote`）；mineflayer 只为 3 类窗口的结果槽等更新（`inventory.js:476-509`） | 普通槽位发包后最多等 1 tick；结果槽等更新或超时；权威确认一律读服务端 `window_changed`/`inventory_changed` |
 
 ## 5. 性能与规模风险（不构成阻塞，但会影响验收）
 
@@ -216,7 +216,7 @@
 | P1 | 48 格半径全量块变更 | `EventLog` 容量 4096（`ObserverMod.java:30`）；TNT/水流单 tick 可达数百至数千条 | 按 tick 合并同坐标取最终态；超阈值降级为"脏区块"标记 + 局部重扫 |
 | P2 | 65k 方块带 `props` 的 JSON | 估 8–25 MB/次，Node 解析 200–600ms；构建期在服务端线程 | `props` 默认关闭，只在 `block_ids`/`exposed_only` 时开；`max_items` 默认仍 1024 |
 | P3 | `SurfaceShell` 每事件一次 HTTP | 2s 内 100 条事件 = 100 次请求（`shell.ts:51-63`） | 事件携带 `before/after` 状态，内存内 patch；只对脏格请求 |
-| P4 | 槽位点击延迟 | 每次 `clickWindow` 一个 RTT；热键槽点击在挖掘后被额外延迟 500ms（`inventory.js:572-580`）；36 格分配 150–400 次点击 | `distribute` 先整体 shift、再用 `drag`（若已实现）/右键尾数；必要时接受 10–40s |
+| P4 | 槽位点击延迟 | 普通槽位不等回包，按 1 tick 节流；64 件上限 = 1 次拿起 + 64 次右键 = 65 次点击，约 3 秒。挖掘后的热键槽点击有一次性 500ms 等待（`inventory.js:572-580`） | `distribute` 用 `left` 整组、`right` 单件；不依赖 drag |
 | P5 | SSE 连接占用线程 | 固定 4 线程池（`HttpApi.java:68`） | 独立 executor + 单写线程 + 连接级队列 |
 
 ## 6. 存量资产迁移（规范未覆盖）
@@ -237,3 +237,21 @@
 3. `AbortSignal` 贯穿 `BodyPort` 与两个适配器——否则 §6.1 的实时抢占与 C2 只能退化成"动作结束后停机"，这正是现有实现的缺陷。
 
 按修正后的规范，Phase 2 的 conformance 可以在不改架构的前提下双端全绿；Phase 3 的 `inv.distribute` 需要接受"click 为主、drag 可选"的实现，并在验收里把时间上限写成可观测值而不是隐含假设。
+
+## 8. 第二轮核对（对外部反馈的验证）
+
+外部反馈指出的 4 处偏差逐条核对，结论与处理如下；规范已按核对结果修订，报告同步改判。
+
+| 项 | 反馈内容 | 核对结果 | 处理 |
+| --- | --- | --- | --- |
+| 1 | §1.1-7 漏检模块级全局变量 | **属实**。`packages/execution/src/contract/engine.ts:16-17` 有 `let changeCursor: EventCursor \| undefined` 与 `let changeBaselineReady`，其中 `changeCursor` 正是本不变量要求挂到实例上的游标 | 判定改为需修正；规范 §5.1 增加迁入 `StateDiffEngine` 的条目 |
+| 2 | P4 高估 `act.inv.distribute` 的点击数 | **属实**。以 64 件上限计，最坏 1 次拿起 + 64 次右键 = 65 次；普通槽位不等回包，按 1 tick 节流约 3 秒；`inventory.js:572-580` 的 500ms 只在挖掘后的热键槽点击出现 | 风险表改为 ≤65 次 / 约 3 秒；规范 §7.2-3 写入点击预算 |
+| 3 | 铁砧改名的包名与字段名 | **属实**。1.20.1 继承 `minecraft-data/data/pc/1.20/protocol.json`，包名 `name_item`、字段 `name`；mineflayer 的 `anvil.js:27` 已是 `bot._client.write('name_item', { name })` | 规范 §4.3 改为 `name_item` / `name`；本报告原写的 `rename_item` / `itemName` 作废 |
+| 4 | Mod 目录不可改名 | **属实**。`splitEnvironmentSourceSets()` 固定 `src/main` / `src/client`，规范正文原写的 `mods/mcagent/server` 是错的 | 规范全文改回 `src/main` / `src/client`；TS 包名标注为可沿用现有目录 |
+
+反馈自身另有两处小偏差，按更准确的一侧写入规范：
+
+- 拒绝 `button 40` 的断言在 `prismarine-windows` 的 `acceptClick`（`lib/Window.js:25-32`），不存在 `acceptSwapClick` 这个方法。
+- 删除 `drag` / `double_click` / `swap_offhand` 后剩 **7** 种 `ClickMode`（`left/right/shift_left/shift_right/swap_hotbar/drop_one/drop_stack`），不是 6 种；规范按 7 种写。
+
+本报告 §2 中标为需修正的条目与 §3 的 S1–S11，均已在 `docs/mc-agent-v2-spec.md` 的对应章节落地；报告保留原判定与证据，作为核对记录，不再代表规范当前文本。
