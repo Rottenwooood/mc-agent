@@ -4,10 +4,10 @@ import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Bounded, read-only ring of committed world events, with per-tick coalescing.
@@ -27,13 +27,6 @@ public final class EventLog {
     private final int capacity;
     private final ArrayDeque<BlockChange> buf = new ArrayDeque<>();
     private final Map<String, Pending> pending = new LinkedHashMap<>();
-    /**
-     * Start-of-tick state for every changed cell (near a player or not). A same-tick batch
-     * (explosion, fill, multi-block break) must be classified against the world before the
-     * batch; otherwise a neighbour that already turned to air would make a buried cell look
-     * surface and leak its old spec.
-     */
-    private final Map<String, BlockState> startStates = new HashMap<>();
     private long seq = 0L;
     /**
      * Wall-clock seeded so a fresh JVM never reuses an epoch a client is still holding:
@@ -49,17 +42,6 @@ public final class EventLog {
         this.capacity = Math.max(1, capacity);
     }
 
-    @FunctionalInterface
-    public interface BlockStateLookup {
-        /** null means "unknown / not loaded"; never forces a chunk load. */
-        BlockState get(String dimension, int x, int y, int z);
-    }
-
-    @FunctionalInterface
-    public interface ChangeFilter {
-        boolean keep(BlockChange change, BlockStateLookup startOfTick);
-    }
-
     /** Starts a new epoch (server start): clears retained and pending events, resets seq. */
     public synchronized long bumpEpoch() {
         epoch = Math.max(epoch + 1L, System.currentTimeMillis());
@@ -68,7 +50,6 @@ public final class EventLog {
         latestBlockSeq = 0L;
         buf.clear();
         pending.clear();
-        startStates.clear();
         return epoch;
     }
 
@@ -114,36 +95,20 @@ public final class EventLog {
         pending.put(key, new Pending(tick, dimension, x, y, z, prev.before(), after, mergedActor));
     }
 
-    /** Records the pre-change state of a cell for the current tick (first write wins). */
-    public synchronized void noteStart(String dimension, int x, int y, int z, BlockState before) {
-        startStates.putIfAbsent(dimension + '|' + x + ',' + y + ',' + z, before);
-    }
-
     /**
      * Commits every pending change in insertion order, assigning seq numbers only to the
-     * changes {@code keep} accepts. The filter sees a start-of-tick neighbour lookup, so
-     * visibility is judged before and after a same-tick batch, never on the post-batch
-     * neighbourhood of a cell that was buried when it changed.
+     * changes {@code keep} accepts. Observability is judged on the final state of the tick,
+     * so a transiently exposed cell in a multi-block fill never reaches the history.
      */
-    public synchronized List<BlockChange> flush(BlockStateLookup current, ChangeFilter keep) {
+    public synchronized List<BlockChange> flush(Predicate<BlockChange> keep) {
         if (pending.isEmpty()) {
-            startStates.clear();
             return List.of();
         }
         List<BlockChange> out = new ArrayList<>(pending.size());
         for (Pending p : pending.values()) {
             BlockChange candidate = new BlockChange(0L, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
                     p.before(), p.after(), p.actor());
-            BlockStateLookup start = (dimension, x, y, z) -> {
-                String key = dimension + '|' + x + ',' + y + ',' + z;
-                Pending q = pending.get(key);
-                if (q != null) {
-                    return q.before();
-                }
-                BlockState noted = startStates.get(key);
-                return noted != null ? noted : current.get(dimension, x, y, z);
-            };
-            if (!keep.keep(candidate, start)) {
+            if (!keep.test(candidate)) {
                 continue;
             }
             long n = nextSeq();
@@ -157,7 +122,6 @@ public final class EventLog {
             out.add(e);
         }
         pending.clear();
-        startStates.clear();
         return out;
     }
 

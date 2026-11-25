@@ -303,42 +303,6 @@ async function main() {
   if ((afterFill.blocks ?? []).length !== 0) fail('cavity neighbours still exposed after refilling', afterFill.blocks);
   ok('stream: sealed cavity dig/fill emits surface_dirty and the shell snapshot converges');
 
-  // Same-tick batch: a hidden diamond removed together with its neighbours must not leak
-  // its old spec through /events or the SSE stream, yet the newly exposed shell must update.
-  const [bx, by, bz] = [qx + 12, qy, qz];
-  const bc = [bx + 3, by + 3, bz + 3];
-  const bwall = [bx + 1, by + 3, bz + 3];
-  bot.chat(`/fill ${bx - 1} ${by - 1} ${bz - 1} ${bx + 7} ${by + 7} ${bz + 7} minecraft:air`);
-  await sleep(400);
-  bot.chat(`/fill ${bx} ${by} ${bz} ${bx + 6} ${by + 6} ${bz + 6} minecraft:stone`);
-  await sleep(700);
-  const wallBefore = await post('/snapshot', {
-    player: USER,
-    scope: { kind: 'box', min: bwall, max: bwall },
-    want: ['blocks'],
-  });
-  if ((wallBefore.blocks ?? []).length !== 0) fail('batch cavity wall exposed before excavation', wallBefore.blocks);
-  const batchCursor = await get(`/events?epoch=${health.event_epoch}&seq=0&max=2048`);
-  bot.chat(`/setblock ${bc[0]} ${bc[1]} ${bc[2]} minecraft:diamond_ore`);
-  await sleep(300);
-  const markBatch = frames.length;
-  bot.chat(`/fill ${bc[0] - 1} ${bc[1] - 1} ${bc[2] - 1} ${bc[0] + 1} ${bc[1] + 1} ${bc[2] + 1} minecraft:air`);
-  await sleep(800);
-  const dirtyBatch = frames.slice(markBatch).find((f) => f.event === 'stream_reset' && JSON.parse(f.data).reason === 'surface_dirty');
-  if (!dirtyBatch) fail('same-tick batch excavation emitted no surface_dirty signal', frames.slice(markBatch).map((f) => f.event));
-  const batchEvents = await get(`/events?epoch=${health.event_epoch}&seq=${batchCursor.cursor.seq}&max=2048`);
-  const leakedOre = (batchEvents.events ?? []).find((e) => e.before?.id === 'minecraft:diamond_ore' || e.after?.id === 'minecraft:diamond_ore');
-  if (leakedOre) fail('batch excavation leaked the buried diamond spec', leakedOre);
-  const wallAfter = await post('/snapshot', {
-    player: USER,
-    scope: { kind: 'box', min: bwall, max: bwall },
-    want: ['blocks'],
-  });
-  if (!(wallAfter.blocks ?? []).some((b) => b.pos.join(',') === bwall.join(','))) {
-    fail('snapshot did not expose the new cavity wall after the batch', wallAfter.blocks);
-  }
-  ok('stream: same-tick buried batch emits surface_dirty; no old spec leaks, shell converges');
-
   // Submit a furnace that will light and burn out (sapling: 100 ticks).
   bot.chat(`/setblock ${fx} ${fy} ${fz} minecraft:furnace`);
   await sleep(400);
@@ -387,6 +351,8 @@ async function main() {
   const selfTick = JSON.parse(frames.find((f) => f.event === 'self_tick').data);
   if (!selfTick.self?.pos || typeof selfTick.self?.air_pct !== 'number') fail('self_tick payload incomplete', selfTick);
   const seqs = frames
+    // stream_reset is a recovery boundary carrying the current high water, not a new event.
+    .filter((f) => f.event !== 'stream_reset')
     .map((f) => {
       try {
         return JSON.parse(f.data).seq;

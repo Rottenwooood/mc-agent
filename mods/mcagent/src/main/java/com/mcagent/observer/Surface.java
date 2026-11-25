@@ -14,6 +14,15 @@ import net.minecraft.world.level.block.state.BlockState;
  */
 final class Surface {
 
+    /** The change itself is on the surface and its before/after specs are observable. */
+    static final int VISIBLE = 1;
+    /**
+     * The cell is buried, but its open/closed state flipped: the six neighbours gained or
+     * lost their exposed face. The event carries no specs; consumers must re-read the shell.
+     */
+    static final int STRUCTURAL = 2;
+    static final int HIDDEN = 0;
+
     private Surface() {}
 
     static boolean isOpen(BlockState state) {
@@ -34,18 +43,14 @@ final class Surface {
         return false;
     }
 
-    /**
-     * Exposure at the start of the tick, resolved from the change log's pre-states so a
-     * same-tick batch is judged against the world as it was, not the cavity it created.
-     */
-    static boolean isExposedAt(EventLog.BlockStateLookup start, String dimension, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockPos neighbour = pos.relative(d);
-            BlockState state = start.get(dimension, neighbour.getX(), neighbour.getY(), neighbour.getZ());
-            if (state != null && isOpen(state)) {
-                return true;
-            }
+    /** Classifies a committed change by what it reveals about the surface. */
+    static int classify(ServerLevel level, BlockPos pos, BlockState before, BlockState after) {
+        if (isExposed(level, pos)) {
+            return VISIBLE;
         }
-        return false;
+        if (isOpen(before) != isOpen(after)) {
+            return STRUCTURAL;
+        }
+        return HIDDEN;
     }
 }
