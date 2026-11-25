@@ -1,0 +1,317 @@
+import type {
+  ActionResult,
+  AmbientHud,
+  CompoundActionResult,
+  Expr,
+  FlowBudget,
+  FlowProgram,
+  GuardSpec,
+  ParamSchema,
+  ReportMode,
+  Stmt,
+  StepTraceEntry,
+} from '@mc-agent/schema';
+import { evalExpr, evalTri, type GuardEngine } from '@mc-agent/kernel';
+import type { WorldStore } from '@mc-agent/world/v2';
+import { formatReport } from '@mc-agent/stdlib';
+import type { RawExecutionResult } from '@mc-agent/stdlib';
+import type { FlowActionInvoker, FlowActionResult } from './invoker.js';
+import { StaticValidator, FlowValidationError } from './validator.js';
+
+export const DEFAULT_FLOW_BUDGET: Required<FlowBudget> = Object.freeze({
+  maxSteps: 1000,
+  maxTicks: 6000,
+  maxWallMs: 180000,
+});
+
+interface ExecOutcome {
+  result?: FlowActionResult;
+  failed?: boolean;
+  reason?: string;
+}
+
+export interface FlowEvaluatorOptions {
+  store: WorldStore;
+  actions: FlowActionInvoker;
+  guards?: GuardEngine;
+  hud: AmbientHud;
+  budget?: FlowBudget;
+}
+
+export class FlowEvaluator {
+  private readonly flows = new Map<string, FlowProgram>();
+  private readonly validator: StaticValidator;
+  private readonly knownActions: Set<string>;
+  private readonly budget: Required<FlowBudget>;
+  private steps = 0;
+  private startTick = 0;
+  private startWall = 0;
+  private readonly trace: StepTraceEntry[] = [];
+  private hud: AmbientHud;
+  private cancelled = false;
+
+  constructor(private readonly opts: FlowEvaluatorOptions) {
+    this.knownActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
+    this.validator = new StaticValidator(this.knownActions);
+    this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
+    this.hud = opts.hud;
+  }
+
+  define(program: FlowProgram): void {
+    if (program.name) this.knownActions.add(program.name);
+    this.validator.validate(program);
+    if (program.name) this.flows.set(program.name, program);
+  }
+
+  list(): string[] {
+    return [...this.flows.keys()];
+  }
+
+  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
+    const prog = typeof program === 'string' ? this.flows.get(program) : program;
+    if (!prog) {
+      return this.failResult(typeof program === 'string' ? program : 'flow.run', 'precondition_failed', 'unknown flow');
+    }
+    try {
+      this.validator.validate(prog);
+    } catch (e) {
+      if (e instanceof FlowValidationError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', e.message);
+      throw e;
+    }
+    const argError = validateArgs(prog.params, params);
+    if (argError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', argError);
+    const vars = new Map<string, unknown>(Object.entries(defaults(prog.params, params)));
+    this.steps = 0;
+    this.startTick = this.opts.store.serverTick;
+    this.startWall = Date.now();
+    this.trace.length = 0;
+    this.cancelled = false;
+    try {
+      for (const [i, expr] of (prog.preconditions ?? []).entries()) {
+        const tri = evalTri(expr, { store: this.opts.store, vars });
+        if (tri !== true) {
+          return this.failResult(prog.name ?? 'flow.run', tri === undefined ? 'insufficient_evidence' : 'precondition_failed', `precondition ${i} failed`);
+        }
+      }
+      const outcome = await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
+      if (outcome.result) this.mergeHud(outcome.result);
+      if (outcome.failed || (outcome.result && !actionSucceeded(outcome.result))) {
+        const result = outcome.result;
+        return this.finish(prog.name ?? 'flow.run', result, report, outcome.reason);
+      }
+      for (const [i, expr] of (prog.postconditions ?? []).entries()) {
+        const tri = evalTri(expr, { store: this.opts.store, vars });
+        if (tri === true) continue;
+        return formatReport({
+          tool: prog.name ?? 'flow.run',
+          effectStatus: tri === undefined ? 'unobservable' : 'fail',
+          controlStatus: 'completed',
+          reason: tri === undefined ? 'insufficient_evidence' : 'effect_not_observed',
+          reasonDetail: `postcondition ${i} ${tri === undefined ? 'unknown' : 'failed'}`,
+          hud: this.hud,
+          trace: this.trace,
+        }, report) as CompoundActionResult;
+      }
+      return formatReport(this.raw(prog.name ?? 'flow.run', 'pass', 'completed', outcome.result?.data), report) as CompoundActionResult;
+    } catch (e) {
+      return this.failResult(prog.name ?? 'flow.run', 'backend_error', String((e as Error)?.message ?? e));
+    }
+  }
+
+  private async execSteps(stmts: Stmt[], vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
+    for (const stmt of stmts) {
+      if (this.cancelled) return { failed: true, reason: 'cancelled' };
+      this.steps += 1;
+      if (this.steps > this.budget.maxSteps) return { failed: true, reason: 'budget_exceeded' };
+      if (this.opts.store.serverTick - this.startTick > this.budget.maxTicks) return { failed: true, reason: 'budget_exceeded' };
+      if (Date.now() - this.startWall > this.budget.maxWallMs) return { failed: true, reason: 'budget_exceeded' };
+      const out = await this.execStmt(stmt, vars, tool);
+      if (out.failed || (out.result && !actionSucceeded(out.result))) return out;
+      if (out.result) this.mergeHud(out.result);
+    }
+    return {};
+  }
+
+  private async execStmt(stmt: Stmt, vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
+    switch (stmt.op) {
+      case 'let':
+        vars.set(stmt.name, evalExpr(stmt.value, { store: this.opts.store, vars }));
+        return {};
+      case 'seq':
+        return this.execSteps(stmt.steps, vars, tool);
+      case 'call': {
+        const args: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(stmt.args ?? {})) args[k] = evalExpr(v, { store: this.opts.store, vars });
+        const result = await this.opts.actions.invoke(stmt.action, args, { report: stmt.report });
+        this.trace.push({
+          phase: stmt.action, action: stmt.action,
+          status: result.effectStatus, control: result.controlStatus, ticks: 0,
+          ...(result.reason ? { detail: result.reason } : {}),
+        });
+        if (stmt.save) vars.set(stmt.save, result.data);
+        return { result, ...(actionSucceeded(result) ? {} : { failed: true, reason: result.reason }) };
+      }
+      case 'for_each': {
+        const source = evalExpr(stmt.source, { store: this.opts.store, vars });
+        if (!Array.isArray(source)) return { failed: true, reason: 'precondition_failed' };
+        for (const [index, item] of source.entries()) {
+          const inner = new Map(vars);
+          inner.set(stmt.as, item);
+          if (stmt.indexAs) inner.set(stmt.indexAs, index);
+          let attempt = 0;
+          for (;;) {
+            const out = await this.execSteps(stmt.body, inner, tool);
+            if (!out.failed && (!out.result || actionSucceeded(out.result))) break;
+            if (stmt.onItemFail === 'continue') break;
+            if (stmt.onItemFail === 'retry' && attempt < Math.min(3, stmt.maxRetries ?? 0)) { attempt += 1; continue; }
+            if (stmt.onItemFail === 'abort' || stmt.onItemFail === undefined) return out;
+            break;
+          }
+          if (stmt.onItemFail === 'continue') continue;
+        }
+        return {};
+      }
+      case 'loop': {
+        const max = Number(evalExpr(stmt.maxIters, { store: this.opts.store, vars }));
+        if (!Number.isFinite(max)) return { failed: true, reason: 'precondition_failed' };
+        for (let i = 0; i < max; i += 1) {
+          if (stmt.until && evalTri(stmt.until, { store: this.opts.store, vars }) === true) return {};
+          const out = await this.execSteps(stmt.body, vars, tool);
+          if (out.failed || (out.result && !actionSucceeded(out.result))) return out;
+        }
+        return {};
+      }
+      case 'branch': {
+        const tri = evalTri(stmt.cond, { store: this.opts.store, vars });
+        if (tri === true) return this.execSteps(stmt.then, vars, tool);
+        if (tri === false) return stmt.else ? this.execSteps(stmt.else, vars, tool) : {};
+        const unknown = stmt.onUnknown ?? 'abort';
+        if (Array.isArray(unknown)) return this.execSteps(unknown, vars, tool);
+        if (unknown === 'skip') return {};
+        if (unknown === 'else') return stmt.else ? this.execSteps(stmt.else, vars, tool) : {};
+        return { failed: true, reason: 'insufficient_evidence' };
+      }
+      case 'assert': {
+        let tri: true | false | undefined;
+        for (let i = 0; i <= Math.max(0, stmt.retries ?? 0); i += 1) {
+          tri = evalTri(stmt.predicate, { store: this.opts.store, vars });
+          if (tri === true) return {};
+          if (i < (stmt.retries ?? 0)) await new Promise((r) => setTimeout(r, 50));
+        }
+        if (stmt.onFail === 'recover' && stmt.recover) await this.execSteps(stmt.recover, vars, tool);
+        return { failed: true, reason: tri === undefined ? 'insufficient_evidence' : 'effect_not_observed' };
+      }
+      case 'guard': {
+        const extra = stmt.extraInvariants ? evalExpr(stmt.extraInvariants, { store: this.opts.store, vars }) : [];
+        if (stmt.extraInvariants && !Array.isArray(extra)) return { failed: true, reason: 'precondition_failed' };
+        const guards: GuardSpec[] = [...stmt.invariants, ...(extra as unknown[]).filter(isGuard)];
+        const id = `flow:${tool}:${this.steps}`;
+        const pop = this.opts.guards?.pushScope({ id, guards });
+        try {
+          const out = await this.execSteps(stmt.body, vars, tool);
+          if (out.result?.reason === 'guard_tripped' || out.result?.controlStatus === 'interrupted') {
+            if (stmt.onTrip) await this.execSteps(stmt.onTrip, vars, tool);
+            return { ...out, failed: true, reason: 'guard_tripped' };
+          }
+          return out;
+        } finally {
+          pop?.();
+        }
+      }
+      case 'try': {
+        let out = await this.execSteps(stmt.body, vars, tool);
+        if ((out.failed || (out.result && !actionSucceeded(out.result))) && stmt.catch) out = await this.execSteps(stmt.catch, vars, tool);
+        if (stmt.finally) {
+          const fin = await this.execSteps(stmt.finally, vars, tool);
+          if (fin.failed || (fin.result && !actionSucceeded(fin.result))) out = fin;
+        }
+        return out;
+      }
+    }
+  }
+
+  private finish(tool: string, result: FlowActionResult | undefined, report: ReportMode, reason = 'effect_not_observed'): CompoundActionResult {
+    if (result) {
+      const raw: RawExecutionResult = {
+        ...result,
+        tool,
+        ...(result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? {} : {}),
+        failedPhase: this.trace.at(-1)?.phase,
+        trace: this.trace,
+      };
+      return formatReport(raw, report) as CompoundActionResult;
+    }
+    return this.failResult(tool, reason as never, reason);
+  }
+
+  private raw(tool: string, effect: 'pass' | 'fail', control: 'completed' | 'blocked', data?: unknown): RawExecutionResult {
+    return {
+      tool, effectStatus: effect, controlStatus: control, data,
+      hud: this.hud, trace: this.trace, failedPhase: effect === 'pass' ? undefined : this.trace.at(-1)?.phase,
+    };
+  }
+
+  private failResult(tool: string, reason: ActionResult['reason'] & string, detail: string): CompoundActionResult {
+    return formatReport({
+      tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: detail,
+      hud: this.hud, trace: this.trace, failedPhase: this.trace.at(-1)?.phase,
+    }) as CompoundActionResult;
+  }
+
+  private mergeHud(result: FlowActionResult): void {
+    if (result.hud) this.hud = result.hud;
+  }
+}
+
+function actionSucceeded(result: FlowActionResult): boolean {
+  return result.controlStatus === 'completed'
+    && (result.effectStatus === 'pass' || result.effectStatus === 'no_op');
+}
+
+function isGuard(value: unknown): value is GuardSpec {
+  return !!value && typeof value === 'object' && 'id' in value && 'when' in value;
+}
+
+function validateArgs(params: Record<string, ParamSchema> | undefined, args: Record<string, unknown>): string | null {
+  for (const [name, schema] of Object.entries(params ?? {})) {
+    if (args[name] === undefined) {
+      if (schema.required && schema.default === undefined) return `missing parameter ${name}`;
+      continue;
+    }
+    const value = args[name];
+    if (schema.nullable && value === null) continue;
+    if (!validParam(schema, value)) return `invalid parameter ${name}`;
+  }
+  return null;
+}
+
+function validParam(schema: ParamSchema, value: unknown): boolean {
+  switch (schema.kind) {
+    case 'string': return typeof value === 'string' && (!schema.enum || schema.enum.includes(value));
+    case 'number': return typeof value === 'number' && Number.isFinite(value);
+    case 'integer': return Number.isInteger(value);
+    case 'boolean': return typeof value === 'boolean';
+    case 'vec3': return Array.isArray(value) && value.length === 3 && value.every((v) => typeof v === 'number');
+    case 'cardinal_dir': return typeof value === 'string' && ['north', 'east', 'south', 'west'].includes(value);
+    case 'array': return Array.isArray(value) && value.every((v) => validParam(schema.items, v));
+    case 'object': return !!value && typeof value === 'object' && Object.entries(schema.properties).every(([k, v]) => validParam(v, (value as Record<string, unknown>)[k]));
+    default: return value !== undefined;
+  }
+}
+
+function defaults(params: Record<string, ParamSchema> | undefined, args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...args };
+  for (const [name, schema] of Object.entries(params ?? {})) {
+    if (out[name] === undefined && schema.default !== undefined) out[name] = schema.default;
+  }
+  return out;
+}
+
+const L1_ACTION_NAMES = [
+  'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
+  'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
+  'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
+  'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
+  'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
+  'watch.add', 'watch.remove', 'watch.list', 'watch.await',
+];

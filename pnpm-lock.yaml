@@ -87,6 +87,15 @@ importers:
         specifier: ^0.1.7
         version: 0.1.10
 
+  packages/adapters/observer:
+    dependencies:
+      '@mc-agent/foundation':
+        specifier: workspace:*
+        version: link:../../foundation
+      '@mc-agent/schema':
+        specifier: workspace:*
+        version: link:../../schema
+
   packages/adapters/telemetry:
     dependencies:
       '@mc-agent/contracts':
@@ -110,14 +119,20 @@ importers:
         specifier: workspace:*
         version: link:../world
 
-  packages/adapters/observer:
+  packages/flow:
     dependencies:
-      '@mc-agent/foundation':
+      '@mc-agent/kernel':
         specifier: workspace:*
-        version: link:../../foundation
+        version: link:../kernel
       '@mc-agent/schema':
         specifier: workspace:*
-        version: link:../../schema
+        version: link:../schema
+      '@mc-agent/stdlib':
+        specifier: workspace:*
+        version: link:../stdlib
+      '@mc-agent/world':
+        specifier: workspace:*
+        version: link:../world
 
   packages/foundation: {}
 
@@ -153,6 +168,20 @@ importers:
       '@mc-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  packages/schema: {}
+
+  packages/stdlib:
+    dependencies:
+      '@mc-agent/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@mc-agent/schema':
+        specifier: workspace:*
+        version: link:../schema
+      '@mc-agent/world':
+        specifier: workspace:*
+        version: link:../world
 
   packages/tasks:
     dependencies:

@@ -1,19 +1,53 @@
 {
   "files": [],
   "references": [
-    { "path": "packages/schema" },
-    { "path": "packages/contracts" },
-    { "path": "packages/foundation" },
-    { "path": "packages/world" },
-    { "path": "packages/kernel" },
-    { "path": "packages/execution" },
-    { "path": "packages/knowledge" },
-    { "path": "packages/tasks" },
-    { "path": "packages/adapters/observer" },
-    { "path": "packages/adapters/telemetry" },
-    { "path": "packages/adapters/mineflayer" },
-    { "path": "packages/adapters/client-mod" },
-    { "path": "packages/interfaces/mcp" },
-    { "path": "apps/agent" }
+    {
+      "path": "packages/schema"
+    },
+    {
+      "path": "packages/contracts"
+    },
+    {
+      "path": "packages/foundation"
+    },
+    {
+      "path": "packages/world"
+    },
+    {
+      "path": "packages/kernel"
+    },
+    {
+      "path": "packages/execution"
+    },
+    {
+      "path": "packages/knowledge"
+    },
+    {
+      "path": "packages/tasks"
+    },
+    {
+      "path": "packages/adapters/observer"
+    },
+    {
+      "path": "packages/adapters/telemetry"
+    },
+    {
+      "path": "packages/adapters/mineflayer"
+    },
+    {
+      "path": "packages/adapters/client-mod"
+    },
+    {
+      "path": "packages/interfaces/mcp"
+    },
+    {
+      "path": "apps/agent"
+    },
+    {
+      "path": "packages/stdlib"
+    },
+    {
+      "path": "packages/flow"
+    }
   ]
 }

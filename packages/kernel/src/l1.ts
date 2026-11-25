@@ -668,7 +668,7 @@ function abortInfo(reason: unknown): { reason?: FailureReason; detail?: string }
   return { reason: r.reason as FailureReason, ...(typeof r.detail === 'string' ? { detail: r.detail } : {}) };
 }
 
-function resolveTarget(store: WorldStore, target: Target): Vec3 | undefined {
+export function resolveTarget(store: WorldStore, target: Target): Vec3 | undefined {
   const self = store.self?.value;
   switch (target.kind) {
     case 'self':

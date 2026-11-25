@@ -1,0 +1,89 @@
+import type { ActionResult, CompoundActionResult, Expr, GuardSpec, Target, WatchSpec } from '@mc-agent/schema';
+import { L1Kernel, resolveTarget } from '@mc-agent/kernel';
+import type { WorldStore } from '@mc-agent/world/v2';
+import { L2_ACTIONS, StdlibActions } from '@mc-agent/stdlib';
+
+export type FlowActionResult = ActionResult | CompoundActionResult;
+
+export interface FlowActionInvoker {
+  readonly names: readonly string[];
+  has(name: string): boolean;
+  invoke(name: string, args: Record<string, unknown>, opts?: { report?: 'detail' | 'compact'; signal?: AbortSignal }): Promise<FlowActionResult>;
+}
+
+/** The only bridge from Flow to L1/L2; it never reaches BodyPort or WorldPort. */
+export class KernelActionInvoker implements FlowActionInvoker {
+  private readonly l2: StdlibActions;
+
+  constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
+    this.l2 = new StdlibActions(kernel, world);
+  }
+
+  readonly names = [...L1_NAMES, ...L2_ACTIONS];
+
+  has(name: string): boolean {
+    return name.startsWith('act.') ? this.l2.has(name) : L1_NAMES.has(name);
+  }
+
+  async invoke(name: string, args: Record<string, unknown>, opts: { report?: 'detail' | 'compact'; signal?: AbortSignal } = {}): Promise<FlowActionResult> {
+    if (name.startsWith('act.')) return this.l2.invoke(name, args, opts);
+    const a = args as never;
+    const k = this.kernel;
+    switch (name) {
+      case 'obs.look': return k.look(args);
+      case 'obs.inventory': return k.inventory((args.detail as 'summary' | 'slots') ?? 'summary');
+      case 'obs.inspect': return k.inspect(args.target as never);
+      case 'obs.raycast': return k.raycast(args);
+      case 'obs.recipes': return k.recipes(String(args.item), args as never);
+      case 'obs.memory': return k.memory(args);
+      case 'body.motion.aim': return k.aim(args.target as never);
+      case 'body.motion.steer': return k.steer(args.controls as never, Number(args.ticks ?? 100), 'generic', args.until as Expr | undefined);
+      case 'body.motion.walk': return k.walk(args.target as Target, Number(args.range ?? 1));
+      case 'body.motion.track': return k.track(Number(args.entityId), Number(args.ticks ?? 100), args.until as Expr | undefined);
+      case 'body.motion.stop': return k.stop();
+      case 'body.hand.select': return k.select(Number(args.slot));
+      case 'body.hand.mine': {
+        const pos = resolveTarget(this.world, args.target as Target);
+        if (!pos) return this.blocked('body.hand.mine', 'precondition_failed');
+        return k.mine(pos, args.face as never);
+      }
+      case 'body.hand.use_block': {
+        const pos = resolveTarget(this.world, args.target as Target);
+        if (!pos) return this.blocked('body.hand.use_block', 'precondition_failed');
+        return k.useBlock(pos, args.face as never, args as never);
+      }
+      case 'body.hand.use_entity': return k.useEntity(Number(args.entityId), args as never);
+      case 'body.hand.attack': return k.attack(Number(args.entityId));
+      case 'body.hand.hold': return k.hold((args.hand as 'main' | 'off') ?? 'main', Number(args.ticks ?? 100), args.until as Expr | undefined);
+      case 'body.window.click': return k.click(Number(args.menuSlot), args.mode as never, args.hotbar as number | undefined);
+      case 'body.window.button': return k.button(Number(args.buttonId));
+      case 'body.window.rename': return k.rename(String(args.text));
+      case 'body.window.trade': return k.trade(Number(args.index));
+      case 'body.window.close': return k.close((args.onCursorFull as 'abort' | 'drop') ?? 'abort');
+      case 'body.session.chat': return k.chat(String(args.message));
+      case 'body.session.command': return k.command(String(args.command));
+      case 'body.session.respawn': return k.respawn();
+      case 'body.session.join': return k.join(a);
+      case 'body.session.leave': return k.leave();
+      case 'watch.add': return k.addWatch(String(args.id), args.spec as WatchSpec, args.policy as never, args.once as boolean | undefined);
+      case 'watch.remove': return k.removeWatch(args.id as string | undefined);
+      case 'watch.list': return k.listWatches();
+      case 'watch.await': return k.awaitWatch(args as never);
+      default: return this.blocked(name, 'precondition_failed');
+    }
+  }
+
+  private async blocked(tool: string, reason: ActionResult['reason'] & string): Promise<ActionResult> {
+    const hud = (await this.kernel.look({ detail: 'brief' })).hud;
+    return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: 'target did not resolve', hud };
+  }
+}
+
+const L1_NAMES = new Set([
+  'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
+  'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
+  'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
+  'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
+  'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
+  'watch.add', 'watch.remove', 'watch.list', 'watch.await',
+]);

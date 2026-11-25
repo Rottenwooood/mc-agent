@@ -1,0 +1,75 @@
+import type {
+  ActionResult,
+  AmbientHud,
+  BlockSpec,
+  ControlStatus,
+  EffectStatus,
+  Face,
+  GuardSpec,
+  Hand,
+  LookParams,
+  Receipt,
+  Target,
+  Vec3,
+  WatchSpec,
+} from '@mc-agent/schema';
+import type { WorldStore } from '@mc-agent/world/v2';
+
+/** The subset of L1 that L2 may call; L2 never sees BodyPort or WorldPort. */
+export interface StdlibKernel {
+  look(params?: LookParams): Promise<ActionResult>;
+  inventory(detail?: 'summary' | 'slots'): ActionResult;
+  inspect(target: unknown): ActionResult;
+  raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
+  recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<ActionResult>;
+  walk(target: Target, range?: number): Promise<ActionResult>;
+  mine(pos: Vec3, face?: Face): Promise<ActionResult>;
+  useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
+  useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
+  select(slot: number): Promise<ActionResult>;
+  click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number): Promise<ActionResult>;
+  close(onCursorFull?: 'abort' | 'drop'): Promise<ActionResult>;
+  stop(): Promise<ActionResult>;
+  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;
+  awaitWatch(opts: { ids?: string[]; until?: unknown; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult>;
+}
+
+export interface PhaseResult<T = unknown> {
+  ok: boolean;
+  value?: T;
+  detail?: string;
+  effectStatus?: EffectStatus;
+  controlStatus?: ControlStatus;
+  reason?: ActionResult['reason'];
+  evidence?: ActionResult['evidence'];
+}
+
+export interface L2Context {
+  kernel: StdlibKernel;
+  store: WorldStore;
+  signal: AbortSignal;
+  /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
+  phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
+  hud(): AmbientHud;
+}
+
+export class PhaseFailure<T = unknown> extends Error {
+  constructor(readonly phase: string, readonly result: PhaseResult<T>) {
+    super(result.detail ?? `phase ${phase} failed`);
+    this.name = 'PhaseFailure';
+  }
+}
+
+export interface RawExecutionResult<T = unknown> extends ActionResult<T> {
+  failedPhase?: string;
+  trace?: import('@mc-agent/schema').StepTraceEntry[];
+}
+
+export interface L2ActionOptions {
+  report?: 'detail' | 'compact';
+}
+
+export interface BlockRef {
+  pos: Vec3;
+  block: BlockSpec;
+}

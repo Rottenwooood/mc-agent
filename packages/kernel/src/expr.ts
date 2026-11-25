@@ -12,7 +12,19 @@ export interface ExprContext {
 
 export function evalExpr(expr: Expr, ctx: ExprContext): unknown {
   if (expr === null || typeof expr === 'boolean' || typeof expr === 'number' || typeof expr === 'string') return expr;
-  if ('var' in expr) return ctx.vars?.get(expr.var);
+  if ('var' in expr) {
+    const direct = ctx.vars?.get(expr.var);
+    if (direct !== undefined) return direct;
+    const parts = expr.var.split('.');
+    let value = ctx.vars?.get(parts[0]!);
+    for (const part of parts.slice(1)) {
+      if (value === null || value === undefined) return undefined;
+      if (Array.isArray(value)) value = value[Number(part)];
+      else if (typeof value === 'object') value = (value as Record<string, unknown>)[part];
+      else return undefined;
+    }
+    return value;
+  }
   if ('array' in expr) return expr.array.map((e) => evalExpr(e, ctx));
   if ('object' in expr) {
     const out: Record<string, unknown> = {};
@@ -51,7 +63,8 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
     keyed.sort((a, b) => compare(a.key, b.key) * (expr.order === 'desc' ? -1 : 1));
     return keyed.map((k) => k.item);
   }
-  if (op === 'grid3d_expand' || op === 'grid2d_expand') return undefined;
+  if (op === 'grid3d_expand') return grid3d(expr, ctx);
+  if (op === 'grid2d_expand') return grid2d(expr, ctx);
   const args = (expr as Extract<Expr, { args: Expr[] }>).args.map((a: Expr) => evalExpr(a, ctx));
   switch (op) {
     case 'and': {
@@ -136,6 +149,53 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
     default:
       return binary(op, args[0], args[1]);
   }
+}
+
+function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext): unknown {
+  const origin = vec(evalExpr(expr.origin, ctx));
+  const grid = evalExpr(expr.grid, ctx);
+  if (!origin || !Array.isArray(grid)) return undefined;
+  const out: Array<{ pos: Vec3; spec: unknown }> = [];
+  grid.forEach((plane, y) => {
+    if (!Array.isArray(plane)) return;
+    plane.forEach((row, z) => {
+      if (!Array.isArray(row)) return;
+      row.forEach((spec, x) => {
+        if (expr.skipNull && (spec === null || spec === undefined)) return;
+        out.push({ pos: [origin[0] + x, origin[1] + y, origin[2] + z], spec });
+      });
+    });
+  });
+  if (expr.order === 'y_asc' || expr.order === 'y_asc_nearest') {
+    out.sort((a, b) => a.pos[1] - b.pos[1]
+      || Math.hypot(a.pos[0] - origin[0], a.pos[2] - origin[2]) - Math.hypot(b.pos[0] - origin[0], b.pos[2] - origin[2]));
+  } else if (expr.order === 'y_desc') {
+    out.sort((a, b) => b.pos[1] - a.pos[1]);
+  }
+  return out;
+}
+
+function grid2d(expr: Extract<Expr, { op: 'grid2d_expand' }>, ctx: ExprContext): unknown {
+  const origin = vec(evalExpr(expr.origin, ctx));
+  const facing = evalExpr(expr.facing, ctx);
+  const pattern = evalExpr(expr.pattern, ctx);
+  if (!origin || typeof facing !== 'string' || !['north', 'east', 'south', 'west'].includes(facing) || !Array.isArray(pattern)) return undefined;
+  const basis = cardinalBasis(facing as 'north' | 'east' | 'south' | 'west');
+  const out: Array<{ pos: Vec3; value: unknown; order?: number }> = [];
+  pattern.forEach((row, v) => {
+    if (!Array.isArray(row)) return;
+    row.forEach((value, u) => {
+      if (value === null || value === undefined || value === 0) return;
+      const pos: Vec3 = [
+        origin[0] + basis.right[0] * u + basis.up[0] * v,
+        origin[1] + basis.right[1] * u + basis.up[1] * v,
+        origin[2] + basis.right[2] * u + basis.up[2] * v,
+      ];
+      out.push({ pos, value, ...(typeof value === 'number' ? { order: value } : {}) });
+    });
+  });
+  if (expr.order === 'numeric') out.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  return out;
 }
 
 function binary(op: string, a: unknown, b: unknown): unknown {
@@ -257,7 +317,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
         const d = Math.hypot(e.pos[0] - self.pos[0], e.pos[1] - self.pos[1], e.pos[2] - self.pos[2]);
         if (best === undefined || d < best) best = d;
       }
-      return best;
+      return best === undefined ? 1_000_000 : best;
     }
     case 'hazard_adjacent': {
       if (!store.isFresh()) return undefined;

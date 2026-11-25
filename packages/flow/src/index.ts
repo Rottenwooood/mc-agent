@@ -1,0 +1,27 @@
+// @mc-agent/flow — L3 declarative composition engine and built-in stdlib flows (spec §8).
+
+export { StaticValidator, FlowValidationError } from './validator.js';
+export type { FlowValidationIssue } from './validator.js';
+export { FlowEvaluator, DEFAULT_FLOW_BUDGET } from './evaluator.js';
+export type { FlowEvaluatorOptions } from './evaluator.js';
+export { KernelActionInvoker } from './invoker.js';
+export type { FlowActionInvoker, FlowActionResult } from './invoker.js';
+export {
+  STDLIB_FLOWS,
+  BLUEPRINT3D,
+  MINE_CLUSTER,
+  STAIRCASE_DOWN,
+  FARM_CYCLE,
+  WOOD_STRIP,
+  SMELT_PIPELINE,
+  PARKOUR_JUMP,
+  COMBAT_MELEE,
+} from './stdlibFlows.js';
+
+import type { FlowEvaluator } from './evaluator.js';
+import { STDLIB_FLOWS } from './stdlibFlows.js';
+
+/** Register the fixed `lib.std.*` names; agent-defined flows must use `lib.agent.*`. */
+export function registerStdlibFlows(evaluator: FlowEvaluator): void {
+  for (const flow of Object.values(STDLIB_FLOWS)) evaluator.define(flow);
+}

@@ -16,6 +16,8 @@ export interface RecipePlan {
   times: number;
   requiresTable: boolean;
   missing: RecipeMissing[];
+  /** The concrete alternative chosen for each recipe slot. */
+  ingredients: Array<{ slot?: number; item: string; count: number }>;
 }
 
 export type RecipeInventory = ReadonlyMap<string, number> | ReadonlyArray<InvItemStack | { item: string; count: number }>;
@@ -32,18 +34,19 @@ export function planRecipe(
   const available = inventoryCounts(inventory);
   const scored = candidates.map((recipe) => {
     const times = Math.max(1, Math.ceil(Math.max(1, count) / Math.max(1, recipe.result.count)));
-    const missing = simulate(recipe, times, available);
+    const simulated = simulate(recipe, times, available);
     return {
       recipe,
       times,
       requiresTable: recipe.requiresTable,
-      missing,
-      cost: missing.reduce((n, m) => n + (m.need - m.have), 0) + (recipe.requiresTable ? 1 : 0),
+      missing: simulated.missing,
+      ingredients: simulated.chosen,
+      cost: simulated.missing.reduce((n, m) => n + (m.need - m.have), 0) + (recipe.requiresTable ? 1 : 0),
     };
   });
   scored.sort((a, b) => a.cost - b.cost);
   const best = scored[0]!;
-  return { recipe: best.recipe, times: best.times, requiresTable: best.requiresTable, missing: best.missing };
+  return { recipe: best.recipe, times: best.times, requiresTable: best.requiresTable, missing: best.missing, ingredients: best.ingredients };
 }
 
 function inventoryCounts(inventory: RecipeInventory): Map<string, number> {
@@ -59,9 +62,10 @@ function inventoryCounts(inventory: RecipeInventory): Map<string, number> {
   return out;
 }
 
-function simulate(recipe: RecipeEntry, times: number, available: Map<string, number>): RecipeMissing[] {
+function simulate(recipe: RecipeEntry, times: number, available: Map<string, number>): { missing: RecipeMissing[]; chosen: Array<{ slot?: number; item: string; count: number }> } {
   const remaining = new Map(available);
   const missing: RecipeMissing[] = [];
+  const selected: Array<{ slot?: number; item: string; count: number }> = [];
   const ingredients = [...recipe.ingredients].sort((a, b) => {
     if (a.items.length !== b.items.length) return a.items.length - b.items.length;
     return b.count - a.count;
@@ -69,19 +73,20 @@ function simulate(recipe: RecipeEntry, times: number, available: Map<string, num
   for (const ingredient of ingredients) {
     const need = Math.max(0, ingredient.count) * times;
     if (need <= 0) continue;
-    let chosen = ingredient.items[0] ?? '';
+    let picked = ingredient.items[0] ?? '';
     let chosenHave = -1;
     for (const option of ingredient.items) {
       const have = remaining.get(normalizeId(option)) ?? 0;
       if (have > chosenHave) {
-        chosen = option;
+        picked = option;
         chosenHave = have;
       }
     }
     const have = Math.max(0, chosenHave);
     const take = Math.min(need, have);
-    if (chosen) remaining.set(normalizeId(chosen), have - take);
-    if (take < need) missing.push({ item: chosen, need, have });
+    if (picked) remaining.set(normalizeId(picked), have - take);
+    if (picked) selected.push({ ...(ingredient.slot !== undefined ? { slot: ingredient.slot } : {}), item: picked, count: need });
+    if (take < need) missing.push({ item: picked, need, have });
   }
-  return missing;
+  return { missing, chosen: selected };
 }

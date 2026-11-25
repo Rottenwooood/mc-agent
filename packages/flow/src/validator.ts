@@ -1,0 +1,131 @@
+import type { Expr, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
+
+export interface FlowValidationIssue {
+  path: string;
+  message: string;
+}
+
+export class FlowValidationError extends Error {
+  constructor(readonly issues: FlowValidationIssue[]) {
+    super(issues.map((i) => `${i.path}: ${i.message}`).join('; '));
+    this.name = 'FlowValidationError';
+  }
+}
+
+const PARAM_KINDS = new Set(['string', 'number', 'integer', 'boolean', 'vec3', 'cardinal_dir', 'block_spec', 'target', 'guard_spec', 'array', 'object']);
+
+export class StaticValidator {
+  constructor(private readonly actions: ReadonlySet<string>) {}
+
+  validate(program: FlowProgram): void {
+    const issues: FlowValidationIssue[] = [];
+    for (const [name, schema] of Object.entries(program.params ?? {})) this.param(schema, `params.${name}`, issues);
+    const scope = new Set(Object.keys(program.params ?? {}));
+    for (const [i, expr] of (program.preconditions ?? []).entries()) this.expr(expr, scope, `preconditions[${i}]`, issues);
+    this.steps(program.steps, scope, 'steps', 0, issues);
+    for (const [i, expr] of (program.postconditions ?? []).entries()) this.expr(expr, scope, `postconditions[${i}]`, issues);
+    if (issues.length > 0) throw new FlowValidationError(issues);
+  }
+
+  private param(schema: ParamSchema, path: string, issues: FlowValidationIssue[]): void {
+    if (!PARAM_KINDS.has(schema.kind)) issues.push({ path, message: `unknown param kind ${schema.kind}` });
+    if (schema.kind === 'array') this.param(schema.items, `${path}.items`, issues);
+    if (schema.kind === 'object') for (const [k, v] of Object.entries(schema.properties)) this.param(v, `${path}.${k}`, issues);
+  }
+
+  private steps(stmts: Stmt[], scope: Set<string>, path: string, depth: number, issues: FlowValidationIssue[]): void {
+    if (depth > 8) {
+      issues.push({ path, message: 'nesting depth exceeds 8' });
+      return;
+    }
+    for (const [i, stmt] of stmts.entries()) this.stmt(stmt, scope, `${path}[${i}]`, depth, issues);
+  }
+
+  private stmt(stmt: Stmt, scope: Set<string>, path: string, depth: number, issues: FlowValidationIssue[]): void {
+    switch (stmt.op) {
+      case 'let':
+        this.expr(stmt.value, scope, `${path}.value`, issues);
+        scope.add(stmt.name);
+        return;
+      case 'call':
+        if (!this.actions.has(stmt.action)) issues.push({ path, message: `unknown action ${stmt.action}` });
+        for (const [k, v] of Object.entries(stmt.args ?? {})) this.expr(v, scope, `${path}.args.${k}`, issues);
+        if (stmt.save) scope.add(stmt.save);
+        return;
+      case 'seq':
+        this.steps(stmt.steps, scope, `${path}.steps`, depth + 1, issues);
+        return;
+      case 'for_each': {
+        if (stmt.maxRetries !== undefined && (stmt.maxRetries < 0 || stmt.maxRetries > 3)) issues.push({ path, message: 'maxRetries must be 0..3' });
+        this.expr(stmt.source, scope, `${path}.source`, issues);
+        const inner = new Set(scope);
+        inner.add(stmt.as);
+        if (stmt.indexAs) inner.add(stmt.indexAs);
+        this.steps(stmt.body, inner, `${path}.body`, depth + 1, issues);
+        return;
+      }
+      case 'loop':
+        this.expr(stmt.maxIters, scope, `${path}.maxIters`, issues);
+        if (stmt.until) this.expr(stmt.until, scope, `${path}.until`, issues);
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
+        return;
+      case 'branch':
+        this.expr(stmt.cond, scope, `${path}.cond`, issues);
+        this.steps(stmt.then, new Set(scope), `${path}.then`, depth + 1, issues);
+        if (stmt.else) this.steps(stmt.else, new Set(scope), `${path}.else`, depth + 1, issues);
+        if (Array.isArray(stmt.onUnknown)) this.steps(stmt.onUnknown, new Set(scope), `${path}.onUnknown`, depth + 1, issues);
+        return;
+      case 'assert':
+        this.expr(stmt.predicate, scope, `${path}.predicate`, issues);
+        if (stmt.onFail === 'recover' && (!stmt.recover || stmt.recover.length === 0)) issues.push({ path, message: 'recover is required' });
+        if (stmt.recover) this.steps(stmt.recover, new Set(scope), `${path}.recover`, depth + 1, issues);
+        return;
+      case 'guard':
+        for (const [i, g] of stmt.invariants.entries()) this.expr(g.when, scope, `${path}.invariants[${i}]`, issues);
+        if (stmt.extraInvariants) this.expr(stmt.extraInvariants, scope, `${path}.extraInvariants`, issues);
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
+        if (stmt.onTrip) this.steps(stmt.onTrip, new Set(scope), `${path}.onTrip`, depth + 1, issues);
+        return;
+      case 'try':
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
+        if (stmt.catch) this.steps(stmt.catch, new Set(scope), `${path}.catch`, depth + 1, issues);
+        if (stmt.finally) this.steps(stmt.finally, new Set(scope), `${path}.finally`, depth + 1, issues);
+        return;
+    }
+  }
+
+  private expr(expr: Expr, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
+    if (expr === null || typeof expr !== 'object') return;
+    if ('var' in expr) {
+      const root = expr.var.split('.')[0]!;
+      if (!scope.has(root)) issues.push({ path, message: `unbound variable ${expr.var}` });
+      return;
+    }
+    if ('array' in expr) { expr.array.forEach((e, i) => this.expr(e, scope, `${path}[${i}]`, issues)); return; }
+    if ('object' in expr) { for (const [k, v] of Object.entries(expr.object)) this.expr(v, scope, `${path}.${k}`, issues); return; }
+    if ('query' in expr) {
+      for (const [k, v] of Object.entries(expr.query)) {
+        if (k !== 'kind' && v && typeof v === 'object') this.expr(v as Expr, scope, `${path}.query.${k}`, issues);
+      }
+      return;
+    }
+    if ('op' in expr) {
+      if (expr.op === 'basis') {
+        const arg = expr.args[0];
+        if (typeof arg === 'string' && !['north', 'east', 'south', 'west'].includes(arg)) issues.push({ path, message: `invalid basis ${arg}` });
+        if (arg && typeof arg === 'object') this.expr(arg, scope, `${path}.basis`, issues);
+      } else if (expr.op === 'map' || expr.op === 'filter' || expr.op === 'sort_by') {
+        this.expr(expr.source, scope, `${path}.source`, issues);
+        const inner = new Set(scope); inner.add(expr.as);
+        this.expr(expr.expr, inner, `${path}.expr`, issues);
+      } else if ('args' in expr) {
+        expr.args.forEach((e, i) => this.expr(e, scope, `${path}.args[${i}]`, issues));
+      } else if ('origin' in expr) {
+        this.expr(expr.origin, scope, `${path}.origin`, issues);
+        if ('grid' in expr) this.expr(expr.grid, scope, `${path}.grid`, issues);
+        if ('pattern' in expr) this.expr(expr.pattern, scope, `${path}.pattern`, issues);
+        if ('facing' in expr) this.expr(expr.facing, scope, `${path}.facing`, issues);
+      }
+    }
+  }
+}

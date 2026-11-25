@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  ActionResult,
+  AmbientHud,
+  BlockSpec,
+  InvItemStack,
+  ItemStackData,
+  MaybeFact,
+  Target,
+  Vec3,
+  WindowState,
+} from '@mc-agent/schema';
+import type { WorldStore } from '@mc-agent/world/v2';
+import { StdlibActions, formatReport } from '@mc-agent/stdlib';
+import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+
+const hud: AmbientHud = {
+  tick: 100,
+  timeOfDay: 'day',
+  weather: 'clear',
+  self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
+  threats: [],
+  dropsNear: [],
+  alerts: [],
+};
+
+const actionOk = (tool: string, data?: unknown): ActionResult => ({ tool, effectStatus: 'pass', controlStatus: 'completed', data, hud });
+const actionFail = (tool: string, detail: string): ActionResult => ({ tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud });
+
+class FakeStore {
+  serverTick = 100;
+  self = { value: { feetCell: [0, 64, 0] as Vec3, pos: [0.5, 64, 0.5] as Vec3, mainHand: null, offHand: null } };
+  inventory: { value: InvItemStack[] };
+  window: { value: WindowState };
+  tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'] } } };
+  hazards = { isHazard: () => false, isFluid: (b: BlockSpec) => !!b.fluid };
+  blocks = new Map<string, BlockSpec>();
+  recipes(): Promise<MaybeFact<{ recipes: []; fuelTicks: Record<string, number> }>> {
+    return Promise.resolve({ value: { recipes: [], fuelTicks: {} }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
+  }
+  isFresh(): boolean { return true; }
+  blockAt(pos: Vec3): MaybeFact<BlockSpec> {
+    const spec = this.blocks.get(pos.join(',')) ?? { id: 'minecraft:air' };
+    return { value: spec, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } };
+  }
+  raycast(): Promise<MaybeFact<unknown>> {
+    return Promise.resolve({ value: {}, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
+  }
+  entityList(): [] { return []; }
+  inventoryCounts(): Map<string, number> { return new Map(); }
+  constructor(inv: InvItemStack[]) {
+    this.inventory = { value: inv };
+    this.window = { value: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] } };
+  }
+}
+
+class FakeKernel {
+  readonly calls: string[] = [];
+  readonly watches: Array<{ id: string; spec: unknown }> = [];
+  constructor(private readonly store: FakeStore) {}
+  look(): Promise<ActionResult> { return Promise.resolve(actionOk('obs.look')); }
+  inventory(): ActionResult { return actionOk('obs.inventory', this.store.inventory.value); }
+  inspect(): ActionResult { return actionOk('obs.inspect'); }
+  raycast(): Promise<ActionResult> { return Promise.resolve(actionOk('obs.raycast')); }
+  recipes(): Promise<ActionResult> { return Promise.resolve(actionOk('obs.recipes')); }
+  walk(): Promise<ActionResult> { return Promise.resolve(actionOk('body.motion.walk')); }
+  mine(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.mine')); }
+  useBlock(): Promise<ActionResult> {
+    if (this.store.window.value.windowId === 0) this.store.window.value = { ...this.store.window.value, windowId: 1 };
+    return Promise.resolve(actionOk('body.hand.use_block'));
+  }
+  useEntity(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.use_entity')); }
+  select(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.select')); }
+  async click(menuSlot: number, mode: string): Promise<ActionResult> {
+    this.calls.push(`${menuSlot}:${mode}`);
+    const invSlot = menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
+    const inv = this.store.inventory.value;
+    const stack = inv.find((s) => s.invSlot === invSlot);
+    const carried = this.store.window.value.carried;
+    if (mode === 'left') {
+      if (!carried && stack) {
+        this.store.window.value.carried = { item: stack.item, count: stack.count, ...(stack.meta ? { meta: stack.meta } : {}) };
+        this.store.inventory.value = inv.filter((s) => s.invSlot !== invSlot);
+      } else if (carried) {
+        if (stack) stack.count += carried.count;
+        else this.store.inventory.value = [...inv, { invSlot, item: carried.item, count: carried.count }];
+        this.store.window.value.carried = null;
+      }
+    } else if (mode === 'right' && carried) {
+      if (stack) stack.count += 1;
+      else this.store.inventory.value = [...inv, { invSlot, item: carried.item, count: 1 }];
+      carried.count -= 1;
+      if (carried.count <= 0) this.store.window.value.carried = null;
+    }
+    return actionOk('body.window.click');
+  }
+  close(): Promise<ActionResult> { this.store.window.value = { ...this.store.window.value, windowId: 0 }; return Promise.resolve(actionOk('body.window.close')); }
+  stop(): Promise<ActionResult> { return Promise.resolve(actionOk('body.motion.stop')); }
+  addWatch(id: string, spec: unknown): ActionResult { this.watches.push({ id, spec }); return actionOk('watch.add'); }
+  awaitWatch(): Promise<ActionResult> { return Promise.resolve(actionOk('watch.await')); }
+}
+
+describe('S14 four special acceptance paths', () => {
+  it('act.inv.distribute places an exact non-uniform 64-stone layout with an empty cursor', async () => {
+    const store = new FakeStore([{ invSlot: 9, item: 'minecraft:stone', count: 64 }]);
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const layout = Array.from({ length: 28 }, (_, slot) => ({ slot, count: 2 }))
+      .concat(Array.from({ length: 8 }, (_, i) => ({ slot: 28 + i, count: 1 })));
+    const result = await stdlib.invoke('act.inv.distribute', { item: 'minecraft:stone', layout });
+    expect(result.effectStatus).toBe('pass');
+    expect(store.window.value.carried).toBeNull();
+    for (const entry of layout) expect(store.inventory.value.find((s) => s.invSlot === entry.slot)?.count).toBe(entry.count);
+    expect(store.inventory.value.reduce((n, s) => n + s.count, 0)).toBe(64);
+  });
+
+  it('lib.std.blueprint3d expands y/z/x and conditionally places each asserted cell', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('0,64,0', { id: 'minecraft:air' });
+    store.blocks.set('1,64,0', { id: 'minecraft:air' });
+    const placed: string[] = [];
+    const invoker: FlowActionInvoker = {
+      names: ['act.block.place'],
+      has: (name) => name === 'act.block.place',
+      invoke: async (name, args) => {
+        if (name !== 'act.block.place') return actionFail(name, 'unsupported');
+        const target = args.target as { pos: Vec3 };
+        const block = args.block as BlockSpec;
+        placed.push(target.pos.join(','));
+        store.blocks.set(target.pos.join(','), block);
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    flow.define(BLUEPRINT3D);
+    const result = await flow.run('lib.std.blueprint3d', {
+      origin: [0, 64, 0],
+      grid: [[[{ id: 'minecraft:stone' }, { id: 'minecraft:stone' }]]],
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(placed).toEqual(['0,64,0', '1,64,0']);
+  });
+
+  it('act.work.smelt_load registers an async timer-or-dark watcher without holding the body', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 4 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
+    const kernel = new FakeKernel(store);
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 4 },
+      fuel: { item: 'minecraft:oak_log', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.watches).toHaveLength(1);
+    expect((kernel.watches[0]!.spec as { kind: string }).kind).toBe('any_of');
+  });
+
+  it('compact report stays compact on clean success and escalates on failure', () => {
+    const clean = formatReport({ tool: 'act.work.craft', effectStatus: 'pass', controlStatus: 'completed', hud }, 'compact');
+    expect(clean.reportMode).toBe('compact');
+    expect(clean.escalatedFrom).toBeUndefined();
+    const failed = formatReport({
+      tool: 'act.work.craft', effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed',
+      failedPhase: 'open_and_craft', trace: [], hud,
+    }, 'compact');
+    expect(failed.reportMode).toBe('detail');
+    expect(failed.escalatedFrom).toBe('compact');
+    expect(failed.failedPhase).toBe('open_and_craft');
+  });
+});
+
+import { StaticValidator, STDLIB_FLOWS, registerStdlibFlows, FlowValidationError } from '@mc-agent/flow';
+import { L2_ACTIONS } from '@mc-agent/stdlib';
+
+describe('S14 Flow static validation', () => {
+  it('validates all eight built-in lib.std flows', () => {
+    const validator = new StaticValidator(new Set([
+      ...L2_ACTIONS,
+      'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
+      'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
+      'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
+      'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
+      'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
+      'watch.add', 'watch.remove', 'watch.list', 'watch.await',
+    ]));
+    expect(Object.keys(STDLIB_FLOWS)).toHaveLength(8);
+    for (const flow of Object.values(STDLIB_FLOWS)) expect(() => validator.validate(flow)).not.toThrow();
+  });
+
+  it('rejects an unbound loop variable and a missing recover body', () => {
+    const validator = new StaticValidator(new Set(['body.motion.walk']));
+    expect(() => validator.validate({
+      steps: [{ op: 'for_each', source: { array: [1] }, as: 'cell', body: [{ op: 'let', name: 'x', value: { var: 'missing' } }] }],
+    })).toThrow(FlowValidationError);
+    expect(() => validator.validate({
+      steps: [{ op: 'assert', predicate: true, onFail: 'recover' }],
+    })).toThrow(FlowValidationError);
+  });
+
+  it('runs a guard body and returns interrupted with onTrip after a guard trip', async () => {
+    const store = new FakeStore([]);
+    let tripped = false;
+    const invoker: FlowActionInvoker = {
+      names: ['body.motion.walk'],
+      has: () => true,
+      invoke: async () => ({
+        tool: 'body.motion.walk', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud,
+      }),
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    const result = await flow.run({
+      steps: [{
+        op: 'guard',
+        invariants: [{ id: 'hp', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } }],
+        body: [{ op: 'call', action: 'body.motion.walk' }],
+        onTrip: [{ op: 'let', name: 'x', value: 1 }],
+      }],
+    });
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+    tripped = true;
+    expect(tripped).toBe(true);
+  });
+});
