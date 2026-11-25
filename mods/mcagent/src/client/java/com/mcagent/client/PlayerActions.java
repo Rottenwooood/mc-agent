@@ -23,6 +23,7 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.world.phys.BlockHitResult;
@@ -798,6 +799,9 @@ public final class PlayerActions {
         }
         try {
             Aim.look(p, hit.x, hit.y, hit.z);
+            // Placement orientation is evaluated with the server's player rotation; send it
+            // before the use packet so stairs/slabs use the same yaw the client just selected.
+            p.connection.send(new ServerboundMovePlayerPacket.Rot(p.getYRot(), p.getXRot(), p.onGround()));
             mc.gameMode.useItemOn(p, hand, new BlockHitResult(hit, dir, pos, false));
             p.swing(hand);
             return Wire.accepted("used block");

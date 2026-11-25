@@ -2,6 +2,7 @@
 // P0 reflex/stop > P1 guard > P2 watch.preempt > P3 normal action.
 // Guards/reflex/watchers never call body.motion.stop() themselves; they call preempt().
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BodyPort, FailureReason } from '@mc-agent/schema';
 
 export type LeasePriority = 0 | 1 | 2 | 3;
@@ -41,6 +42,7 @@ export class BodyLease {
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
   private barrierOwner: LeaseEntry | null = null;
+  private readonly scopeContext = new AsyncLocalStorage<true>();
 
   constructor(private readonly body: BodyPort) {}
 
@@ -75,6 +77,9 @@ export class BodyLease {
     label: string,
     fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
   ): Promise<T> {
+    if (this.current && this.scopeContext.getStore() === true) {
+      return fn(this.current.controller.signal, this.current.controller);
+    }
     const entry = await this.claim(priority, label);
     try {
       return await fn(entry.controller.signal, entry.controller);
@@ -106,6 +111,31 @@ export class BodyLease {
       this.barrierOwner = cur;
     }
     await this.barrier;
+  }
+
+  /** Run a composite L2/L3 action under one body ownership; nested L1 calls share it. */
+  async runScoped<T>(
+    priority: LeasePriority,
+    label: string,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    if (this.current && this.scopeContext.getStore() === true) {
+      return fn(this.current.controller.signal, this.current.controller);
+    }
+    const entry = await this.claim(priority, label);
+    try {
+      return await this.scopeContext.run(true, () => fn(entry.controller.signal, entry.controller));
+    } finally {
+      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true); } }
+    }
+  }
+
+  get scoped(): boolean {
+    return this.scopeContext.getStore() === true && this.current !== null;
+  }
+
+  get scopedSignal(): AbortSignal | undefined {
+    return this.scoped ? this.current!.controller.signal : undefined;
   }
 
   /** User body.motion.stop path: always P0 and always hard-stops the driver. */

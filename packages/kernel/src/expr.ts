@@ -285,9 +285,48 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       }
       return null;
     }
-    case 'object_cells':
-    case 'area_cells':
-      return [];
+    case 'object_cells': {
+      const handle = evalExpr(q.handle, ctx);
+      if (typeof handle !== 'string' || !store.activeShell?.ready) return [];
+      const parts = handle.split(':');
+      const anchor = parts.slice(-1)[0]?.split(',').map(Number);
+      if (!anchor || anchor.length !== 3 || anchor.some((n) => !Number.isFinite(n))) return [];
+      const seed = store.activeShell.get([anchor[0]!, anchor[1]!, anchor[2]!]);
+      if (!seed) return [];
+      const id = normalizeId(seed.spec.id);
+      const byKey = new Map(store.activeShell.all().map((c) => [c.pos.join(','), c]));
+      const seen = new Set<string>();
+      const out: Array<{ pos: Vec3; spec: BlockSpec; index: number }> = [];
+      const queue = [seed];
+      while (queue.length > 0) {
+        const cell = queue.pop()!;
+        const k = cell.pos.join(',');
+        if (seen.has(k) || normalizeId(cell.spec.id) !== id) continue;
+        seen.add(k);
+        out.push({ pos: cell.pos, spec: cell.spec, index: out.length });
+        for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] as const) {
+          const next = byKey.get(`${cell.pos[0]+dx},${cell.pos[1]+dy},${cell.pos[2]+dz}`);
+          if (next) queue.push(next);
+        }
+      }
+      return out;
+    }
+    case 'area_cells': {
+      const anchor = vec(evalExpr(q.anchor, ctx));
+      if (!anchor) return [];
+      const raw = evalExpr(q.size, ctx);
+      const size = Array.isArray(raw) ? raw.map((v) => Math.floor(Number(v))) : [raw, raw, raw].map((v) => Math.floor(Number(v)));
+      if (size.length !== 3 || size.some((n) => !Number.isFinite(n) || n < 0)) return [];
+      const off = q.offset ? vec(evalExpr(q.offset, ctx)) : [0, 0, 0];
+      if (!off) return [];
+      const out: Array<{ pos: Vec3; spec?: BlockSpec; index: number }> = [];
+      for (let y = 0; y < size[1]!; y += 1) for (let z = 0; z < size[2]!; z += 1) for (let x = 0; x < size[0]!; x += 1) {
+        const pos: Vec3 = [anchor[0] + off[0] + x, anchor[1] + off[1] + y, anchor[2] + off[2] + z];
+        const f = store.blockAt(pos);
+        out.push({ pos, index: out.length, ...(isUnknown(f) ? {} : { spec: f.value }) });
+      }
+      return out;
+    }
     case 'entities': {
       if (!store.isFresh()) return undefined;
       const self = store.self?.value;

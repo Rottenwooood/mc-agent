@@ -230,3 +230,39 @@ describe('S14 Flow static validation', () => {
     expect(tripped).toBe(true);
   });
 });
+
+describe('S14 review regressions', () => {
+  it('fails an empty flow and stops a single over-budget action', async () => {
+    const store = new FakeStore([]);
+    const empty = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: [], has: () => false, invoke: async () => actionFail('x', 'unused') },
+      hud,
+    });
+    expect((await empty.run({ steps: [] })).effectStatus).toBe('unobservable');
+
+    const slow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: ['x'], has: () => true, invoke: async () => { await new Promise((r) => setTimeout(r, 25)); return actionOk('x'); } },
+      hud,
+      budget: { maxWallMs: 5 },
+    });
+    const result = await slow.run({ steps: [{ op: 'call', action: 'x' }] });
+    expect(result.reason).toBe('budget_exceeded');
+  });
+
+  it('runs finally even when a child action throws', async () => {
+    const store = new FakeStore([]);
+    const calls: string[] = [];
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x', 'cleanup'], has: () => true,
+        invoke: async (name) => { calls.push(name); if (name === 'x') throw new Error('boom'); return actionOk(name); },
+      },
+      hud,
+    });
+    await flow.run({ steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], finally: [{ op: 'call', action: 'cleanup' }] }] });
+    expect(calls).toEqual(['x', 'cleanup']);
+  });
+});

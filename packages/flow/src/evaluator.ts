@@ -11,7 +11,7 @@ import type {
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { evalExpr, evalTri, type GuardEngine } from '@mc-agent/kernel';
+import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
 import type { RawExecutionResult } from '@mc-agent/stdlib';
@@ -34,6 +34,7 @@ export interface FlowEvaluatorOptions {
   store: WorldStore;
   actions: FlowActionInvoker;
   guards?: GuardEngine;
+  lease?: BodyLease;
   hud: AmbientHud;
   budget?: FlowBudget;
 }
@@ -49,6 +50,8 @@ export class FlowEvaluator {
   private readonly trace: StepTraceEntry[] = [];
   private hud: AmbientHud;
   private cancelled = false;
+  private activeSignal: AbortSignal = new AbortController().signal;
+  private runQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: FlowEvaluatorOptions) {
     this.knownActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
@@ -68,6 +71,31 @@ export class FlowEvaluator {
   }
 
   async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
+    const prev = this.runQueue;
+    let release!: () => void;
+    this.runQueue = new Promise<void>((resolve) => { release = resolve; });
+    await prev.catch(() => {});
+    try {
+      return await this.runNow(program, params, report);
+    } finally {
+      release();
+    }
+  }
+
+  private async runNow(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
+    const lease = this.opts.lease ?? this.opts.actions.lease;
+    if (lease) {
+      const name = typeof program === 'string' ? program : program.name ?? 'flow.run';
+      return lease.runScoped(3, `flow:${name}`, async (signal) => {
+        this.activeSignal = signal;
+        return this.runInternal(program, params, report);
+      });
+    }
+    this.activeSignal = new AbortController().signal;
+    return this.runInternal(program, params, report);
+  }
+
+  private async runInternal(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
     const prog = typeof program === 'string' ? this.flows.get(program) : program;
     if (!prog) {
       return this.failResult(typeof program === 'string' ? program : 'flow.run', 'precondition_failed', 'unknown flow');
@@ -81,6 +109,7 @@ export class FlowEvaluator {
     const argError = validateArgs(prog.params, params);
     if (argError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', argError);
     const vars = new Map<string, unknown>(Object.entries(defaults(prog.params, params)));
+    if (prog.steps.length === 0) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', 'flow has no steps');
     this.steps = 0;
     this.startTick = this.opts.store.serverTick;
     this.startWall = Date.now();
@@ -142,13 +171,34 @@ export class FlowEvaluator {
       case 'call': {
         const args: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(stmt.args ?? {})) args[k] = evalExpr(v, { store: this.opts.store, vars });
-        const result = await this.opts.actions.invoke(stmt.action, args, { report: stmt.report });
+        let result: FlowActionResult;
+        if (this.flows.has(stmt.action)) {
+          const sub = this.flows.get(stmt.action)!;
+          const argError = validateArgs(sub.params, args);
+          if (argError) return { failed: true, reason: 'precondition_failed' };
+          const subVars = new Map<string, unknown>(Object.entries(defaults(sub.params, args)));
+          for (const [i, expr] of (sub.preconditions ?? []).entries()) {
+            if (evalTri(expr, { store: this.opts.store, vars: subVars }) !== true) return { failed: true, reason: 'precondition_failed' };
+          }
+          const subOut = await this.execSteps(sub.steps, subVars, sub.name ?? stmt.action);
+          if (subOut.failed || (subOut.result && !actionSucceeded(subOut.result))) return subOut;
+          for (const [i, expr] of (sub.postconditions ?? []).entries()) {
+            if (evalTri(expr, { store: this.opts.store, vars: subVars }) !== true) return { failed: true, reason: 'effect_not_observed' };
+          }
+          const subData = subOut.result?.data;
+          result = subOut.result ?? this.raw(stmt.action, 'pass', 'completed', subData);
+        } else {
+          result = await this.opts.actions.invoke(stmt.action, args, { report: stmt.report, signal: this.activeSignal });
+        }
         this.trace.push({
           phase: stmt.action, action: stmt.action,
           status: result.effectStatus, control: result.controlStatus, ticks: 0,
           ...(result.reason ? { detail: result.reason } : {}),
         });
         if (stmt.save) vars.set(stmt.save, result.data);
+        if (Date.now() - this.startWall > this.budget.maxWallMs || this.opts.store.serverTick - this.startTick > this.budget.maxTicks) {
+          return { failed: true, reason: 'budget_exceeded' };
+        }
         return { result, ...(actionSucceeded(result) ? {} : { failed: true, reason: result.reason }) };
       }
       case 'for_each': {
@@ -209,9 +259,22 @@ export class FlowEvaluator {
         const pop = this.opts.guards?.pushScope({ id, guards });
         try {
           const out = await this.execSteps(stmt.body, vars, tool);
-          if (out.result?.reason === 'guard_tripped' || out.result?.controlStatus === 'interrupted') {
-            if (stmt.onTrip) await this.execSteps(stmt.onTrip, vars, tool);
-            return { ...out, failed: true, reason: 'guard_tripped' };
+          const unsafe = this.opts.guards?.safetyCheck();
+          const tripped = out.result?.reason === 'guard_tripped' || out.result?.controlStatus === 'interrupted' ||
+            (out.failed && unsafe !== undefined && !unsafe.safe);
+          if (tripped) {
+            if (stmt.onTrip) {
+              const savedWall = this.budget.maxWallMs;
+              const savedTicks = this.budget.maxTicks;
+              this.budget.maxWallMs = Math.min(savedWall, 2000);
+              this.budget.maxTicks = Math.min(savedTicks, 100);
+              try { await this.execSteps(stmt.onTrip, vars, tool); }
+              finally { this.budget.maxWallMs = savedWall; this.budget.maxTicks = savedTicks; }
+            }
+            const result = out.result
+              ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const }
+              : undefined;
+            return { ...out, failed: true, reason: 'guard_tripped', ...(result ? { result } : {}) };
           }
           return out;
         } finally {
@@ -219,11 +282,17 @@ export class FlowEvaluator {
         }
       }
       case 'try': {
-        let out = await this.execSteps(stmt.body, vars, tool);
-        if ((out.failed || (out.result && !actionSucceeded(out.result))) && stmt.catch) out = await this.execSteps(stmt.catch, vars, tool);
-        if (stmt.finally) {
-          const fin = await this.execSteps(stmt.finally, vars, tool);
-          if (fin.failed || (fin.result && !actionSucceeded(fin.result))) out = fin;
+        let out: ExecOutcome;
+        try {
+          out = await this.execSteps(stmt.body, vars, tool);
+          if ((out.failed || (out.result && !actionSucceeded(out.result))) && stmt.catch) out = await this.execSteps(stmt.catch, vars, tool);
+        } catch (e) {
+          out = { failed: true, reason: 'backend_error' };
+        } finally {
+          if (stmt.finally) {
+            const fin = await this.execSteps(stmt.finally, vars, tool);
+            if (fin.failed || (fin.result && !actionSucceeded(fin.result))) out = fin;
+          }
         }
         return out;
       }

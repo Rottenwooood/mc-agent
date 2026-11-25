@@ -2,9 +2,10 @@
 
 import type { ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
+import type { BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
 import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
-import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest } from './actions.js';
+import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade } from './actions.js';
 
 export { formatReport, GlassBoxRunner, executeL2 } from './runner.js';
 export { PhaseFailure } from './types.js';
@@ -22,6 +23,10 @@ const HANDLERS: Record<string, L2Handler> = {
   'act.work.smelt_load': (ctx, a) => smeltLoad(ctx, a as never),
   'act.work.smelt_take': (ctx, a) => smeltTake(ctx, a as never),
   'act.inv.collect': (ctx, a) => collect(ctx, a as never),
+  'act.inv.transfer': (ctx, a) => transfer(ctx, a as never),
+  'act.work.enchant': (ctx, a) => enchant(ctx, a as never),
+  'act.work.anvil': (ctx, a) => anvil(ctx, a as never),
+  'act.work.trade': (ctx, a) => trade(ctx, a as never),
   'act.farm.till': (ctx, a) => farmTill(ctx, a as never),
   'act.farm.plant': (ctx, a) => farmPlant(ctx, a as never),
   'act.farm.harvest': (ctx, a) => farmHarvest(ctx, a as never),
@@ -33,6 +38,7 @@ export class StdlibActions {
   constructor(
     private readonly kernel: StdlibKernel,
     private readonly store: WorldStore,
+    private readonly lease?: BodyLease,
   ) {}
 
   has(name: string): boolean {
@@ -56,10 +62,29 @@ export class StdlibActions {
         hud: await this.fallbackHud(),
       };
     }
-    const hud = await this.hud();
-    const runner = new GlassBoxRunner(this.kernel, this.store, opts.signal ?? new AbortController().signal, hud);
-    const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
-    return executeL2(name, report, runner, (ctx) => handler(ctx, args)) as Promise<CompoundActionResult>;
+    const run = async (signal: AbortSignal): Promise<CompoundActionResult> => {
+      const hud = await this.hud();
+      let runner!: GlassBoxRunner;
+      const wrapped = new Proxy(this.kernel, {
+        get: (target, prop, receiver) => {
+          const value = Reflect.get(target, prop, receiver);
+          if (typeof value !== 'function') return value;
+          return (...callArgs: unknown[]) => {
+            const result = value.apply(target, callArgs);
+            if (result && typeof (result as Promise<unknown>).then === 'function') {
+              return (result as Promise<ActionResult>).then((r) => { runner.absorb(r); return r; });
+            }
+            runner.absorb(result as ActionResult);
+            return result;
+          };
+        },
+      });
+      runner = new GlassBoxRunner(wrapped, this.store, signal, hud);
+      const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
+      return executeL2(name, report, runner, (ctx) => handler(ctx, args)) as Promise<CompoundActionResult>;
+    };
+    if (this.lease) return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
+    return run(opts.signal ?? new AbortController().signal);
   }
 
   private async hud(): Promise<AmbientHud> {

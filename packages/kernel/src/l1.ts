@@ -82,6 +82,10 @@ export class L1Kernel {
     this.lastReturnTicket = deps.reflex.ticket();
   }
 
+  get bodyLease(): BodyLease {
+    return this.deps.lease;
+  }
+
   // ---- observation ----
 
   async look(params: LookParams = {}): Promise<ActionResult> {

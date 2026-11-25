@@ -534,6 +534,9 @@ export class WorldStore implements ShellSource {
         return { value: entry.after, source: 'observed', observedTick: entry.tick, coverage: FACT_COVERAGE };
       }
     }
+    if (shell.isOpen(pos)) {
+      return { value: { id: 'minecraft:air' }, source: 'observed', observedTick: this.tick, coverage: FACT_COVERAGE };
+    }
     return unknown('not observed in the active shell');
   }
 

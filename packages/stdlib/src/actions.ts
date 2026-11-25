@@ -11,7 +11,7 @@ import type {
   Vec3,
   WindowState,
 } from '@mc-agent/schema';
-import { isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
+import { invSlotToMenuSlot, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
 import { planRecipe, type WorldStore } from '@mc-agent/world/v2';
 import { resolveTarget } from '@mc-agent/kernel';
 import type { L2Context, RawExecutionResult } from './types.js';
@@ -26,7 +26,19 @@ const fail = (tool: string, hud: AmbientHud, reason: ActionResult['reason'] & st
   tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: detail, hud,
 });
 
-const MENU = (invSlot: number): number => (invSlot < 9 ? 36 + invSlot : invSlot);
+function menuForInv(ctx: L2Context, invSlot: number): number {
+  const win = windowState(ctx);
+  if (!win || win.windowId === 0) return invSlotToMenuSlot(invSlot);
+  const slot = win.slots.find((s) => s.invIndex === invSlot && (s.section === 'main' || s.section === 'hotbar'));
+  if (slot) return slot.menuSlot;
+  // Some test doubles omit player-side metadata; real windows always expose invIndex.
+  if (!win.slots.some((s) => s.invIndex !== undefined)) return invSlot;
+  throw new Error(`invSlot ${invSlot} is not in the current window`);
+}
+
+function checkActive(ctx: L2Context): void {
+  if (ctx.signal.aborted) throw new Error('cancelled');
+}
 const AIR = new Set(['minecraft:air', 'minecraft:cave_air', 'minecraft:void_air']);
 
 function succeeded(r: ActionResult): boolean {
@@ -34,7 +46,15 @@ function succeeded(r: ActionResult): boolean {
 }
 
 function inventory(ctx: L2Context): InvItemStack[] {
-  return ctx.store.inventory?.value ?? [];
+  const direct = ctx.store.inventory?.value ?? [];
+  if (direct.length > 0) return direct;
+  const win = ctx.store.window?.value;
+  if (win && win.windowId > 0) {
+    return win.slots
+      .filter((s): s is typeof s & { invIndex: number; stack: NonNullable<typeof s.stack> } => s.invIndex !== undefined && s.stack !== null)
+      .map((s) => ({ invSlot: s.invIndex, item: s.stack!.item, count: s.stack!.count, ...(s.stack!.meta ? { meta: s.stack!.meta } : {}) }));
+  }
+  return direct;
 }
 
 function windowState(ctx: L2Context): WindowState | undefined {
@@ -59,7 +79,8 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
 }
 
 async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<void> {
-  const r = await ctx.kernel.click(MENU(invSlot), mode, hotbar);
+  checkActive(ctx);
+  const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
 }
 
@@ -100,6 +121,7 @@ export async function distribute(
   for (const slot of target.keys()) {
     const stack = inv.find((s) => s.invSlot === slot);
     if (stack && !sameItem(stack, item)) {
+      if (args.clearOthers !== true) return fail(tool, hud, 'precondition_failed', `target ${slot} holds ${stack.item}; clearOthers is false`);
       const park = emptySlot(inv, targetSlots);
       if (park === undefined) return fail(tool, hud, 'precondition_failed', `no empty slot to clear target ${slot}`);
       await click(ctx, slot, 'left');
@@ -111,6 +133,7 @@ export async function distribute(
 
   const sources = [...model.keys()].sort((a, b) => a - b);
   for (const source of sources) {
+    checkActive(ctx);
     let cursor = model.get(source) ?? 0;
     if (cursor <= 0) continue;
     await click(ctx, source, 'left');
@@ -139,6 +162,7 @@ export async function distribute(
   // The last click's authoritative window/inventory update may trail the receipt by a tick.
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
+    checkActive(ctx);
     const carried = windowState(ctx)?.carried ?? null;
     const inv2 = inventory(ctx);
     const ready = carried === null && args.layout.every((l) => (inv2.find((s) => s.invSlot === l.slot)?.count ?? 0) === l.count);
@@ -163,6 +187,165 @@ export async function distribute(
     };
   }
   return ok(tool, hud, { layout: args.layout, inventory: after });
+}
+
+export async function transfer(
+  ctx: L2Context,
+  args: { target: Target; items: Array<{ item: string; count?: number; metaFilter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean } }>; direction: 'deposit' | 'withdraw' },
+): Promise<RawExecutionResult> {
+  const tool = 'act.inv.transfer';
+  const hud = ctx.hud();
+  const pos = resolveTarget(ctx.store, args.target);
+  if (!pos) return fail(tool, hud, 'precondition_failed', 'container target did not resolve');
+  const opened = await ctx.kernel.useBlock(pos, 'up');
+  if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open container');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
+  const moved: Array<{ item: string; count: number }> = [];
+  try {
+    const win = (): WindowState => windowState(ctx)!;
+    const containerSlots = (): number[] => win().slots.filter((s) => s.section === 'container').map((s) => s.menuSlot);
+    const invSlots = (): number[] => win().slots.filter((s) => s.invIndex !== undefined && (s.section === 'main' || s.section === 'hotbar')).map((s) => s.menuSlot);
+    const matches = (stack: { item: string; count: number; meta?: { damage?: number; enchants?: Record<string, number> } } | null | undefined, item: string, filter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean }): boolean => {
+      if (!stack || normalizeId(stack.item) !== normalizeId(item)) return false;
+      const damage = stack.meta?.damage;
+      if (filter?.minDamage !== undefined && (damage ?? 0) < filter.minDamage) return false;
+      if (filter?.maxDamage !== undefined && (damage ?? 0) > filter.maxDamage) return false;
+      if (filter?.enchanted === true && Object.keys(stack.meta?.enchants ?? {}).length === 0) return false;
+      if (filter?.enchanted === false && Object.keys(stack.meta?.enchants ?? {}).length > 0) return false;
+      return true;
+    };
+    for (const want of args.items) {
+      const count = Math.max(1, want.count ?? 1);
+      const sourcePool = args.direction === 'deposit' ? invSlots() : containerSlots();
+      const destPool = args.direction === 'deposit' ? containerSlots() : invSlots();
+      let left = count;
+      for (const src of sourcePool) {
+        if (left <= 0) break;
+        const stack = win().slots.find((s) => s.menuSlot === src)?.stack;
+        if (!matches(stack, want.item, want.metaFilter)) continue;
+        const n = Math.min(left, stack!.count);
+        // A left click picks the stack up; right clicks place one item at a time.
+        await ctx.kernel.click(src, 'left');
+        for (let i = 0; i < n; i += 1) {
+          const dest = destPool.find((slot) => {
+            const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
+            return !s || (normalizeId(s.item) === normalizeId(want.item) && s.count < 64);
+          });
+          if (dest === undefined) {
+            if (win().carried) await ctx.kernel.click(src, 'left');
+            return fail(tool, hud, 'precondition_failed', 'no destination slot');
+          }
+          await ctx.kernel.click(dest, 'right');
+        }
+        if (win().carried) await ctx.kernel.click(src, 'left');
+        await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000);
+        left -= n;
+        moved.push({ item: want.item, count: n });
+      }
+      if (left > 0) return fail(tool, hud, 'precondition_failed', `not enough ${want.item}`);
+    }
+    await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000);
+    if (win().carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after transfer');
+    return ok(tool, hud, { moved, direction: args.direction });
+  } finally {
+    await ctx.kernel.close();
+  }
+}
+
+export async function enchant(
+  ctx: L2Context,
+  args: { target: Target; item?: string; lapis?: string; option?: number },
+): Promise<RawExecutionResult> {
+  const tool = 'act.work.enchant';
+  const hud = ctx.hud();
+  const pos = resolveTarget(ctx.store, args.target);
+  if (!pos) return fail(tool, hud, 'precondition_failed', 'enchanting table target did not resolve');
+  const opened = await ctx.kernel.useBlock(pos, 'up');
+  if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open enchanting table');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'enchant window did not open');
+  try {
+    const state = windowState(ctx)!;
+    const itemSlot = state.slots.find((s) => s.section === 'enchant_item')?.menuSlot;
+    const lapisSlot = state.slots.find((s) => s.section === 'enchant_lapis')?.menuSlot;
+    if (itemSlot === undefined || lapisSlot === undefined) return fail(tool, hud, 'precondition_failed', 'enchant slots missing');
+    if (args.item) await loadSlot(ctx, itemSlot, args.item, 1);
+    if (args.lapis) await loadSlot(ctx, lapisSlot, args.lapis, 1);
+    const option = args.option ?? 0;
+    const button = await ctx.kernel.button(option);
+    if (!succeeded(button)) return fail(tool, hud, button.reason ?? 'effect_not_observed', button.reasonDetail ?? 'enchant button rejected');
+    const after = windowState(ctx)!.slots.find((s) => s.menuSlot === itemSlot)?.stack;
+    if (!after || Object.keys(after.meta?.enchants ?? {}).length === 0) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'enchantment not observed', hud };
+    return ok(tool, hud, { item: after.item, enchants: after.meta?.enchants ?? {} });
+  } finally {
+    await ctx.kernel.close();
+  }
+}
+
+export async function anvil(
+  ctx: L2Context,
+  args: { target: Target; item?: string; material?: string; name?: string; count?: number },
+): Promise<RawExecutionResult> {
+  const tool = 'act.work.anvil';
+  const hud = ctx.hud();
+  const pos = resolveTarget(ctx.store, args.target);
+  if (!pos) return fail(tool, hud, 'precondition_failed', 'anvil target did not resolve');
+  const opened = await ctx.kernel.useBlock(pos, 'up');
+  if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open anvil');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'anvil window did not open');
+  try {
+    const state = windowState(ctx)!;
+    const in1 = state.slots.find((s) => s.section === 'anvil_in1')?.menuSlot;
+    const in2 = state.slots.find((s) => s.section === 'anvil_in2')?.menuSlot;
+    const out = state.slots.find((s) => s.section === 'anvil_out')?.menuSlot;
+    if (in1 === undefined || in2 === undefined || out === undefined) return fail(tool, hud, 'precondition_failed', 'anvil slots missing');
+    if (args.item) await loadSlot(ctx, in1, args.item, args.count ?? 1);
+    if (args.material) await loadSlot(ctx, in2, args.material, 1);
+    if (args.name) {
+      const renamed = await ctx.kernel.rename(args.name);
+      if (!succeeded(renamed)) return fail(tool, hud, renamed.reason ?? 'effect_not_observed', renamed.reasonDetail ?? 'rename rejected');
+    }
+    const before = inventory(ctx);
+    const result = windowState(ctx)!.slots.find((s) => s.menuSlot === out)?.stack;
+    if (!result) return fail(tool, hud, 'precondition_failed', 'anvil has no result');
+    const clicked = await ctx.kernel.click(out, 'shift_left');
+    if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'anvil output rejected');
+    const after = await waitInventory(ctx, (inv) => inv.some((s) => normalizeId(s.item) === normalizeId(result.item) && (s.meta?.customName === result.meta?.customName)), 1500);
+    if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'anvil output not observed', hud };
+    return ok(tool, hud, { result });
+  } finally {
+    await ctx.kernel.close();
+  }
+}
+
+export async function trade(
+  ctx: L2Context,
+  args: { target?: Target; entityId?: number; index: number },
+): Promise<RawExecutionResult> {
+  const tool = 'act.work.trade';
+  const hud = ctx.hud();
+  let entityId = args.entityId;
+  if (entityId === undefined && args.target?.kind === 'entity') entityId = args.target.id;
+  if (entityId === undefined) return fail(tool, hud, 'precondition_failed', 'trade needs entityId or entity target');
+  const used = await ctx.kernel.useEntity(entityId);
+  if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'precondition_failed', used.reasonDetail ?? 'could not open trade');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'trade window did not open');
+  try {
+    const state = windowState(ctx)!;
+    const offer = state.merchant?.offers[args.index];
+    if (!offer) return fail(tool, hud, 'precondition_failed', `trade offer ${args.index} missing`);
+    const selected = await ctx.kernel.trade(args.index);
+    if (!succeeded(selected)) return fail(tool, hud, selected.reason ?? 'effect_not_observed', selected.reasonDetail ?? 'trade selection rejected');
+    const out = state.slots.find((s) => s.section === 'trade_out')?.menuSlot;
+    if (out === undefined) return fail(tool, hud, 'precondition_failed', 'trade output slot missing');
+    const before = inventory(ctx);
+    const clicked = await ctx.kernel.click(out, 'shift_left');
+    if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'trade output rejected');
+    const after = await waitInventory(ctx, (inv) => inv.filter((s) => normalizeId(s.item) === normalizeId(offer.result.item)).reduce((n, s) => n + s.count, 0) > before.filter((s) => normalizeId(s.item) === normalizeId(offer.result.item)).reduce((n, s) => n + s.count, 0), 1500);
+    if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade result not observed', hud };
+    return ok(tool, hud, { result: offer.result, uses: offer.uses });
+  } finally {
+    await ctx.kernel.close();
+  }
 }
 
 export async function equip(
@@ -226,6 +409,11 @@ export async function placeBlock(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const self0 = ctx.store.self?.value;
+  if (args.autoApproach !== false && self0 && Math.hypot(self0.pos[0] - pos[0] - 0.5, self0.pos[1] - pos[1], self0.pos[2] - pos[2] - 0.5) > 4.5) {
+    const nav = await ctx.kernel.walk({ kind: 'cell', pos }, 3.5);
+    if (!succeeded(nav)) return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach placement');
+  }
   const current = ctx.store.blockAt(pos);
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
   if (matchBlockSpec(current.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
@@ -236,11 +424,40 @@ export async function placeBlock(
     const mined = await ctx.kernel.mine(pos);
     if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
   }
-  const self = ctx.store.self?.value;
-  if (self && self.feetCell[0] === pos[0] && self.feetCell[1] === pos[1] && self.feetCell[2] === pos[2]) {
-    return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
+  let self = ctx.store.self?.value;
+  if (self && ((self.feetCell[0] === pos[0] && self.feetCell[2] === pos[2] && (self.feetCell[1] === pos[1] || self.feetCell[1] + 1 === pos[1])))) {
+    const retreats: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
+    let moved = false;
+    for (const d of retreats) {
+      const r = await ctx.kernel.walk({ kind: 'cell', pos: [pos[0] + d[0], pos[1], pos[2] + d[2]] }, 0.45);
+      if (succeeded(r)) { moved = true; break; }
+    }
+    if (!moved) return fail(tool, hud, 'precondition_failed', 'player occupies target cell and cannot retreat');
+    self = ctx.store.self?.value;
+    if (self && self.feetCell[0] === pos[0] && self.feetCell[2] === pos[2] && (self.feetCell[1] === pos[1] || self.feetCell[1] + 1 === pos[1])) {
+      return fail(tool, hud, 'precondition_failed', 'player still occupies target cell');
+    }
   }
 
+  if (args.block.props?.facing) {
+    const horizontal: Record<string, Vec3> = {
+      north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0],
+    };
+    const d = horizontal[args.block.props.facing];
+    if (d) {
+      // Player look direction determines the placed stair's facing; stand on the
+      // opposite side so the look ray points along the requested facing.
+      const stand: Vec3 = [pos[0] - d[0], pos[1], pos[2] - d[2]];
+      const walked = await ctx.kernel.walk({ kind: 'cell', pos: stand }, 0.45);
+      if (!succeeded(walked)) return fail(tool, hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'cannot stand opposite desired facing');
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const self = ctx.store.self?.value;
+        if (self && self.feetCell[0] === stand[0] && self.feetCell[1] === stand[1] && self.feetCell[2] === stand[2]) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
   const item = normalizeId(args.block.id);
   const inv = inventory(ctx);
   const stack = inv.find((s) => sameItem(s, item) && s.count > 0);
@@ -251,10 +468,13 @@ export async function placeBlock(
   const selected = await ctx.kernel.select(stack.invSlot < 9 ? stack.invSlot : 0);
   if (!succeeded(selected)) return fail(tool, hud, 'precondition_failed', selected.reasonDetail ?? 'select block failed');
 
-  const candidates: Array<[Vec3, Face]> = [
-    [[0, -1, 0], 'up'], [[0, 1, 0], 'down'], [[0, 0, -1], 'south'],
-    [[0, 0, 1], 'north'], [[-1, 0, 0], 'east'], [[1, 0, 0], 'west'],
+  const half = args.block.props?.half ?? args.block.props?.type;
+  const side: Array<[Vec3, Face]> = [
+    [[0, 0, -1], 'south'], [[0, 0, 1], 'north'], [[-1, 0, 0], 'east'], [[1, 0, 0], 'west'],
   ];
+  const candidates: Array<[Vec3, Face]> = half === 'top'
+    ? [...side, [[0, -1, 0], 'up'], [[0, 1, 0], 'down']]
+    : [[[0, -1, 0], 'up'], [[0, 1, 0], 'down'], ...side];
   let ref: { pos: Vec3; face: Face; block: BlockSpec } | undefined;
   for (const [d, face] of candidates) {
     const p: Vec3 = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
@@ -265,7 +485,7 @@ export async function placeBlock(
     break;
   }
   if (!ref) return fail(tool, hud, 'blocked_by_obstacle', 'no reference face');
-  const uv: [number, number] = args.block.props?.type === 'top' ? [0.5, 0.8] : args.block.props?.type === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
+  const uv: [number, number] = half === 'top' ? [0.5, 0.8] : half === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
   const placed = await ctx.kernel.useBlock(ref.pos, ref.face, {
     hitUv: uv,
     ...(ref.block.id.includes('chest') || ref.block.id.includes('furnace') || ref.block.id.includes('crafting_table') ? { sneak: true } : {}),
@@ -333,31 +553,93 @@ export async function goto(
   if (!args.allowMine && !args.allowBridge) {
     return fail(tool, walked.hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'pure walk has no path');
   }
-  // Terrain navigation is intentionally bounded and only runs after pure walking fails.
+  // Bounded 3D terrain planner (spec §7.2): A* over observed cells, no fixed-direction digging.
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
-  const direction: Vec3 = [Math.sign(pos[0] - self.feetCell[0]), 0, Math.sign(pos[2] - self.feetCell[2])];
-  if (direction[0] === 0 && direction[2] === 0) return fail(tool, walked.hud, 'no_path', 'no horizontal path');
-  let cur: Vec3 = [self.feetCell[0], self.feetCell[1], self.feetCell[2]];
-  const maxSteps = Math.max(1, Math.min(4000, args.maxSteps ?? 64));
-  for (let i = 0; i < maxSteps && (cur[0] !== pos[0] || cur[2] !== pos[2]); i += 1) {
-    const next: Vec3 = [cur[0] + direction[0], cur[1], cur[2] + direction[2]];
+  const startPos: Vec3 = [self.feetCell[0], self.feetCell[1], self.feetCell[2]];
+  const maxNodes = Math.max(1, Math.min(4000, args.maxSteps ?? 4000));
+  const allowMine = args.allowMine === true;
+  const allowBridge = args.allowBridge === true;
+  const key = (p: Vec3) => `${p[0]},${p[1]},${p[2]}`;
+  const solid = (p: Vec3): BlockSpec | undefined | null => {
+    const f = ctx.store.blockAt(p);
+    if (isUnknown(f)) return undefined;
+    if (AIR.has(normalizeId(f.value.id))) return null;
+    return f.value;
+  };
+  const blockedByHazard = (p: Vec3): boolean => {
+    const f = ctx.store.blockAt(p);
+    return !isUnknown(f) && (ctx.store.hazards.isHazard(f.value) || ctx.store.hazards.isFluid(f.value));
+  };
+  const canUse = (p: Vec3, standing: boolean): boolean => {
+    if (blockedByHazard(p) || blockedByHazard([p[0], p[1] + 1, p[2]])) return false;
+    if (!standing) return true;
+    const feet = solid(p);
+    const head = solid([p[0], p[1] + 1, p[2]]);
+    if (feet === undefined || head === undefined) return false;
+    if (feet && !allowMine) return false;
+    if (head && !allowMine) return false;
+    const floor = solid([p[0], p[1] - 1, p[2]]);
+    if (floor === null && !allowBridge) return false;
+    return floor !== undefined;
+  };
+  const h = (p: Vec3) => Math.abs(p[0] - pos[0]) + Math.abs(p[1] - pos[1]) + Math.abs(p[2] - pos[2]);
+  const open = new Map<string, { p: Vec3; g: number; f: number; parent?: string }>();
+  const nodes = new Map<string, { p: Vec3; g: number; f: number; parent?: string }>();
+  const closed = new Set<string>();
+  const startNode = { p: startPos, g: 0, f: h(startPos) };
+  open.set(key(startPos), startNode);
+  nodes.set(key(startPos), startNode);
+  let found: string | undefined;
+  let visited = 0;
+  while (open.size > 0 && visited < maxNodes) {
+    let bestKey: string | undefined;
+    let best: { p: Vec3; g: number; f: number; parent?: string } | undefined;
+    for (const [k, n] of open) if (!best || n.f < best.f) { best = n; bestKey = k; }
+    if (!best || bestKey === undefined) break;
+    open.delete(bestKey);
+    if (closed.has(bestKey)) continue;
+    closed.add(bestKey);
+    visited += 1;
+    if (best.p[0] === pos[0] && best.p[2] === pos[2] && best.p[1] === pos[1]) { found = bestKey; break; }
+    const dirs: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
+    for (const d of dirs) for (const dy of [0, 1, -1]) {
+      const q: Vec3 = [best.p[0] + d[0], best.p[1] + dy, best.p[2] + d[2]];
+      if (Math.abs(q[0] - startPos[0]) + Math.abs(q[1] - startPos[1]) + Math.abs(q[2] - startPos[2]) > maxNodes) continue;
+      if (!canUse(q, true)) continue;
+      const k = key(q);
+      if (closed.has(k)) continue;
+      const g = best.g + 1 + (dy === 0 ? 0 : 1);
+      const prev = open.get(k);
+      if (!prev || g < prev.g) { const node = { p: q, g, f: g + h(q), parent: bestKey }; open.set(k, node); nodes.set(k, node); }
+    }
+  }
+  if (!found) return fail(tool, walked.hud, 'no_path', 'terrain planner exhausted without a path');
+  const path: Vec3[] = [];
+  for (let k: string | undefined = found; k; ) {
+    const n = nodes.get(k);
+    if (!n) break;
+    path.push(n.p);
+    k = n.parent;
+  }
+  path.reverse();
+  let cur = startPos;
+  for (const next of path.slice(1)) {
+    checkActive(ctx);
     const feet = ctx.store.blockAt(next);
     const head = ctx.store.blockAt([next[0], next[1] + 1, next[2]]);
-    if (isUnknown(feet) || isUnknown(head)) return fail(tool, hud, 'insufficient_evidence', 'terrain unknown');
+    if (isUnknown(feet) || isUnknown(head)) return fail(tool, hud, 'insufficient_evidence', 'terrain unknown during execution');
     if (!AIR.has(normalizeId(feet.value.id))) {
-      if (!args.allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'blocked without allowMine');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: next }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
     }
-    if (!AIR.has(normalizeId(head.value.id))) {
-      if (!args.allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'head blocked without allowMine');
+    const headAfter = ctx.store.blockAt([next[0], next[1] + 1, next[2]]);
+    if (!isUnknown(headAfter) && !AIR.has(normalizeId(headAfter.value.id))) {
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] + 1, next[2]] }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
     }
     const floor = ctx.store.blockAt([next[0], next[1] - 1, next[2]]);
     if (!isUnknown(floor) && AIR.has(normalizeId(floor.value.id))) {
-      if (!args.allowBridge) return fail(tool, hud, 'blocked_by_obstacle', 'gap without allowBridge');
       const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: 'minecraft:cobblestone' } });
       if (!succeeded(placed)) return placed;
     }
@@ -365,8 +647,8 @@ export async function goto(
     if (!succeeded(step)) return fail(tool, step.hud, step.reason ?? 'no_path', step.reasonDetail ?? 'terrain step failed');
     cur = next;
   }
-  if (cur[0] !== pos[0] || cur[2] !== pos[2]) return fail(tool, hud, 'no_path', 'terrain path budget exhausted');
-  return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav' });
+  if (cur[0] !== pos[0] || cur[2] !== pos[2] || cur[1] !== pos[1]) return fail(tool, hud, 'no_path', 'terrain path did not reach target');
+  return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav', nodes: visited });
 }
 
 export async function craft(
@@ -386,11 +668,32 @@ export async function craft(
   if (plan.requiresTable) {
     if (args.table) tablePos = resolveTarget(ctx.store, args.table);
     else tablePos = findNearby(ctx.store, 'minecraft:crafting_table', 6);
+    if (!tablePos && args.autoPlaceTable) {
+      const table = inventory(ctx).find((s) => normalizeId(s.item) === 'minecraft:crafting_table');
+      if (table) {
+        const self = ctx.store.self?.value;
+        if (self) {
+          for (const d of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1]] as const) {
+            const p: Vec3 = [self.feetCell[0] + d[0], self.feetCell[1], self.feetCell[2] + d[2]];
+            const f = ctx.store.blockAt(p);
+            if (isUnknown(f) || !AIR.has(normalizeId(f.value.id))) continue;
+            const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: p }, block: { id: 'minecraft:crafting_table' }, autoApproach: false });
+            if (succeeded(placed)) { tablePos = p; break; }
+          }
+        }
+      }
+    }
     if (!tablePos) return { ...fail(tool, hud, 'precondition_failed', 'crafting table required'), failedPhase: 'acquire_table' };
     const opened = await ctx.kernel.useBlock(tablePos, 'up');
-    if (!succeeded(opened)) return fail(tool, opened.hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open table');
+    if (!succeeded(opened)) return { ...fail(tool, opened.hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open table'), failedPhase: 'acquire_table' };
     const ready = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
-    if (!ready) return fail(tool, hud, 'insufficient_evidence', 'crafting window did not open');
+    if (!ready) return { ...fail(tool, hud, 'insufficient_evidence', 'crafting window did not open'), failedPhase: 'acquire_table' };
+    // Opening a menu can deliver window_id before the player inventory snapshot; wait for
+    // the authoritative player-side stacks before planning clicks.
+    const invDeadline = Date.now() + 1000;
+    while (Date.now() < invDeadline && inventory(ctx).length === 0) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
   } else if (windowState(ctx)?.windowId !== 0) {
     const closed = await ctx.kernel.close();
     if (!succeeded(closed)) return fail(tool, hud, 'precondition_failed', 'could not close window');
@@ -401,11 +704,13 @@ export async function craft(
   try {
     // Place the whole batch once; the result slot is then shift-clicked `times` times.
     for (const ing of plan.ingredients) {
+      checkActive(ctx);
       const stack = inventory(ctx).find((s) => sameItem(s, ing.item) && s.count >= ing.count);
       if (!stack) throw new Error(`missing ingredient ${ing.item}`);
       await click(ctx, stack.invSlot, 'left');
       for (let i = 0; i < ing.count; i += 1) await ctx.kernel.click(craftSlot(plan, ing.slot, i), 'right');
       await click(ctx, stack.invSlot, 'left');
+      await waitInventory(ctx, (inv) => inv.length > 0, 1000);
     }
     for (let round = 0; round < plan.times; round += 1) {
       const out = await ctx.kernel.click(0, 'shift_left');
@@ -425,9 +730,13 @@ export async function craft(
   }
 }
 
-function craftSlot(plan: { recipe: { width?: number }; ingredients: Array<{ slot?: number }> }, slot: number | undefined, fallback: number): number {
-  if (slot !== undefined) return slot + 1;
-  return fallback + 1;
+function craftSlot(plan: { recipe: { width?: number }; requiresTable?: boolean }, slot: number | undefined, fallback: number): number {
+  const grid = plan.requiresTable ? 3 : 2;
+  if (slot !== undefined) {
+    const width = plan.recipe.width ?? grid;
+    return 1 + Math.floor(slot / width) * grid + (slot % width);
+  }
+  return 1 + fallback;
 }
 
 export async function smeltLoad(
@@ -442,18 +751,56 @@ export async function smeltLoad(
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open furnace');
   const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
+  let loadedInput = args.input?.count ?? 0;
   try {
     const state = windowState(ctx)!;
     const inputSlot = state.slots.find((s) => s.section === 'input')?.menuSlot;
     const fuelSlot = state.slots.find((s) => s.section === 'fuel')?.menuSlot;
     if (inputSlot === undefined || fuelSlot === undefined) return fail(tool, hud, 'precondition_failed', 'furnace slots missing');
+    const beforeInv = inventory(ctx);
+    const beforeInput = args.input ? itemCount(beforeInv, args.input.item) : 0;
+    const beforeFuel = args.fuel ? itemCount(beforeInv, args.fuel.item) : 0;
     if (args.input) await loadSlot(ctx, inputSlot, args.input.item, args.input.count ?? 1);
     if (args.fuel) await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1);
+    await waitWindow(ctx, (w) => {
+      if (!w || w.windowId === 0) return false;
+      const okInput = !args.input || (() => { const st = w.slots.find((s) => s.menuSlot === inputSlot)?.stack; return !!st && sameItem(st, args.input.item) && st.count >= (args.input.count ?? 1); })();
+      const okFuel = !args.fuel || (() => { const st = w.slots.find((s) => s.menuSlot === fuelSlot)?.stack; return !!st && sameItem(st, args.fuel.item) && st.count >= (args.fuel.count ?? 1); })();
+      return okInput && okFuel;
+    }, 2000);
+    await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000);
+    const after = windowState(ctx)!;
+    const inNow = after.slots.find((s) => s.menuSlot === inputSlot)?.stack;
+    loadedInput = inNow?.count ?? loadedInput;
+    const fuelNow = after.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
+    // Real furnace windows expose player inventory metadata; strict confirmation is only
+    // possible when the window carries that authoritative player-side shape.
+    const strict = after.slots.some((s) => s.invIndex !== undefined);
+    if (strict) {
+      const inputMoved = args.input ? beforeInput - itemCount(inventory(ctx), args.input.item) : 0;
+      const fuelMoved = args.fuel ? beforeFuel - itemCount(inventory(ctx), args.fuel.item) : 0;
+      if (args.input && !((inNow && sameItem(inNow, args.input.item) && inNow.count >= (args.input.count ?? 1)) || inputMoved >= (args.input.count ?? 1))) {
+        return fail(tool, hud, 'effect_not_observed', 'input slot did not reach requested count');
+      }
+      if (args.fuel && !((fuelNow && sameItem(fuelNow, args.fuel.item) && fuelNow.count >= (args.fuel.count ?? 1)) || fuelMoved >= (args.fuel.count ?? 1))) {
+        return fail(tool, hud, 'effect_not_observed', 'fuel slot did not reach requested count');
+      }
+      if (after.carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after loading furnace');
+    }
+  } catch (e) {
+    const message = String((e as Error)?.message ?? e);
+    return fail(tool, hud, /already holds|missing|no empty/.test(message) ? 'precondition_failed' : 'effect_not_observed', message);
   } finally {
     await ctx.kernel.close();
   }
-  const watchId = args.watchId ?? `smelt:${pos.join(',')}`;
-  const ticks = Math.max(1, (args.input?.count ?? 1) * 200);
+  const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
+  let cookingTicks = 200;
+  if (args.input) {
+    const rec = await ctx.kernel.recipes(args.input.item, { includeSmelting: true });
+    const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
+    cookingTicks = recipes.find((r) => r.kind === 'smelting')?.cookingTicks ?? 200;
+  }
+  const ticks = Math.max(1, Math.max(1, loadedInput) * cookingTicks);
   ctx.kernel.addWatch(watchId, {
     kind: 'any_of',
     branches: [
@@ -478,30 +825,51 @@ export async function smeltTake(
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
   try {
     const state = windowState(ctx)!;
-    const output = state.slots.find((s) => s.section === 'output')?.menuSlot;
-    if (output === undefined) return fail(tool, hud, 'precondition_failed', 'output slot missing');
+    const sectionSlot = (section: 'output' | 'input' | 'fuel'): number | undefined => state.slots.find((s) => s.section === section)?.menuSlot;
     const before = inventory(ctx);
-    const clicked = await ctx.kernel.click(output, 'shift_left');
-    if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'take rejected');
-    const after = await waitInventory(ctx, (inv) => inv.length !== before.length || inv.some((s, i) => s.count !== before[i]?.count), 1500);
-    if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'output not observed', hud };
-    return ok(tool, hud, { resolvedPos: pos });
+    const countOf = (inv: typeof before, item: string) => inv.filter((s) => normalizeId(s.item) === normalizeId(item)).reduce((n, s) => n + s.count, 0);
+    const wanted: Array<{ section: 'output' | 'input' | 'fuel'; take: boolean }> = [
+      { section: 'output', take: args.takeOutput !== false },
+      { section: 'input', take: args.takeInput === true },
+      { section: 'fuel', take: args.takeFuel === true },
+    ];
+    const taken: Array<{ section: string; item: string; count: number }> = [];
+    for (const entry of wanted) {
+      if (!entry.take) continue;
+      const slot = sectionSlot(entry.section);
+      if (slot === undefined) continue;
+      const stack = state.slots.find((s) => s.menuSlot === slot)?.stack;
+      if (!stack) continue;
+      const clicked = await ctx.kernel.click(slot, 'shift_left');
+      if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? `take ${entry.section} rejected`);
+      await waitInventory(ctx, (inv) => countOf(inv, stack.item) > countOf(before, stack.item), 1500);
+      const delta = countOf(inventory(ctx), stack.item) - countOf(before, stack.item);
+      if (delta <= 0) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `${entry.section} output not observed`, hud };
+      taken.push({ section: entry.section, item: stack.item, count: delta });
+    }
+    if (taken.length === 0) return noOp(tool, hud, { resolvedPos: pos, taken });
+    return ok(tool, hud, { resolvedPos: pos, taken });
   } finally {
     await ctx.kernel.close();
   }
 }
 
 async function loadSlot(ctx: L2Context, menuSlot: number, item: string, count: number): Promise<void> {
+  const existing = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack ?? null;
+  if (existing && !sameItem(existing, item)) throw new Error(`slot ${menuSlot} already holds ${existing.item}`);
+  const missing = Math.max(0, count - (existing?.count ?? 0));
+  if (missing === 0) return;
   const stack = inventory(ctx).find((s) => sameItem(s, item));
   if (!stack) throw new Error(`missing ${item}`);
   await click(ctx, stack.invSlot, 'left');
-  for (let i = 0; i < count; i += 1) await ctx.kernel.click(menuSlot, 'right');
+  for (let i = 0; i < missing; i += 1) await ctx.kernel.click(menuSlot, 'right');
   await click(ctx, stack.invSlot, 'left');
 }
 
 async function waitInventory(ctx: L2Context, pred: (inv: InvItemStack[]) => boolean, ms: number): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
+    if (ctx.signal.aborted) return false;
     if (pred(inventory(ctx))) return true;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -511,6 +879,7 @@ async function waitInventory(ctx: L2Context, pred: (inv: InvItemStack[]) => bool
 async function waitWindow(ctx: L2Context, pred: (w: WindowState | undefined) => boolean, ms: number): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
+    if (ctx.signal.aborted) return false;
     if (pred(windowState(ctx))) return true;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -565,9 +934,16 @@ export async function collect(
   const unreachable: Array<{ id: number; item: string; pos: Vec3 }> = [];
   let picked = 0;
   for (const drop of drops) {
+    const item = drop.itemDrop?.item ?? '';
+    const before = item ? itemCount(inventory(ctx), item) : 0;
     const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(drop.pos[0]), Math.floor(drop.pos[1]), Math.floor(drop.pos[2])] }, 1.5);
     if (!succeeded(walked)) {
-      unreachable.push({ id: drop.id, item: drop.itemDrop?.item ?? '', pos: drop.pos });
+      unreachable.push({ id: drop.id, item, pos: drop.pos });
+      continue;
+    }
+    const got = item ? await waitInventory(ctx, (inv) => itemCount(inv, item) > before || !ctx.store.entityList().some((e) => e.id === drop.id), 1000) : true;
+    if (!got) {
+      unreachable.push({ id: drop.id, item, pos: drop.pos });
       continue;
     }
     picked += 1;
@@ -599,7 +975,12 @@ export async function farmPlant(ctx: L2Context, args: { target: Target; seed: st
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'plant rejected');
-  return ok(tool, hud, { resolvedPos: pos });
+  const after = await waitBlock(ctx, pos, (spec) => {
+    const id = normalizeId(spec.id);
+    return id.includes('wheat') || id.includes('carrot') || id.includes('potato') || id.includes('beetroot') || id.includes('melon_stem') || id.includes('pumpkin_stem');
+  }, 1500);
+  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'crop not observed', hud };
+  return ok(tool, hud, { resolvedPos: pos, crop: after.id });
 }
 
 export async function farmHarvest(ctx: L2Context, args: { target: Target }): Promise<RawExecutionResult> {

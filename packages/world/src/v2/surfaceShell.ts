@@ -7,6 +7,8 @@ import { isUnknown } from '@mc-agent/schema';
 import type { ExposedCell, ShellSnapshot, ShellSource } from './types.js';
 import { FACE_DELTA, FACE_ORDER, bboxOf, boxDiff, expandBox, inBox, key } from './util.js';
 
+const OPPOSITE: Record<Face, Face> = { up: 'down', down: 'up', north: 'south', south: 'north', east: 'west', west: 'east' };
+
 export interface SurfaceShellOptions {
   radius?: number;
   halfHeight?: number;
@@ -72,6 +74,17 @@ export class SurfaceShell {
 
   contains(pos: Vec3): boolean {
     return this.cells.has(key(pos));
+  }
+
+  /** A covered cell with no exposed solid but a neighbouring exposed face is visible empty space. */
+  isOpen(pos: Vec3): boolean {
+    if (!this.valid || !this.coverage || !inBox(pos, this.coverage) || this.cells.has(key(pos))) return false;
+    for (const face of FACE_ORDER) {
+      const d = FACE_DELTA[face];
+      const n = this.cells.get(key([pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]));
+      if (n && n.faces.includes(OPPOSITE[face])) return true;
+    }
+    return false;
   }
 
   /**

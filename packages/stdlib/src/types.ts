@@ -23,11 +23,15 @@ export interface StdlibKernel {
   raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
   recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<ActionResult>;
   walk(target: Target, range?: number): Promise<ActionResult>;
+  aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<ActionResult>;
   mine(pos: Vec3, face?: Face): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   select(slot: number): Promise<ActionResult>;
   click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number): Promise<ActionResult>;
+  button(buttonId: number): Promise<ActionResult>;
+  rename(text: string): Promise<ActionResult>;
+  trade(index: number): Promise<ActionResult>;
   close(onCursorFull?: 'abort' | 'drop'): Promise<ActionResult>;
   stop(): Promise<ActionResult>;
   addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;

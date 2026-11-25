@@ -7,6 +7,7 @@ export type FlowActionResult = ActionResult | CompoundActionResult;
 
 export interface FlowActionInvoker {
   readonly names: readonly string[];
+  readonly lease?: import('@mc-agent/kernel').BodyLease;
   has(name: string): boolean;
   invoke(name: string, args: Record<string, unknown>, opts?: { report?: 'detail' | 'compact'; signal?: AbortSignal }): Promise<FlowActionResult>;
 }
@@ -16,10 +17,14 @@ export class KernelActionInvoker implements FlowActionInvoker {
   private readonly l2: StdlibActions;
 
   constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
-    this.l2 = new StdlibActions(kernel, world);
+    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease);
   }
 
   readonly names = [...L1_NAMES, ...L2_ACTIONS];
+
+  get lease(): import('@mc-agent/kernel').BodyLease {
+    return this.kernel.bodyLease;
+  }
 
   has(name: string): boolean {
     return name.startsWith('act.') ? this.l2.has(name) : L1_NAMES.has(name);

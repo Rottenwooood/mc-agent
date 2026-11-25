@@ -1,6 +1,7 @@
 import type {
   ActionResult,
   AmbientHud,
+  WatchAlert,
   CompoundActionResult,
   ReportMode,
   StepTraceEntry,
@@ -48,6 +49,7 @@ export class GlassBoxRunner {
   readonly trace: StepTraceEntry[] = [];
   failedPhase?: string;
   private currentHud: AmbientHud;
+  private readonly alerts: WatchAlert[] = [];
 
   constructor(
     private readonly kernel: StdlibKernel,
@@ -64,7 +66,7 @@ export class GlassBoxRunner {
       store: this.store,
       signal: this.signal,
       phase: (name, fn) => this.phase(name, fn),
-      hud: () => this.currentHud,
+      hud: () => this.mergedHud(),
     };
   }
 
@@ -72,7 +74,16 @@ export class GlassBoxRunner {
     this.currentHud = hud;
   }
 
-  private async phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T> {
+  absorb(result: ActionResult | undefined): void {
+    if (result?.hud?.alerts?.length) this.alerts.push(...result.hud.alerts);
+  }
+
+  mergedHud(): AmbientHud {
+    if (this.alerts.length === 0) return this.currentHud;
+    return { ...this.currentHud, alerts: [...this.currentHud.alerts, ...this.alerts.splice(0)] };
+  }
+
+  async phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T> {
     const start = Date.now();
     const result = await fn();
     this.trace.push({
@@ -97,13 +108,29 @@ export async function executeL2<T>(
   fn: (ctx: L2Context) => Promise<RawExecutionResult<T>>,
 ): Promise<CompoundActionResult<T>> {
   try {
-    const raw = await fn(runner.context());
+    const raw = await runner.phase(tool, async () => {
+      const r = await fn(runner.context());
+      return {
+        ok: r.controlStatus === 'completed' && (r.effectStatus === 'pass' || r.effectStatus === 'no_op'),
+        value: r,
+        effectStatus: r.effectStatus,
+        controlStatus: r.controlStatus,
+        ...(r.reason ? { reason: r.reason } : {}),
+        ...(r.reasonDetail ? { detail: r.reasonDetail } : {}),
+        ...(r.evidence ? { evidence: r.evidence } : {}),
+      };
+    });
     runner.setHud(raw.hud);
-    return formatReport({ ...raw, failedPhase: runner.failedPhase, trace: runner.trace }, report);
+    const hud = runner.mergedHud();
+    return formatReport({ ...raw, hud, failedPhase: raw.failedPhase ?? runner.failedPhase, trace: raw.trace ?? runner.trace }, report);
   } catch (e) {
     const failure = e as PhaseFailure;
-    const phaseResult = failure?.result as PhaseResult | undefined;
-    const hud = runner.context().hud();
+    const phaseResult = failure?.result as PhaseResult<RawExecutionResult> | undefined;
+    const raw = phaseResult?.value;
+    const hud = runner.mergedHud();
+    if (raw) {
+      return formatReport({ ...raw, hud, failedPhase: raw.failedPhase ?? failure.phase, trace: runner.trace }, report) as CompoundActionResult<T>;
+    }
     return formatReport({
       tool,
       effectStatus: phaseResult?.effectStatus ?? 'fail',

@@ -57,6 +57,12 @@ export class WatcherManager {
   add(id: string, spec: WatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
     if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
     const record: WatchDescription = { id, spec, policy, once, createdAtTick: this.store.serverTick, fired: false };
+    // Arm predicate watchers at their current level: a `lit == false` predicate already
+    // false before ignition must not consume its one-shot before true->false. Timed
+    // watchers stay unarmed so an already-expired timer still fires immediately.
+    record.lastValue = spec.kind === 'timer' || spec.kind === 'at_tick' || spec.kind === 'any_of'
+      ? undefined
+      : this.evaluateSpec(spec, record, this.store.serverTick);
     this.watches.set(id, record);
     this.evaluate();
     return record;
@@ -123,7 +129,11 @@ export class WatcherManager {
     for (const record of [...this.watches.values()]) {
       const value = this.evaluateSpec(record.spec, record, tick);
       if (record.once) {
-        if (record.fired || value !== true) continue;
+        if (record.fired || value !== true) {
+          if (value === false) record.lastValue = false;
+          continue;
+        }
+        if (record.lastValue === true) continue;
         record.fired = true;
         this.fire(record, tick);
         this.watches.delete(record.id);
