@@ -36,3 +36,6 @@ tools/export-codebase.mjs
 grasp/
 gw.txt
 exports/
+
+# Per-round review diffs
+/diffs/
