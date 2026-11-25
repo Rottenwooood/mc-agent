@@ -1,5 +1,7 @@
 # mc-agent v2 架构与详细实现规范
 
+> 状态：冻结（2026-11-25）。实现阶段只允许修硬错误；语义改动另开修订文档。
+
 ---
 
 ## 1. 设计不变量、分层总览与依赖图
@@ -242,7 +244,7 @@ export interface ConnectOptions {
 
 export interface BodyState {
   connected: boolean;
-  controllable: boolean;       // 能否由程序 join/leave（Mineflayer=true, ClientMod=false）；与是否可驱动无关
+  sessionControllable: boolean; // 能否由程序 join/leave（Mineflayer=true, ClientMod=false）；与能否驱动身体无关
   backend: 'mineflayer' | 'client-mod';
   server?: string;
   username?: string;
@@ -280,7 +282,7 @@ export interface BodyPort {
   };
   readonly session: {
     state(): Promise<BodyState>;
-    /** 不可控后端（client-mod）返回 { accepted:false, code:'error', detail:'not controllable' } */
+    /** 不可 join/leave 的后端（client-mod）返回 { accepted:false, code:'error', detail:'session not controllable' } */
     join(opts?: ConnectOptions): Promise<Receipt>;
     leave(): Promise<Receipt>;
     respawn(): Promise<Receipt>;
@@ -325,7 +327,7 @@ export interface AmbientHud {
     biome: string;
     hp: number; maxHp: number;
     food: number; airPct: number;
-    light: number;             // 0..15，max(blockLight, skyLight)
+    light: number;             // 0..15，已扣昼夜/雷雨衰减的可见亮度，同 SelfState.light
     onGround: boolean;
     held: string | null;       // 如 "minecraft:iron_pickaxe(192/250)"
     windowOpen: string | null; // 如 null 或 "minecraft:furnace#3"
@@ -457,7 +459,7 @@ export type Stmt =
 export interface FlowProgram {
   name?: string;
   description?: string;
-  params?: Record<string, { type: string; description?: string; default?: unknown; required?: boolean }>;
+  params?: Record<string, ParamSchema>;   // 闭集，见 §3.6
   preconditions?: Expr[];
   steps: Stmt[];
   postconditions?: Expr[];
@@ -585,7 +587,9 @@ export interface SelfState {
   airTicks: number;       // 原版 0..300
   maxAirTicks: number;    // 原版 300
   airPct: number;         // 0..100 整数 = floor(airTicks / maxAirTicks * 100)，守卫与 HUD 的唯一空气口径
-  light: number;          // feetCell 的 max(blockLight, skyLight)，0..15
+  blockLight: number;     // 0..15，LightLayer.BLOCK@feetCell：判要不要插火把/防刷怪
+  skyLight: number;       // 0..15，LightLayer.SKY@feetCell：判是否露天（原版不随昼夜衰减）
+  light: number;          // 0..15，getMaxLocalRawBrightness(feetCell)：已扣 skyDarken，HUD 显示用
   onGround: boolean;
   inLava: boolean;
   inWater: boolean;
@@ -644,6 +648,15 @@ export type WatchSpec =
   | { kind: 'at_tick'; serverTick: number }
   | { kind: 'any_of'; branches: WatchSpec[] };
 
+/** L3 参数的闭合 Schema：静态校验、运行时入参校验、MCP inputSchema 三者共用。 */
+export type ParamSchema =
+  | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean }
+  | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean }
+  | { kind: 'boolean'; description?: string; default?: boolean; required?: boolean }
+  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean }
+  | { kind: 'array'; items: ParamSchema; maxItems?: number; description?: string; default?: unknown[]; required?: boolean }
+  | { kind: 'object'; properties: Record<string, ParamSchema>; description?: string; default?: Record<string, unknown>; required?: boolean };
+
 // ---- B11 失败原因闭集 ----
 export type FailureReason =
   | 'precondition_failed' | 'effect_not_observed' | 'insufficient_evidence'
@@ -658,7 +671,8 @@ export type FailureReason =
 2. **`match_block(actual, expect)`**：规范化 `minecraft:` 前缀后 `actual.id === expect.id`；`expect.props` 缺省或为空对象时匹配任意状态；非空时做**严格字符串子集匹配**（`Object.entries(expect.props).every(([k, v]) => actual.props?.[k] === String(v))`），不作隐式数值转换。
 3. **`act.block.mine` 与 `act.block.place` 的参数统一为 `target: Target`**；`place` 自行把 `target` 解析成具体 `Vec3`，因此 `{ kind: 'cell', pos: { var: cell.pos } }` 两处通用。`cell` 的 `pos` 允许浮点，解析时统一 `floor` 成整数格，并在回报的 `data.resolvedPos` 里给出实际格。
 4. **`QuerySpec` 的未知传播**：所有查询返回 `T | Unknown`。`WorldStore` 未就绪、连续 >10 tick 无 `self_tick`、坐标未加载或超出当前维度壳、`handle` 过期，任一成立即 `Unknown`；`Expr` 算子遇 `Unknown` 一律传播，仅 Kleene `and`/`or` 短路与 `coalesce` 例外。
-5. **回执码到失败原因的映射**：`Receipt.code` 是驱动回执，`FailureReason` 是回报原因，映射固定为 `blocked_by → blocked_by_obstacle`、`busy → precondition_failed`、`invalid_window → precondition_failed`、`error → backend_error`，其余同名直通。
+5. **参数 Schema 的单一展开器**：`packages/mcp` 的纯函数 `paramSchemaToJsonSchema(p): JsonSchema` 是唯一展开器（`vec3 → {type:'array',items:{type:'number'},minItems:3,maxItems:3}`、`cardinal_dir → {type:'string',enum:[north,south,east,west]}`、`block_spec → {type:'object',properties:{id:String,props:Object}}`、`target`/`guard_spec` 同理展开），静态校验、运行时入参校验、MCP `inputSchema` 三处都调它，不得各写一套。
+6. **回执码到失败原因的映射**：`Receipt.code` 是驱动回执，`FailureReason` 是回报原因，映射固定为 `blocked_by → blocked_by_obstacle`、`busy → precondition_failed`、`invalid_window → precondition_failed`、`error → backend_error`，其余同名直通。
 
 ---
 
@@ -779,7 +793,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 1. **`obs.raycast()`**：直接返回准星正对着的那个方块的精确 `{ pos: [x,y,z], face, block }`。这是对应"对着前面那面墙"最自然的方式——准星指着哪，锚点就在哪。IR 内等价形式为 `{ kind: 'crosshair' }`。
 2. **`obs.look(detail="standard")`**：每个聚合对象的 `anchor`（最近暴露格）与 `bbox: [min, max]` 本身就是精确坐标（如一堵墙的 `bbox.min` 直接当左下角锚点）。
 3. **`obs.look(detail="voxel")`**：带 `origin` 与逐层字符格，任意格坐标即 `origin + [dx, dy, dz]`。
-4. **相对自身派生**：用 `{ query: { kind: 'self', field: 'pos' } }` + `basis(self.facing)` 推出"我正前方 2 格的地面"作为锚点，连 `obs.look` 都不用多调一次。
+4. **相对自身派生**：用 `{ query: { kind: 'self', field: 'feet_cell' } }` + `basis(self.facing)` 推出"我正前方 2 格的地面"作为锚点（整型格点，不拿浮点 `pos` 参与格点运算），连 `obs.look` 都不用多调一次。
 
 `basis(facing)` 的冻结表（`+X` 东、`+Y` 上、`+Z` 南，`right = fwd × up`，`up = (0,1,0)` 恒定）：
 
@@ -829,7 +843,7 @@ export class BodyLease {
 3. **`IdleReflex`（不时停思考空窗期守卫）**：
 * 当 `BodyLease` 空闲（LLM 正在思考）时自动激活。
 * 监听 `EventBus`：若突发致命威胁（掉进岩浆/着火、苦力怕进入 4.5 格、受到伤害且有近身敌对），以 `bodyLease.preempt(0, 'reflex_triggered')` 加 `P0` 优先级立刻执行确定性微反射（如：往安全方向 `body.motion.steer` 撤出 2–3 格、若副手/快捷栏有盾则 `body.hand.hold('off')` 举盾、或往脚下倒水桶），并将 `reflexEpoch++` 及动作记录写入 `alerts`。
-* **陈旧意图拦截**：每个从 MCP 进来的非防御类动作，若检测到 `IdleReflex` 在上一次工具返回后触发过位移/掉血，直接以 `controlStatus: 'blocked', reason: 'stale_intent'` 拦截并返回最新 `hud` 和 `alerts`，避免 LLM 基于旧世界快照执行自杀指令。
+* **陈旧意图拦截**：每个从 MCP 进来的非防御类动作，若检测到 `IdleReflex` 在上一次工具返回后触发过位移/掉血，直接以 `controlStatus: 'blocked', reason: 'stale_intent'` 拦截并返回最新 `hud` 和 `alerts`，避免 LLM 基于旧世界快照执行自杀指令。`'reflex_triggered'` 只用于这次 `bodyLease.preempt` 与 `hud.alerts` 记录，**从不作为 `ActionResult.reason` 返回**；执行中保命走内核 P0 的 `'guard_tripped'`。
 
 
 4. **`ProgressWatchdog`（统一进度驱动看门狗）**：
@@ -1025,7 +1039,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 ### 8.1 `FlowEvaluator` 与 `StaticValidator`
 
-* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3。
+* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3、`params` 必须是 `ParamSchema` 闭集且能被 `paramSchemaToJsonSchema` 无损展开。
 * **变量与三值求值**：`ExprEvaluator(expr, vars, store)` 全面支持 `$var.nested.field` 动态绑定到世界查询参数中（修复旧版 `evalPredicate` 无法读取循环变量 `vars` 的硬伤）。
 * **抢占与清理保证**：
 * `guard` 语句进入时向 `GuardEngine.pushScope(invariants)` 压栈，`finally` 中出栈；若运行中被该 scope 触发抢占，捕获 `GuardTrippedError`，自动切换到一个独立短预算上下文执行可选的 `onTrip` 应急步骤（如后退/倒水），然后返回 `controlStatus: 'interrupted'` 及已完成的子步统计。
@@ -1054,9 +1068,16 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 ```yaml
 name: lib.std.blueprint3d
 params:
-  origin: { type: object, required: true }
-  grid: { type: array, required: true }      # BlockSpec[][][] (null 跳过)
-  extraGuards: { type: array, default: [] }
+  origin: { kind: vec3, required: true }
+  grid:                                      # BlockSpec[][][]（null 跳过）
+    kind: array
+    required: true
+    items:
+      kind: array
+      items:
+        kind: array
+        items: { kind: block_spec }
+  extraGuards: { kind: array, items: { kind: guard_spec }, default: [] }
 steps:
   - op: let
     name: cells
@@ -1110,17 +1131,17 @@ steps:
 ```yaml
 name: lib.std.staircase_down
 params:
-  facing:   { type: string }          # 挖掘方向，如 "east"
-  targetY:  { type: number }          # 目标高度，如 -58
-  maxSteps: { type: number, default: 128 }
-  floorBlock: { type: string, default: "minecraft:cobblestone" }
+  facing:   { kind: cardinal_dir, required: true }     # 挖掘方向，如 "east"
+  targetY:  { kind: integer, required: true }          # 目标高度，如 -58
+  maxSteps: { kind: integer, default: 128 }
+  floorBlock: { kind: string, default: "minecraft:cobblestone" }
 steps:
   - op: let
     name: b
     value: { op: basis, args: [{ var: facing }] }
   - op: let
     name: cur
-    value: { query: { kind: self, field: pos } }
+    value: { query: { kind: self, field: feet_cell } }
   - op: guard
     invariants:
       - { id: hp_safe,      when: { op: '>=', args: [{ query: { kind: self, field: hp } }, 10] } }
@@ -1129,7 +1150,7 @@ steps:
     body:
       - op: loop
         maxIters: { var: maxSteps }
-        until: { op: '<=', args: [{ op: at, args: [{ query: { kind: self, field: pos } }, 1] }, { var: targetY }] }
+        until: { op: '<=', args: [{ op: at, args: [{ query: { kind: self, field: feet_cell } }, 1] }, { var: targetY }] }
         body:
           - op: let
             name: nextFeet
@@ -1182,10 +1203,10 @@ steps:
 ```yaml
 name: lib.agent.checkerboard_wall
 params:
-  origin: { type: object }   # 墙面左下角精确坐标 Vec3（获取方式见 5.2）
-  facing: { type: string }   # 玩家面向的罗盘方向，如 "north"
-  width:  { type: number, default: 6 }
-  height: { type: number, default: 6 }
+  origin: { kind: vec3, required: true }         # 墙面左下角精确坐标（获取方式见 §5.2）
+  facing: { kind: cardinal_dir, required: true } # 玩家面向的罗盘方向，如 "north"
+  width:  { kind: integer, default: 6 }
+  height: { kind: integer, default: 6 }
 steps:
   - op: let
     name: b
@@ -1272,6 +1293,7 @@ steps:
 | **`lib`** | **L3 动作库** | `lib.<scope>.<name>` | 独占 | **仅存放已激活的可调用 L3 动作**（`lib.std.*` 内置模范库 / `lib.agent.*` 自建库），支持 `report` |
 | **`skill`** | 文本层 | `skill.<verb>` | 不占锁 | 纯文本方法论/踩坑笔记（不可执行） |
 
+* 动态注册的 L3 动作把 `params` 经 `paramSchemaToJsonSchema` 展开为 MCP `inputSchema`，`required` 字段集中进顶层 `required[]`。
 * 内部代码、Flow IR、日志一律用点号（如 `body.hand.mine`）；MCP 协议桥（`packages/mcp`）对外暴露时仅做唯一可逆映射 `.` ↔ `__`（如 `body__hand__mine`、`act__work__craft`、`lib__std__blueprint3d`），绝不出现第二套别名。
 
 ### 9.2 完整 MCP 工具面总览（分层清晰，零冗余）
