@@ -69,6 +69,9 @@ export class ClientModBodyAdapter implements BodyPort {
     }, opts),
     track: (entityId, maxTicks, opts) => this.call('motion.track', { entityId, maxTicks }, opts),
     stop: async () => {
+      // A formal stop must cross the same bounded connect/write path as every other op;
+      // a dropped control socket must not turn stop into a silent no-op.
+      const socket = await this.socketOrConnect();
       const ack = new Promise<boolean>((resolve) => {
         let settled = false;
         const wake = (ok: boolean): void => {
@@ -83,7 +86,12 @@ export class ClientModBodyAdapter implements BodyPort {
           if (idx >= 0) this.stopWaiters.splice(idx, 1);
         }, 2000);
       });
-      this.sendBare('motion.stop');
+      try {
+        socket.write(encodeJsonLine({ id: 0, op: 'motion.stop' }));
+      } catch (e) {
+        for (const wake of this.stopWaiters.splice(0)) wake(false);
+        throw e;
+      }
       // Locally end pending body calls, but do not claim the physical stop until Java's
       // id=0 acknowledgement arrives.
       for (const [, p] of this.pending) p.finish({ receipt: cancelled() });

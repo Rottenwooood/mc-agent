@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
+import { BodyLease } from '@mc-agent/kernel';
 
 interface Frame { id: number; op: string; args: Record<string, unknown> }
 
@@ -101,6 +102,22 @@ describe('ClientModBodyAdapter', () => {
     const state = await body.session.state();
     expect(state.connected).toBe(false);
     expect(state.backend).toBe('client-mod');
+    await body.close();
+  });
+
+
+  it('reconnects the formal stop after a dropped socket and unlocks the next lease', async () => {
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    const lease = new BodyLease(body);
+    await body.session.state();
+    const first = sockets[0];
+    first.destroy();
+    await new Promise((r) => setTimeout(r, 40));
+    await lease.stop();
+    expect(frames.filter((f) => f.id === 0 && f.op === 'motion.stop')).toHaveLength(1);
+    expect(sockets.length).toBe(2);
+    const selected = await lease.acquire(3, 'select', async () => body.hand.select(0));
+    expect(selected.accepted).toBe(true);
     await body.close();
   });
 
