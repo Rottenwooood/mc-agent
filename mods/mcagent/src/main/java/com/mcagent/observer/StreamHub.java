@@ -4,20 +4,34 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 
 /**
- * SSE fan-out. One writer thread drains per-connection bounded queues so the server tick
- * never blocks on a socket: frames are queued under the client lock, written outside it.
- * A slow consumer loses frames and receives a reset frame.
+ * SSE fan-out with one bounded queue and one writer thread per connection.
+ *
+ * <p>The server tick never blocks on a socket, and a subscriber that stops reading only
+ * loses its own frames (it gets a {@code stream_reset} instead): other subscribers keep
+ * receiving frames. Registration and gap replay run under the same lock as live fan-out,
+ * so a reconnecting client sees the missed frames before any newer one.
+ *
+ * <p>Frames are pre-encoded strings: this class owns delivery only, never wire formatting.
  */
 public final class StreamHub {
 
-    private static final int MAX_QUEUE = 256;
-    private static final long IDLE_MS = 5L;
+    public static final int MAX_QUEUE = 512;
     private static final long PING_MS = 15_000L;
+
+    /** What a newly registered connection should receive before live frames. */
+    public record ReplayPlan(long epoch, long seq, String resetReason, List<String> frames) {}
+
+    @FunctionalInterface
+    public interface ReplaySource {
+        /** Invoked under the fan-out lock so no tick frame can slip between gap and live. */
+        ReplayPlan plan();
+    }
 
     public static final class Client {
         private final OutputStream out;
@@ -25,33 +39,44 @@ public final class StreamHub {
         private final String player;
         private final ArrayDeque<String> queue = new ArrayDeque<>();
         private final CountDownLatch closed = new CountDownLatch(1);
+        private final Thread writer;
         private boolean dead;
+        private long lastWrite = System.currentTimeMillis();
 
         private Client(OutputStream out, String player) {
             this.out = out;
             this.player = player;
+            this.writer = new Thread(this::loop, "mcagent-sse-client");
+            this.writer.setDaemon(true);
+            this.writer.start();
         }
 
+        /** Queues a frame; on overflow keeps only a reset frame. */
         private synchronized void enqueue(String frame, long epoch, long seq) {
             if (dead) return;
             if (queue.size() >= MAX_QUEUE) {
                 queue.clear();
-                queue.addLast(frame("stream_reset",
-                        "{\"epoch\":" + epoch + ",\"seq\":" + seq + ",\"reason\":\"slow_consumer\"}"));
-                return;
+                queue.addLast(resetFrame(epoch, seq, "slow_consumer"));
+            } else {
+                queue.addLast(frame);
             }
-            queue.addLast(frame);
+            notifyAll();
         }
 
         private synchronized void enqueueRaw(String frame) {
             if (dead) return;
-            if (queue.size() >= MAX_QUEUE) {
-                queue.clear();
-            }
+            if (queue.size() >= MAX_QUEUE) queue.clear();
             queue.addLast(frame);
+            notifyAll();
         }
 
-        private synchronized String poll() {
+        private synchronized String poll(long waitMs) throws InterruptedException {
+            long deadline = System.currentTimeMillis() + waitMs;
+            while (!dead && queue.isEmpty()) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) return null;
+                wait(left);
+            }
             return dead ? null : queue.pollFirst();
         }
 
@@ -59,40 +84,53 @@ public final class StreamHub {
             return dead;
         }
 
+        private void loop() {
+            try {
+                while (!isDead()) {
+                    String next = poll(500L);
+                    if (next != null) {
+                        if (!write(next)) return;
+                        lastWrite = System.currentTimeMillis();
+                    } else if (System.currentTimeMillis() - lastWrite >= PING_MS) {
+                        lastWrite = System.currentTimeMillis();
+                        if (!write(": ping\n\n")) return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                markDead();
+            }
+        }
+
+        private boolean write(String frame) {
+            try {
+                out.write(frame.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return true;
+            } catch (IOException e) {
+                markDead();
+                return false;
+            }
+        }
+
         private void markDead() {
             synchronized (this) {
+                if (dead) return;
                 dead = true;
                 queue.clear();
+                notifyAll();
             }
             closed.countDown();
         }
 
-        private void drain() {
-            if (isDead()) return;
-            for (;;) {
-                String next = poll();
-                if (next == null) return;
-                try {
-                    out.write(next.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                } catch (IOException e) {
-                    markDead();
-                    return;
-                }
-            }
-        }
-
         private void close() {
-            synchronized (this) {
-                dead = true;
-                queue.clear();
-            }
+            markDead();
             try {
                 out.close();
             } catch (IOException ignored) {
                 // peer already gone
             }
-            closed.countDown();
         }
 
         /** Blocks the HTTP handler thread until the peer goes away. */
@@ -106,28 +144,31 @@ public final class StreamHub {
     }
 
     private final Set<Client> clients = ConcurrentHashMap.newKeySet();
-    private final Thread writer;
-    private volatile boolean running = true;
+    /** Serialises registration/replay with live fan-out so a reconnect sees the gap first. */
+    private final Object gate = new Object();
     private volatile long epoch;
     private volatile long seq;
-    private long lastPing;
 
-    public StreamHub() {
-        writer = new Thread(this::loop, "mcagent-sse-writer");
-        writer.setDaemon(true);
-        writer.start();
-    }
-
-    public Client register(OutputStream out, String player) {
-        Client client = new Client(out, player);
-        clients.add(client);
-        return client;
-    }
-
-    /** Queues a reset frame for one client (stale cursor or slow consumer). */
-    public void reset(Client client, String reason) {
-        client.enqueueRaw(frame("stream_reset",
-                "{\"epoch\":" + epoch + ",\"seq\":" + seq + ",\"reason\":\"" + reason + "\"}"));
+    public Client register(OutputStream out, String player, ReplaySource source) {
+        synchronized (gate) {
+            Client client = new Client(out, player);
+            clients.add(client);
+            try {
+                ReplayPlan plan = source.plan();
+                if (plan.resetReason() != null) {
+                    client.enqueueRaw(resetFrame(plan.epoch(), plan.seq(), plan.resetReason()));
+                } else {
+                    for (String frame : plan.frames()) {
+                        client.enqueue(frame, plan.epoch(), plan.seq());
+                    }
+                }
+                return client;
+            } catch (RuntimeException e) {
+                clients.remove(client);
+                client.close();
+                throw e;
+            }
+        }
     }
 
     public void closeFor(String player) {
@@ -149,54 +190,40 @@ public final class StreamHub {
         this.seq = seq;
     }
 
-    /** World frames (block changes, stream resets) go to every subscriber. */
-    public void broadcast(String event, String data) {
-        String frame = frame(event, data);
-        for (Client client : clients) {
-            client.enqueue(frame, epoch, seq);
+    /** World frames (block changes) go to every subscriber; built once by the tick loop. */
+    public void broadcastRaw(String frame) {
+        synchronized (gate) {
+            for (Client client : clients) {
+                client.enqueue(frame, epoch, seq);
+            }
         }
     }
 
     /** Player-private frames (self/inventory/window/entities) go only to that player's clients. */
     public void sendToPlayer(String player, String event, String data) {
         String frame = frame(event, data);
-        for (Client client : clients) {
-            if (player.equals(client.player)) {
-                client.enqueue(frame, epoch, seq);
+        synchronized (gate) {
+            for (Client client : clients) {
+                if (player.equals(client.player)) {
+                    client.enqueue(frame, epoch, seq);
+                }
             }
         }
     }
 
-    private void loop() {
-        while (running) {
-            for (Client client : clients) {
-                client.drain();
-            }
-            long now = System.currentTimeMillis();
-            if (now - lastPing >= PING_MS) {
-                lastPing = now;
-                for (Client client : clients) {
-                    client.enqueueRaw(": ping\n\n");
-                }
-            }
-            try {
-                Thread.sleep(IDLE_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-        }
+    public void close() {
         for (Client client : clients) {
             client.close();
         }
         clients.clear();
     }
 
-    public void close() {
-        running = false;
+    static String resetFrame(long epoch, long seq, String reason) {
+        return frame("stream_reset",
+                "{\"epoch\":" + epoch + ",\"seq\":" + seq + ",\"reason\":\"" + reason + "\"}");
     }
 
-    private static String frame(String event, String data) {
+    static String frame(String event, String data) {
         return "event: " + event + "\ndata: " + data + "\n\n";
     }
 }

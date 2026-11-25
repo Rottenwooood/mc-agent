@@ -1,0 +1,197 @@
+// Wire shapes of the read-only observer mod (spec §2.2 and §3.6).
+// These snake_case shapes exist only inside this adapter; every other layer sees @mc-agent/schema.
+
+export interface WireCoverage {
+  loaded: boolean;
+  truncated: boolean;
+  /** [min, max] corners as number triples. */
+  boxes?: [number[], number[]];
+}
+
+export interface WireFluid {
+  amount: number;
+  falling: boolean;
+  source: boolean;
+}
+
+export interface WireBlockSpec {
+  id: string;
+  props?: Record<string, string>;
+  fluid?: WireFluid;
+}
+
+export interface WireItem {
+  item: string;
+  count: number;
+  damage?: number;
+  max_damage?: number;
+  enchants?: Record<string, number>;
+  custom_name?: string;
+  potion?: string;
+  /** Present on snapshot inventory entries. */
+  inv_slot?: number;
+}
+
+export interface WireSelf {
+  pos: number[];
+  feet_cell: number[];
+  eye_height: number;
+  vel: number[];
+  yaw: number;
+  pitch: number;
+  facing: 'north' | 'south' | 'east' | 'west';
+  dimension: string;
+  biome: string;
+  day_time: number;
+  weather: 'clear' | 'rain' | 'thunder';
+  hp: number;
+  max_hp: number;
+  food: number;
+  air: number;
+  max_air: number;
+  air_pct: number;
+  block_light: number;
+  sky_light: number;
+  light: number;
+  on_ground: boolean;
+  in_lava: boolean;
+  in_water: boolean;
+  attack_cooldown: number;
+  window_id: number;
+  window_type: string;
+  main_hand: WireItem | null;
+  off_hand: WireItem | null;
+  effects: Array<{ id: string; amplifier: number; duration_ticks: number }>;
+}
+
+export interface WireEntity {
+  id: number;
+  type: string;
+  pos: number[];
+  vel: number[];
+  yaw: number;
+  pitch: number;
+  hp?: number;
+  max_hp?: number;
+  hostile: boolean;
+  projectile: boolean;
+  on_ground: boolean;
+  item_drop?: { item: string; count: number };
+  extra?: { baby?: boolean; sheared?: boolean; profession?: string };
+}
+
+export interface WireWindowSlot {
+  menu_slot: number;
+  section: string;
+  inv_index?: number;
+  stack: WireItem | null;
+}
+
+export interface WireWindow {
+  window_id: number;
+  type: string;
+  title?: string;
+  carried: WireItem | null;
+  slots: WireWindowSlot[];
+  furnace?: {
+    lit_time: number;
+    lit_duration: number;
+    cooking_progress: number;
+    cooking_total_time: number;
+  };
+  enchant?: { options: Array<{ cost: number; clue_enchant?: string; clue_level?: number }> };
+  merchant?: {
+    offers: Array<{
+      index: number;
+      cost_a: WireItem;
+      cost_b?: WireItem;
+      result: WireItem;
+      uses: number;
+      max_uses: number;
+    }>;
+  };
+}
+
+export interface WireSnapshot {
+  ok: boolean;
+  snapshot_seq: number;
+  server_tick: number;
+  dimension: string;
+  /** Latest global event seq at snapshot time; frames at or below it are already reflected. */
+  revision: number;
+  coverage: WireCoverage;
+  self?: WireSelf;
+  blocks?: Array<{ pos: number[]; spec: WireBlockSpec; exposed?: boolean }>;
+  entities?: WireEntity[];
+  inventory?: WireItem[];
+  window?: WireWindow;
+}
+
+export interface WireEvent {
+  seq: number;
+  tick: number;
+  dimension: string;
+  type: string;
+  pos?: number[];
+  before?: WireBlockSpec;
+  after?: WireBlockSpec;
+  actor?: string;
+}
+
+export interface WireEvents {
+  ok: boolean;
+  epoch: number;
+  cursor: { epoch: number; seq: number };
+  has_more: boolean;
+  reset_required: boolean;
+  events: WireEvent[];
+}
+
+export interface WireTags {
+  ok: boolean;
+  server_tick: number;
+  blocks?: Record<string, string[]>;
+  entities?: Record<string, string[]>;
+  items?: Record<string, string[]>;
+}
+
+export interface WireRaycast {
+  ok: boolean;
+  block?: { pos: number[]; face: string; block: WireBlockSpec; dist: number };
+  entity?: { id: number; type: string; pos: number[]; dist: number };
+  clear_to_target?: boolean;
+}
+
+export interface WireRecipe {
+  kind: 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
+  result: { item: string; count: number };
+  requires_table: boolean;
+  width?: number;
+  height?: number;
+  ingredients: Array<{ slot?: number; items: string[]; count: number }>;
+  cooking_ticks?: number;
+}
+
+export interface WireRecipes {
+  ok: boolean;
+  recipes: WireRecipe[];
+  fuel_ticks: Record<string, number>;
+}
+
+export interface WireHealth {
+  ok: boolean;
+  server_tick: number;
+  mc: string;
+  mod_version: string;
+  event_epoch: number;
+  event_seq: number;
+}
+
+/** SSE frame payloads, keyed by event name (spec §3.6 StreamFrame). */
+export type WireFrameData =
+  | { tick: number; dimension: string; self: WireSelf }
+  | { seq: number; tick: number; dimension: string; pos: number[]; before: WireBlockSpec; after: WireBlockSpec; actor: string }
+  | { seq: number; tick: number; slot_diffs: Array<{ inv_slot: number; before: WireItem | null; after: WireItem | null }> }
+  | { seq: number; tick: number; window: WireWindow }
+  | { seq: number; tick: number; dimension: string; spawned: WireEntity[]; updated: WireEntity[]; removed: number[] }
+  | { epoch: number; seq: number; reason: string };

@@ -261,6 +261,9 @@ public final class HttpApi {
         boolean includeProps = req.has("include_props") && req.get("include_props").getAsBoolean();
         Set<String> blockFilter = stringSet((req.has("filters") && req.get("filters").isJsonObject())
                 ? req.getAsJsonObject("filters").getAsJsonArray("block_ids") : null);
+        // Hard invariant (spec §1.1): the authoritative observer never reveals buried blocks.
+        // `exposed_only` therefore only selects the high item cap; it can never disable the
+        // surface filter, and `block_ids` cannot be used as a x-ray backdoor.
         int cap = (exposedOnly || !blockFilter.isEmpty()) ? MAX_ITEMS_CAP : DEFAULT_ITEMS_CAP;
         int maxItems = req.has("max_items") ? Math.min(req.get("max_items").getAsInt(), cap) : Math.min(1024, cap);
 
@@ -298,7 +301,7 @@ public final class HttpApi {
                 if (st.isAir()) {
                     continue;
                 }
-                if (exposedOnly && !isExposed(level, pos)) {
+                if (!isExposed(level, pos)) {
                     continue;
                 }
                 String id = JsonViews.blockId(st);
@@ -312,9 +315,7 @@ public final class HttpApi {
                 JsonObject b = new JsonObject();
                 b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
                 b.add("spec", JsonViews.spec(st, includeProps));
-                if (exposedOnly) {
-                    b.addProperty("exposed", true);
-                }
+                b.addProperty("exposed", true);
                 blocks.add(b);
                 emitted += 1;
             }
@@ -679,17 +680,58 @@ public final class HttpApi {
         ex.getResponseHeaders().add("Connection", "keep-alive");
         ex.sendResponseHeaders(200, 0);
         OutputStream os = ex.getResponseBody();
-        StreamHub.Client client = h.register(os, player.getName().getString());
-        long epoch = parseLong(q.get("epoch"), ObserverMod.events.epoch());
+        // epoch/seq are the client's cursor. Absent epoch means "no cursor": stream live only.
+        long epoch = parseLong(q.get("epoch"), -1L);
         long since = parseLong(q.get("seq"), -1L);
-        if (epoch != ObserverMod.events.epoch() || (since >= 0 && ObserverMod.events.requiresReset(since))) {
-            h.reset(client, "cursor_expired");
-        }
+        StreamHub.Client client = h.register(os, player.getName().getString(), () -> replayPlan(epoch, since));
         try {
             client.await();
         } finally {
             h.unregister(client);
         }
+    }
+
+    // ---- stream replay ----
+
+    /**
+     * Cursor decision plus gap replay, evaluated under the hub's fan-out lock. A stale
+     * cursor asks for a full resync; a valid one replays the missed block frames, so
+     * changes that happened while the client was away are not silently lost.
+     */
+    private static StreamHub.ReplayPlan replayPlan(long requestedEpoch, long sinceSeq) {
+        long epoch = ObserverMod.events.epoch();
+        long latest = ObserverMod.events.latestSeq();
+        if (requestedEpoch >= 0 && requestedEpoch != epoch) {
+            return new StreamHub.ReplayPlan(epoch, latest, "epoch_changed", List.of());
+        }
+        if (sinceSeq >= 0 && ObserverMod.events.requiresReset(sinceSeq)) {
+            return new StreamHub.ReplayPlan(epoch, latest, "cursor_expired", List.of());
+        }
+        if (sinceSeq < 0) {
+            return new StreamHub.ReplayPlan(epoch, latest, null, List.of());
+        }
+        List<EventLog.BlockChange> missed = ObserverMod.events.since(sinceSeq, StreamHub.MAX_QUEUE);
+        if (missed.size() >= StreamHub.MAX_QUEUE) {
+            return new StreamHub.ReplayPlan(epoch, latest, "gap_too_large", List.of());
+        }
+        List<String> frames = new java.util.ArrayList<>(missed.size());
+        for (EventLog.BlockChange change : missed) {
+            frames.add(blockChangedFrame(change));
+        }
+        return new StreamHub.ReplayPlan(epoch, latest, null, frames);
+    }
+
+    /** Canonical block_changed frame; the tick broadcast and reconnect replay share it. */
+    static String blockChangedFrame(EventLog.BlockChange change) {
+        JsonObject frame = new JsonObject();
+        frame.addProperty("seq", change.seq());
+        frame.addProperty("tick", change.tick());
+        frame.addProperty("dimension", change.dimension());
+        frame.add("pos", JsonViews.vec(change.x(), change.y(), change.z()));
+        frame.add("before", JsonViews.spec(change.before(), true));
+        frame.add("after", JsonViews.spec(change.after(), true));
+        frame.addProperty("actor", change.actor());
+        return StreamHub.frame("block_changed", frame.toString());
     }
 
     // ---- helpers ----

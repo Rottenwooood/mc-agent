@@ -11,9 +11,6 @@
       "default": "./dist/index.js"
     }
   },
-  "dependencies": {
-    "@mc-agent/contracts": "workspace:*"
-  },
   "scripts": {
     "build": "tsc -b"
   }

@@ -104,11 +104,16 @@ importers:
         specifier: workspace:*
         version: link:../world
 
-  packages/foundation:
+  packages/adapters/observer:
     dependencies:
-      '@mc-agent/contracts':
+      '@mc-agent/foundation':
         specifier: workspace:*
-        version: link:../contracts
+        version: link:../../foundation
+      '@mc-agent/schema':
+        specifier: workspace:*
+        version: link:../../schema
+
+  packages/foundation: {}
 
   packages/interfaces/mcp:
     dependencies:

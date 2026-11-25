@@ -154,6 +154,39 @@ async function main() {
   if (!tags.items || !Array.isArray(tags.items['minecraft:logs'])) fail('tags missing item tag table', Object.keys(tags));
   ok('tags: blocks/entities/items present');
 
+  // Hard invariant (spec §1.1): the authoritative observer never reveals buried blocks,
+  // even when `exposed_only` is omitted or `block_ids` is supplied as an x-ray attempt.
+  const [ex, ey, ez] = [p.x + 12, p.y + 5, p.z + 6];
+  bot.chat(`/fill ${ex - 1} ${ey} ${ez - 1} ${ex + 3} ${ey + 3} ${ez + 3} minecraft:air`);
+  await sleep(300);
+  bot.chat(`/fill ${ex} ${ey} ${ez} ${ex + 2} ${ey + 2} ${ez + 2} minecraft:stone`);
+  await sleep(400);
+  const center = [ex + 1, ey + 1, ez + 1];
+  const buried = await post('/snapshot', {
+    player: USER,
+    scope: { kind: 'box', min: center, max: center },
+    want: ['blocks'],
+  });
+  if ((buried.blocks ?? []).length !== 0) fail('snapshot leaked a buried block without exposed_only', buried.blocks);
+  const buriedById = await post('/snapshot', {
+    player: USER,
+    scope: { kind: 'box', min: center, max: center },
+    want: ['blocks'],
+    filters: { block_ids: ['minecraft:stone'] },
+  });
+  if ((buriedById.blocks ?? []).length !== 0) fail('block_ids bypassed the surface filter', buriedById.blocks);
+  const cube = await post('/snapshot', {
+    player: USER,
+    scope: { kind: 'box', min: [ex, ey, ez], max: [ex + 2, ey + 2, ez + 2] },
+    want: ['blocks'],
+  });
+  const shell = (cube.blocks ?? []).filter((b) => b.spec?.id === 'minecraft:stone');
+  const leakedCenter = shell.find((b) => b.pos?.[0] === center[0] && b.pos?.[1] === center[1] && b.pos?.[2] === center[2]);
+  if (leakedCenter) fail('snapshot leaked the buried cube centre', leakedCenter);
+  if (shell.length !== 26) fail(`expected 26 exposed cells of a 3x3x3 shell, got ${shell.length}`, shell.length);
+  if (!shell.every((b) => b.exposed === true)) fail('snapshot returned a cell without exposed=true', shell.find((b) => b.exposed !== true));
+  ok('snapshot: buried centre hidden (default and block_ids); 26 exposed shell cells');
+
   // Subscribe once; every frame below is asserted against this stream.
   const ac = new AbortController();
   const res = await fetch(`${BASE}/stream?player=${encodeURIComponent(USER)}`, { signal: ac.signal });
@@ -269,6 +302,38 @@ async function main() {
   }
   ok(`stream: ${frames.length} frames, seq ${seqs[0]}..${seqs[seqs.length - 1]} strictly increasing`);
   ok('stream: furnace lit true->false, entity_delta, inventory_changed');
+
+  // Reconnect with the last block seq minus one: the server must replay the missed frame
+  // before live frames, so a dropped connection cannot silently forget block changes.
+  const lastBlockSeq = frames
+    .filter((f) => f.event === 'block_changed')
+    .map((f) => JSON.parse(f.data).seq)
+    .pop();
+  const replayAc = new AbortController();
+  const replayRes = await fetch(
+    `${BASE}/stream?player=${encodeURIComponent(USER)}&epoch=${health.event_epoch}&seq=${lastBlockSeq - 1}`,
+    { signal: replayAc.signal },
+  );
+  if (!replayRes.ok || !replayRes.body) fail(`replay stream -> ${replayRes.status}`);
+  const replayFrames = [];
+  const replayDecoder = new SseDecoder();
+  const replayReader = replayRes.body.getReader();
+  const replayPump = (async () => {
+    for (;;) {
+      const { value, done } = await replayReader.read();
+      if (done) return;
+      for (const ev of replayDecoder.push(Buffer.from(value).toString('utf8'))) replayFrames.push(ev);
+    }
+  })();
+  await sleep(1500);
+  replayAc.abort();
+  await replayPump.catch(() => {});
+  const replayed = replayFrames
+    .filter((f) => f.event === 'block_changed')
+    .map((f) => JSON.parse(f.data))
+    .find((d) => d.seq === lastBlockSeq);
+  if (!replayed) fail('reconnect with (epoch, seq) did not replay the missed block frame', replayFrames.slice(0, 8).map((f) => f.event));
+  ok(`stream: reconnect from seq ${lastBlockSeq - 1} replayed the missed block frame`);
 
   // Default dimension must come from the player, not a hard-coded overworld.
   bot.chat('/execute in minecraft:the_nether run tp Agent 0 100 0');

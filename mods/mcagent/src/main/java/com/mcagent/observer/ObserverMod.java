@@ -114,15 +114,8 @@ public class ObserverMod implements ModInitializer {
         }
         List<EventLog.BlockChange> changes = events.flush();
         for (EventLog.BlockChange change : changes) {
-            JsonObject frame = new JsonObject();
-            frame.addProperty("seq", change.seq());
-            frame.addProperty("tick", change.tick());
-            frame.addProperty("dimension", change.dimension());
-            frame.add("pos", JsonViews.vec(change.x(), change.y(), change.z()));
-            frame.add("before", JsonViews.spec(change.before(), true));
-            frame.add("after", JsonViews.spec(change.after(), true));
-            frame.addProperty("actor", change.actor());
-            h.broadcast("block_changed", frame.toString());
+            String frame = HttpApi.blockChangedFrame(change);
+            h.broadcastRaw(frame);
         }
         PlayerDiffTracker t = tracker;
         EntityDiffTracker et = entityTracker;

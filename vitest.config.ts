@@ -13,6 +13,7 @@ export default defineConfig({
       '@mc-agent/execution': pkg('packages/execution/src/index.ts'),
       '@mc-agent/knowledge': pkg('packages/knowledge/src/index.ts'),
       '@mc-agent/tasks': pkg('packages/tasks/src/index.ts'),
+      '@mc-agent/adapters-observer': pkg('packages/adapters/observer/src/index.ts'),
       '@mc-agent/adapters-telemetry': pkg('packages/adapters/telemetry/src/index.ts'),
       '@mc-agent/adapters-mineflayer': pkg('packages/adapters/mineflayer/src/index.ts'),
       '@mc-agent/adapters-client-mod': pkg('packages/adapters/client-mod/src/index.ts'),
