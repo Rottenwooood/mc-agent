@@ -7,6 +7,7 @@ import type {
   Box,
   Expr,
   Face,
+  FailureReason,
   GuardSpec,
   Hand,
   InspectTarget,
@@ -17,13 +18,14 @@ import type {
   Target,
   Vec3,
   WatchSpec,
+  WindowState,
 } from '@mc-agent/schema';
-import { isUnknown, normalizeId, receiptCodeToReason } from '@mc-agent/schema';
-import type { ObservationProjector, StateDiffEngine, WorldStore, WorldDiff } from '@mc-agent/world/v2';
+import { invSlotToMenuSlot, isUnknown, normalizeId, receiptCodeToReason } from '@mc-agent/schema';
+import { planRecipe, type ObservationProjector, type StateCheckpoint, type StateDiffEngine, type WorldStore, type WorldDiff } from '@mc-agent/world/v2';
 import { dist } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
 import { evalTri } from './expr.js';
-import type { GuardEngine, GuardTrip } from './guards.js';
+import type { GuardEngine, GuardTrip, SafetyCheck } from './guards.js';
 import { LeaseBusyError, type BodyLease } from './lease.js';
 import type { IdleReflex } from './reflex.js';
 import { ProgressWatchdog, type WatchdogMode } from './watchdog.js';
@@ -60,6 +62,14 @@ export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
 });
 
 const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn']);
+const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn']);
+type EffectMode = 'generic' | 'mine' | 'window' | 'close';
+
+class SafetyBlocked extends Error {
+  constructor(readonly check: SafetyCheck) {
+    super(check.detail ?? check.reason ?? 'safety check failed');
+  }
+}
 
 export class L1Kernel {
   private lastReturnTicket: { epoch: number; pos: Vec3; hp: number };
@@ -113,13 +123,8 @@ export class L1Kernel {
     const f = await this.deps.store.recipes(item, opts);
     if (isUnknown(f)) return this.read('obs.recipes', f);
     const counts = this.deps.store.inventoryCounts();
-    const recipes = f.value.recipes.map((r) => ({
-      ...r,
-      missing: r.ingredients
-        .flatMap((i) => i.items.map((name) => ({ name, need: i.count, have: counts.get(normalizeId(name)) ?? 0 })))
-        .filter((x) => x.have < x.need),
-    }));
-    return this.ok('obs.recipes', { ...f.value, recipes }, true, f);
+    const plan = planRecipe(f.value, counts, item, 1);
+    return this.ok('obs.recipes', { ...f.value, plan }, true, f);
   }
 
   memory(q: { query?: string; kind?: 'resource' | 'structure' | 'waypoint' | 'terrain'; radius?: number; includeStale?: boolean } = {}): ActionResult {
@@ -158,7 +163,7 @@ export class L1Kernel {
     if (!pos) return this.fail('body.motion.walk', 'precondition_failed', 'target not resolved');
     return this.bodyAction('body.motion.walk', 3, 'walk', false, 'motion', async (signal) =>
       this.deps.body.motion.walk(pos, { range: Math.max(0, range), signal }),
-    );
+    undefined, undefined, 'generic');
   }
 
   async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr): Promise<ActionResult> {
@@ -191,7 +196,7 @@ export class L1Kernel {
     const resolvedFace = face ?? ray.value.block.face;
     return this.bodyAction('body.hand.mine', 3, 'mine', false, 'mine', async (signal) =>
       this.deps.body.hand.mine(pos, resolvedFace, { signal }),
-    pos);
+    pos, undefined, 'mine');
   }
 
   async useBlock(pos: Vec3, face?: Face, opts: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
@@ -223,41 +228,53 @@ export class L1Kernel {
   async click(menuSlot: number, mode: Parameters<BodyPort['window']['click']>[1], hotbar?: number): Promise<ActionResult> {
     return this.bodyAction('body.window.click', 3, 'window.click', false, 'window', async () =>
       this.deps.body.window.click(menuSlot, mode, hotbar),
-    );
+    undefined, undefined, 'window');
   }
 
   async button(buttonId: number): Promise<ActionResult> {
     return this.bodyAction('body.window.button', 3, 'window.button', false, 'window', async () =>
       this.deps.body.window.button(buttonId),
-    );
+    undefined, undefined, 'window');
   }
 
   async rename(text: string): Promise<ActionResult> {
     return this.bodyAction('body.window.rename', 3, 'window.rename', false, 'window', async () =>
       this.deps.body.window.rename(text),
-    );
+    undefined, undefined, 'window');
   }
 
   async trade(index: number): Promise<ActionResult> {
     return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async () =>
       this.deps.body.window.trade(index),
-    );
+    undefined, undefined, 'window');
   }
 
   async close(onCursorFull: 'abort' | 'drop' = 'abort'): Promise<ActionResult> {
-    const carried = this.deps.store.window?.value.carried ?? null;
-    if (!carried) return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
-    const empty = this.deps.store.inventory?.value.find((s) => s.count === 0)?.invSlot
-      ?? findEmptyInventorySlot(this.deps.store);
-    if (empty !== undefined) {
-      const menuSlot = empty < 9 ? 36 + empty : empty;
-      const r = await this.click(menuSlot, 'left');
-      if (r.controlStatus !== 'completed') return r;
-      return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
+    const win = this.deps.store.window?.value;
+    if (!win || !this.deps.store.isFresh()) {
+      return this.fail('body.window.close', 'insufficient_evidence', 'window not observed');
     }
-    if (onCursorFull === 'abort') return this.fail('body.window.close', 'precondition_failed', 'cursor full and no empty slot');
-    await this.click(-999, 'drop_stack');
-    return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async () => this.deps.body.window.close());
+    const carried = win.carried;
+    const empty = carried ? emptyPlayerSlot(win) : undefined;
+    if (carried && empty === undefined && onCursorFull === 'abort') {
+      return this.fail('body.window.close', 'precondition_failed', 'cursor full and no empty player slot');
+    }
+    return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async (signal) => {
+      if (carried) {
+        if (empty !== undefined) {
+          const clicked = await this.deps.body.window.click(empty, 'left');
+          if (!clicked.accepted) return clicked;
+          const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
+          if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
+        } else if (onCursorFull === 'drop') {
+          const dropped = await this.deps.body.window.click(-999, 'drop_stack');
+          if (!dropped.accepted) return dropped;
+          const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
+          if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };
+        }
+      }
+      return this.deps.body.window.close();
+    }, undefined, undefined, 'close');
   }
 
   // ---- session ----
@@ -316,8 +333,13 @@ export class L1Kernel {
 
   // ---- result plumbing ----
 
+  private hud(): ActionResult['hud'] {
+    return this.deps.projector.buildHud(this.deps.alerts.drain());
+  }
+
   private read(tool: string, fact: MaybeFact<unknown>): ActionResult {
     const hud = this.hud();
+    this.markReturn();
     if (isUnknown(fact)) {
       return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'insufficient_evidence', reasonDetail: fact.reason, hud };
     }
@@ -325,6 +347,7 @@ export class L1Kernel {
   }
 
   private ok(tool: string, data: unknown, controlOnly: boolean, fact?: MaybeFact<unknown>): ActionResult {
+    this.markReturn();
     return {
       tool,
       effectStatus: 'pass',
@@ -336,7 +359,8 @@ export class L1Kernel {
     };
   }
 
-  private fail(tool: string, reason: ActionResult['reason'] & string, detail: string, evidence?: ActionResult['evidence']): ActionResult {
+  private fail(tool: string, reason: FailureReason, detail: string, evidence?: ActionResult['evidence']): ActionResult {
+    this.markReturn();
     return {
       tool,
       effectStatus: 'unobservable',
@@ -348,14 +372,15 @@ export class L1Kernel {
     };
   }
 
-  private hud(): ActionResult['hud'] {
-    return this.deps.projector.buildHud(this.deps.alerts.drain());
+  private markReturn(): void {
+    this.lastReturnTicket = this.deps.reflex.ticket();
   }
 
   private staleCheck(tool: string): ActionResult | null {
     if (DEFENSIVE.has(tool)) return null;
     if (!this.deps.reflex.staleSince(this.lastReturnTicket)) return null;
     const hud = this.hud();
+    this.markReturn();
     return {
       tool,
       effectStatus: 'unobservable',
@@ -364,6 +389,18 @@ export class L1Kernel {
       reasonDetail: 'an idle reflex moved the body or lost health since the previous response',
       hud,
     };
+  }
+
+  private preflight(tool: string): ActionResult | null {
+    if (SAFETY_EXEMPT.has(tool)) return null;
+    const check = this.deps.guards.safetyCheck();
+    if (!check.ready) {
+      return this.fail(tool, check.reason ?? 'insufficient_evidence', check.detail ?? 'observation not ready');
+    }
+    if (!check.safe) {
+      return this.fail(tool, check.reason ?? 'guard_tripped', check.detail ?? 'safety baseline failed');
+    }
+    return null;
   }
 
   private async bodyAction(
@@ -375,39 +412,50 @@ export class L1Kernel {
     fn: (signal: AbortSignal) => Promise<Receipt>,
     target?: Vec3,
     until?: Expr,
+    effectMode: EffectMode = 'generic',
   ): Promise<ActionResult> {
     const stale = this.staleCheck(tool);
     if (stale) return stale;
+    const blocked = this.preflight(tool);
+    if (blocked) return blocked;
     const cp = this.deps.diff.checkpoint();
+    let untilHit = false;
+    let abortReason: unknown;
     try {
-      const receipt = await this.deps.lease.acquire(priority, label, async (signal, controller) => {
+      const receipt = await this.deps.lease.acquire(priority, label, async (signal, ctl) => {
+        const check = this.deps.guards.safetyCheck();
+        if (!SAFETY_EXEMPT.has(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, this.deps.lease, {
               stallTicks: this.cfg.stallTicks,
               maxTicks: this.cfg.maxTicks,
               mode,
               ...(target ? { target } : {}),
-            }).attach(controller)
+            }).attach(ctl)
           : null;
-        const detachUntil = until ? this.untilMonitor(controller, until) : null;
+        const detachUntil = until ? this.untilMonitor(ctl, until, () => { untilHit = true; }) : null;
         try {
           return await fn(signal);
         } finally {
+          abortReason = ctl.signal.reason;
           detach?.();
           detachUntil?.();
         }
       });
       await this.settle();
       const delta = this.deps.diff.diff(cp);
-      const effect = this.effect(tool, receipt, delta, controlOnly, cp.fresh);
+      const effect = this.effect(tool, receipt, delta, controlOnly, cp, effectMode, target, abortReason, untilHit);
       return { ...effect, data: receipt, hud: this.hud() };
     } catch (e) {
+      if (e instanceof SafetyBlocked) {
+        return this.fail(tool, e.check.reason ?? 'guard_tripped', e.check.detail ?? 'safety check failed');
+      }
       if (e instanceof LeaseBusyError) {
         return this.fail(tool, 'precondition_failed', e.message);
       }
       return this.fail(tool, 'backend_error', String((e as Error)?.message ?? e));
     } finally {
-      this.lastReturnTicket = this.deps.reflex.ticket();
+      this.markReturn();
     }
   }
 
@@ -416,11 +464,15 @@ export class L1Kernel {
     receipt: Receipt,
     delta: WorldDiff,
     controlOnly: boolean,
-    cpFresh: boolean,
+    cp: StateCheckpoint,
+    mode: EffectMode,
+    target: Vec3 | undefined,
+    abortReason: unknown,
+    untilHit: boolean,
   ): Pick<ActionResult, 'tool' | 'effectStatus' | 'controlStatus' | 'reason' | 'reasonDetail' | 'evidence' | 'delta'> {
-    const interrupted = receipt.code === 'cancelled';
+    const info = abortInfo(abortReason);
     const r = receiptCodeToReason(receipt.code ?? 'ok');
-    if (!receipt.accepted) {
+    if (!receipt.accepted && !info.reason) {
       return {
         tool,
         effectStatus: 'fail',
@@ -431,17 +483,30 @@ export class L1Kernel {
         delta,
       };
     }
-    if (interrupted) {
+    if (info.reason) {
+      if (untilHit && info.reason === 'cancelled') {
+        return { tool, effectStatus: 'pass', controlStatus: 'completed', reasonDetail: 'until satisfied', delta };
+      }
       return {
         tool,
         effectStatus: 'unobservable',
-        controlStatus: 'cancelled',
-        reason: 'cancelled',
+        controlStatus: info.reason === 'cancelled' ? 'cancelled' : 'interrupted',
+        reason: info.reason,
+        ...(info.detail ?? receipt.detail ? { reasonDetail: info.detail ?? receipt.detail } : {}),
+        delta,
+      };
+    }
+    if (receipt.code === 'cancelled') {
+      return {
+        tool,
+        effectStatus: 'unobservable',
+        controlStatus: untilHit ? 'completed' : 'cancelled',
+        ...(untilHit ? {} : { reason: 'cancelled' as const }),
         ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
         delta,
       };
     }
-    if (!cpFresh || delta.incomplete) {
+    if (!cp.fresh || delta.incomplete) {
       return {
         tool,
         effectStatus: 'unobservable',
@@ -455,6 +520,39 @@ export class L1Kernel {
     if (controlOnly) {
       return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
     }
+    if (mode === 'mine') {
+      if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', delta };
+      const change = delta.blocks.changes.find((c) => sameCell(c.pos, target));
+      if (!change) {
+        return {
+          tool,
+          effectStatus: 'fail',
+          controlStatus: 'completed',
+          reason: 'effect_not_observed',
+          reasonDetail: 'target block did not change',
+          evidence: [{ claim: 'mine_target', source: 'authoritative', value: target }],
+          delta,
+        };
+      }
+      const air = change.after.id === 'minecraft:air' || change.after.fluid !== undefined;
+      return air
+        ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
+        : { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'target still present', delta };
+    }
+    if (mode === 'window') {
+      const w = delta.window;
+      if (w && cp.window && w.windowId === cp.window.windowId && w.slotDiffs.length > 0) {
+        return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+      }
+      return { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
+    }
+    if (mode === 'close') {
+      const after = this.deps.store.window?.value;
+      if (!after || (cp.window && after.windowId !== cp.window.windowId)) {
+        return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+      }
+      return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window still open', delta };
+    }
     const changed = delta.blocks.changes.length > 0
       || delta.inventory.slotDiffs.length > 0
       || delta.drops.spawned.length > 0
@@ -467,15 +565,32 @@ export class L1Kernel {
       : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
   }
 
-  private untilMonitor(controller: AbortController, until: Expr): () => void {
+  private waitForWindow(pred: (w: WindowState | undefined) => boolean, ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value: boolean): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(value);
+      };
+      const check = (): void => { if (pred(this.deps.store.window?.value)) finish(true); };
+      const unsub = this.deps.store.eventBus.on('window_changed', check);
+      const timer = setTimeout(() => finish(false), ms);
+      check();
+    });
+  }
+
+  private untilMonitor(controller: AbortController, until: Expr, onHit: () => void): () => void {
     return this.deps.store.eventBus.on('self_tick', () => {
       if (this.deps.lease.currentController !== controller) return;
       if (evalTri(until, { store: this.deps.store }) === true) {
+        onHit();
         void this.deps.lease.preempt(3, 'cancelled', 'until satisfied').catch(() => {});
       }
     });
   }
-
   private settle(): Promise<void> {
     return new Promise((resolve) => {
       let done = false;
@@ -491,6 +606,27 @@ export class L1Kernel {
       if (this.deps.store.eventBus.streamCursor === undefined) setTimeout(finish, this.cfg.settleMs);
     });
   }
+}
+
+function emptyPlayerSlot(win: WindowState): number | undefined {
+  for (const slot of win.slots) {
+    if (slot.stack !== null) continue;
+    if (slot.section === 'main' || slot.section === 'hotbar') return slot.menuSlot;
+  }
+  return undefined;
+}
+
+function sameCell(a: Vec3, b: Vec3): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+function abortInfo(reason: unknown): { reason?: FailureReason; detail?: string } {
+  if (!reason || typeof reason !== 'object') return {};
+  const r = reason as { reason?: unknown; detail?: unknown; until?: unknown };
+  if (typeof r.reason !== 'string') return {};
+  const valid: FailureReason[] = ['precondition_failed', 'effect_not_observed', 'insufficient_evidence', 'attribution_uncertain', 'blocked_by_obstacle', 'out_of_reach', 'no_path', 'stalled', 'guard_tripped', 'reflex_triggered', 'watch_preempted', 'stale_intent', 'budget_exceeded', 'cancelled', 'backend_error'];
+  if (!valid.includes(r.reason as FailureReason)) return {};
+  return { reason: r.reason as FailureReason, ...(typeof r.detail === 'string' ? { detail: r.detail } : {}) };
 }
 
 function resolveTarget(store: WorldStore, target: Target): Vec3 | undefined {

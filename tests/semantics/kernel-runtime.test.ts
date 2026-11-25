@@ -17,8 +17,8 @@ import { selfState } from '../helpers/fakePort.js';
 
 const sleep = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
-async function boot() {
-  const world = kernelWorld();
+async function boot(opts: { freshnessMs?: number } = {}) {
+  const world = kernelWorld(opts);
   await world.store.bootstrap();
   world.bus.start();
   const body = new FakeBodyPort();
@@ -48,6 +48,10 @@ describe('GuardEngine', () => {
     await sleep(50);
     expect(held.aborted()).toBe(true);
     expect(body.stopCalls).toBe(1);
+    const next = await holdP3(lease);
+    port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ hp: 2 }) });
+    await sleep(50);
+    expect(next.aborted()).toBe(true);
     guards.stop();
     bus.stop();
     store.stop();
@@ -229,6 +233,8 @@ describe('L1Kernel', () => {
     };
     const mined = await kernel.mine([0, 64, 0]);
     expect(mined.controlStatus).toBe('completed');
+    expect(mined.effectStatus).toBe('fail');
+    expect(mined.reason).toBe('effect_not_observed');
     expect(world.body.calls).toContain('mine');
     world.bus.stop();
     world.store.stop();
@@ -259,6 +265,7 @@ describe('L1Kernel', () => {
     expect(blocked.controlStatus).toBe('blocked');
     expect(blocked.reason).toBe('stale_intent');
     expect(world.body.calls).not.toContain('walk');
+
     reflex.stop();
     world.bus.stop();
     world.store.stop();
@@ -272,13 +279,24 @@ describe('L1Kernel', () => {
     await sleep(20);
     world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ food: 19 }) });
     const result = await running;
-    expect(result.controlStatus).toBe('cancelled');
-    expect(result.reason).toBe('cancelled');
+    expect(result.controlStatus).toBe('completed');
+    expect(result.reasonDetail).toBe('until satisfied');
     world.body.holdOpen = false;
     world.bus.stop();
     world.store.stop();
   });
 
+
+  it('refuses a normal body action when observation is stale before dispatch', async () => {
+    const world = await boot({ freshnessMs: 1 });
+    const kernel = l1(world);
+    await sleep(10);
+    const result = await kernel.select(0);
+    expect(result.reason).toBe('insufficient_evidence');
+    expect(world.body.calls).not.toContain('select');
+    world.bus.stop();
+    world.store.stop();
+  });
   it('routes body.motion.stop through the P0 lease entry and keeps watch state instance-local', async () => {
     const world = await boot();
     const kernel = l1(world);

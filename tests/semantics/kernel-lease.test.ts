@@ -42,6 +42,31 @@ describe('BodyLease', () => {
     await running;
   });
 
+
+  it('holds a new claimant behind both task exit and the physical stop barrier', async () => {
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    let releaseStop!: () => void;
+    body.stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+    let oldExited = false;
+    const old = lease.acquire(3, 'old', async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      oldExited = true;
+    });
+    await sleep(5);
+    const preempting = lease.preempt(0, 'reflex_triggered');
+    await sleep(5);
+    expect(oldExited).toBe(true);
+    let newStarted = false;
+    const next = lease.acquire(3, 'new', async () => { newStarted = true; return 'new'; });
+    await sleep(15);
+    expect(newStarted).toBe(false);
+    releaseStop();
+    await preempting;
+    expect(await next).toBe('new');
+    await old;
+    body.stopGate = null;
+  });
   it('watchdog may end its own P3 lease', async () => {
     const body = new FakeBodyPort();
     const lease = new BodyLease(body);

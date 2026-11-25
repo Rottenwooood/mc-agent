@@ -18,6 +18,7 @@ const ok: Receipt = { accepted: true, code: 'ok' };
 export class FakeBodyPort implements BodyPort {
   readonly calls: string[] = [];
   stopCalls = 0;
+  stopGate: Promise<void> | null = null;
   signal: AbortSignal | undefined;
   delayMs = 0;
   holdOpen = false;
@@ -48,6 +49,7 @@ export class FakeBodyPort implements BodyPort {
     stop: async () => {
       this.stopCalls += 1;
       this.release();
+      if (this.stopGate) await this.stopGate;
     },
   };
 

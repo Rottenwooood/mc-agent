@@ -38,6 +38,9 @@ export class BodyLease {
   private transition: Promise<unknown> = Promise.resolve();
   private readonly idleListeners = new Set<(idle: boolean) => void>();
   private lastPreempted: PreemptRecord | null = null;
+  /** A new claim must cross the same physical stop barrier as the preempted action. */
+  private barrier: Promise<void> | null = null;
+  private barrierOwner: LeaseEntry | null = null;
 
   constructor(private readonly body: BodyPort) {}
 
@@ -89,20 +92,47 @@ export class BodyLease {
     if (!cur) return;
     const can = priority === 0 || priority < cur.priority || (priority === 3 && cur.priority === 3);
     if (!can) return;
-    this.lastPreempted = { priority, reason, ...(detail !== undefined ? { detail } : {}), held: this.info };
-    cur.controller.abort({ reason, detail });
-    try {
-      await this.body.motion.stop();
-    } catch {
-      /* the stop receipt is best-effort; the abort still ends the lease */
+    if (cur.controller.signal.aborted) {
+      if (this.barrierOwner === cur) await this.barrier;
+      return;
     }
-    await Promise.race([cur.done, sleep(1000)]);
+    this.lastPreempted = { priority, reason, ...(detail !== undefined ? { detail } : {}), held: this.info };
+    // The signal reason is the single source of truth for L1; do not invent a second
+    // arbitration path or rewrite a cancellation into a generic "cancelled".
+    cur.controller.abort({ reason, ...(detail !== undefined ? { detail } : {}) });
+    if (this.barrierOwner !== cur) {
+      const barrier = this.hardStop(cur);
+      this.barrier = barrier;
+      this.barrierOwner = cur;
+    }
+    await this.barrier;
   }
 
   /** User body.motion.stop path: always P0 and always hard-stops the driver. */
   async stop(): Promise<void> {
-    if (this.current) await this.preempt(0, 'cancelled');
-    else await this.body.motion.stop().catch(() => {});
+    if (this.current) {
+      await this.preempt(0, 'cancelled');
+      return;
+    }
+    const barrier = this.stopOnly();
+    this.barrier = barrier;
+    this.barrierOwner = null;
+    await barrier;
+  }
+
+  private async hardStop(entry: LeaseEntry): Promise<void> {
+    const stopped = this.body.motion.stop().catch(() => {});
+    await Promise.race([
+      Promise.all([stopped, entry.done]),
+      sleep(2000),
+    ]);
+  }
+
+  private async stopOnly(): Promise<void> {
+    await Promise.race([
+      this.body.motion.stop().catch(() => {}),
+      sleep(2000),
+    ]);
   }
 
   private async claim(priority: LeasePriority, label: string): Promise<LeaseEntry> {
@@ -111,10 +141,18 @@ export class BodyLease {
         const cur = this.current;
         if (!cur) break;
         if (priority < cur.priority) {
+          if (cur.controller.signal.aborted) {
+            throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
+          }
           await this.preempt(priority, preemptReason(priority));
           continue;
         }
         throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
+      }
+      if (this.barrier) {
+        await this.barrier;
+        this.barrier = null;
+        this.barrierOwner = null;
       }
       let resolveDone!: () => void;
       const done = new Promise<void>((resolve) => {

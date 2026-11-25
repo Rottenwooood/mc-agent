@@ -197,20 +197,24 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       // The evaluator is synchronous and side-effect free; raycast remains an explicit L1 call.
       return undefined;
     case 'inv_count': {
+      if (!store.isFresh() || !store.inventory) return undefined;
       const item = evalExpr(q.item, ctx);
       return typeof item === 'string' ? (store.inventoryCounts().get(normalizeId(item)) ?? 0) : undefined;
     }
     case 'inv_slot': {
+      if (!store.isFresh() || !store.inventory) return undefined;
       const slot = num(evalExpr(q.invSlot, ctx));
-      return slot === undefined ? undefined : store.inventory?.value.find((s) => s.invSlot === slot) ?? null;
+      return slot === undefined ? undefined : store.inventory.value.find((s) => s.invSlot === slot) ?? null;
     }
     case 'window_slot': {
+      if (!store.isFresh() || !store.window) return undefined;
       const slot = num(evalExpr(q.menuSlot, ctx));
-      return slot === undefined ? undefined : store.window?.value.slots.find((s) => s.menuSlot === slot)?.stack ?? null;
+      return slot === undefined ? undefined : store.window.value.slots.find((s) => s.menuSlot === slot)?.stack ?? null;
     }
     case 'cursor':
-      return store.window?.value.carried ?? null;
+      return store.isFresh() && store.window ? store.window.value.carried : undefined;
     case 'find_slot': {
+      if (!store.isFresh()) return undefined;
       const item = q.item ? evalExpr(q.item, ctx) : undefined;
       const pools = q.scope === 'inv'
         ? (store.inventory?.value ?? []).map((s) => ({ slot: s.invSlot, stack: s }))
@@ -225,6 +229,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     case 'area_cells':
       return [];
     case 'entities': {
+      if (!store.isFresh()) return undefined;
       const self = store.self?.value;
       let out = store.entityList();
       if (q.filter?.hostile !== undefined) {
@@ -243,6 +248,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       return out;
     }
     case 'nearest_hostile_dist': {
+      if (!store.isFresh()) return undefined;
       const self = store.self?.value;
       if (!self) return undefined;
       let best: number | undefined;
@@ -254,6 +260,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       return best;
     }
     case 'hazard_adjacent': {
+      if (!store.isFresh()) return undefined;
       const self = store.self?.value;
       if (!self) return undefined;
       const [x, y, z] = self.feetCell;
@@ -265,6 +272,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       return false;
     }
     case 'entity_alive': {
+      if (!store.isFresh()) return undefined;
       const id = num(evalExpr(q.entityId, ctx));
       if (id === undefined) return undefined;
       const e = store.entities.get(id);

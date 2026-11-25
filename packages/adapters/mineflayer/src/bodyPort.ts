@@ -154,40 +154,37 @@ export class MineflayerBodyAdapter implements BodyPort {
       if (!block) { op.end(); return no('error', 'no block at position'); }
       const target = block.position;
       const direction = FACE_VEC[face];
-      const faceCenter = target.offset(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
-      const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
-      const dir = faceCenter.minus(eye);
-      const distToFace = dir.norm();
-      if (distToFace > 4.5) { op.end(); return no('out_of_reach', `${distToFace.toFixed(2)} blocks`); }
-      dir.normalize();
-      // prismarine-world's raycast ordering is not guaranteed for a generic matcher; sample the
-      // segment first so an occluder can never be skipped just because the target is also solid.
-      const solid = (b: any): boolean => b !== null && b !== undefined && b.boundingBox !== 'empty' && (b.shapes?.length ?? 1) > 0;
-      const steps = Math.max(1, Math.ceil(distToFace / 0.1));
-      for (let i = 1; i < steps; i += 1) {
-        const t = (i / steps) * distToFace;
-        const sample = eye.offset(dir.x * t, dir.y * t, dir.z * t).floored();
-        const b = bot.blockAt(sample);
-        if (b && !b.position.equals(target) && solid(b)) {
-          op.end();
-          return { accepted: false, code: 'blocked_by', detail: 'line of sight is occluded', blocker: { pos: [b.position.x, b.position.y, b.position.z], block: b.name } };
+      const checkLos = (): { faceCenter: any; blocker?: any } => {
+        const faceCenter = target.offset(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
+        const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+        const dir = faceCenter.minus(eye);
+        if (dir.norm() > 4.5) return { faceCenter, blocker: { pos: [target.x, target.y, target.z], block: 'out_of_reach' } };
+        dir.normalize();
+        const match = (inputBlock: any, iter: any): boolean => !!iter.intersect(inputBlock.shapes, inputBlock.position);
+        const hit = bot.world.raycast(eye, dir, 4.5, match);
+        if (!hit || !hit.position.equals(target)) {
+          return {
+            faceCenter,
+            blocker: hit ? { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } : { pos: [target.x, target.y, target.z], block: 'no_hit' },
+          };
         }
-      }
-      const match = (inputBlock: any): boolean => inputBlock.position.equals(target);
-      const hit = bot.world.raycast(eye, dir, 4.5, match);
-      if (!hit || !hit.position.equals(target)) {
+        return { faceCenter };
+      };
+      let los = checkLos();
+      if (los.blocker) {
         op.end();
-        return {
-          accepted: false,
-          code: 'blocked_by',
-          detail: 'first LOS hit is not the target',
-          ...(hit ? { blocker: { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } } : {}),
-        };
+        return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'first LOS hit is not the target', blocker: los.blocker };
       }
       try {
-        await bot.lookAt(faceCenter, true);
+        await bot.lookAt(los.faceCenter, true);
         await sleep(50, op.signal);
         if (op.signal.aborted) return cancelled();
+        // The first collision hit is the physical guard; re-confirm it immediately before
+        // the destructive call so a stale pre-aim observation cannot tunnel through.
+        los = checkLos();
+        if (los.blocker) {
+          return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'LOS changed before dig', blocker: los.blocker };
+        }
         await raceAbort(bot.dig(block), op.signal, () => {
           try { bot.stopDigging(); } catch { /* ignore */ }
         });
@@ -209,7 +206,12 @@ export class MineflayerBodyAdapter implements BodyPort {
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
         await bot.lookAt(block.position.offset(center.x, center.y, center.z), true);
-        await bot.activateBlock(block, V(direction), new (vec3 as any)(uv[0], uv[1], 0.5));
+        if (opts?.hand === 'off') {
+          const sent = sendUseBlock(bot, block, face, uv);
+          if (!sent) return no('error', 'offhand block interaction unsupported by this version');
+        } else {
+          await bot.activateBlock(block, V(direction), new (vec3 as any)(uv[0], uv[1], 0.5));
+        }
         await sleep(50);
         return ok();
       } catch (e) {
@@ -225,9 +227,21 @@ export class MineflayerBodyAdapter implements BodyPort {
       const e = bot.entities[entityId];
       if (!e) return no('error', 'entity not found');
       try {
-        if (opts?.hand === 'off') bot.setQuickBarSlot(bot.quickBarSlot);
         if (opts?.sneak) bot.setControlState('sneak', true);
-        await bot.useOn(e);
+        if (opts?.hand === 'off') {
+          bot._client.write('use_entity', {
+            target: e.id,
+            mouse: 2,
+            x: 0,
+            y: 0,
+            z: 0,
+            hand: 1,
+            sneaking: !!opts?.sneak,
+            location: new (vec3 as any)(0, 0, 0),
+          });
+        } else {
+          await bot.useOn(e);
+        }
         await sleep(50);
         return ok();
       } catch (err) {
@@ -401,6 +415,7 @@ export class MineflayerBodyAdapter implements BodyPort {
     moves.allowParkour = false;
     moves.canOpenDoors = false;
     moves.allowSprinting = true;
+    moves.scafoldingBlocks = [];
     bot.pathfinder?.setMovements?.(moves);
   }
 
@@ -442,6 +457,31 @@ function anySignal(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
   a.addEventListener('abort', done, { once: true });
   b.addEventListener('abort', done, { once: true });
   return ctl.signal;
+}
+
+function sendUseBlock(bot: any, block: any, face: Face, uv: [number, number]): boolean {
+  const dirNum: Record<Face, number> = { down: 0, up: 1, north: 2, south: 3, west: 4, east: 5 };
+  const packet: any = { location: block.position, direction: dirNum[face], hand: 1 };
+  if (bot.supportFeature('blockPlaceHasHandAndIntCursor')) {
+    packet.cursorX = uv[0] * 16;
+    packet.cursorY = uv[1] * 16;
+    packet.cursorZ = 8;
+  } else if (bot.supportFeature('blockPlaceHasHandAndFloatCursor')) {
+    packet.cursorX = uv[0];
+    packet.cursorY = uv[1];
+    packet.cursorZ = 0.5;
+  } else if (bot.supportFeature('blockPlaceHasInsideBlock')) {
+    packet.cursorX = uv[0];
+    packet.cursorY = uv[1];
+    packet.cursorZ = 0.5;
+    packet.insideBlock = false;
+    packet.sequence = 0;
+  } else {
+    return false;
+  }
+  bot._client.write('block_place', packet);
+  bot.swingArm('left');
+  return true;
 }
 
 function msg(e: unknown): string {

@@ -9,6 +9,8 @@ export type { SurfaceShellOptions } from './surfaceShell.js';
 export { HazardRegistry } from './hazard.js';
 export type { HazardCellSource } from './hazard.js';
 export { StateDiffEngine } from './diff.js';
+export { planRecipe } from './recipes.js';
+export type { RecipePlan, RecipeMissing } from './recipes.js';
 export { ObservationProjector } from './projector.js';
 export { DiscoveryGraph } from './discovery.js';
 export type { DiscoveryEntry, DiscoveryKind, DiscoveryQuery } from './discovery.js';

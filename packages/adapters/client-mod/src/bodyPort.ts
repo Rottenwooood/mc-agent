@@ -23,7 +23,7 @@ export interface ClientModBodyOptions {
 }
 
 interface Pending {
-  resolve: (receipt: Receipt) => void;
+  resolve: (frame: { receipt: Receipt; result?: unknown }) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanup: () => void;
 }
@@ -47,6 +47,7 @@ export class ClientModBodyAdapter implements BodyPort {
   private readonly decoder = new JsonLinesDecoder();
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
+  private readonly stopWaiters: Array<() => void> = [];
   private readonly opts: ClientModBodyOptions;
 
   constructor(opts: ClientModBodyOptions = {}) {
@@ -75,7 +76,7 @@ export class ClientModBodyAdapter implements BodyPort {
         this.pending.delete(id);
         clearTimeout(p.timer);
         p.cleanup();
-        p.resolve(cancelled());
+        p.resolve({ receipt: cancelled() });
       }
     },
   };
@@ -102,7 +103,7 @@ export class ClientModBodyAdapter implements BodyPort {
       const r = await this.callRaw('session.state', {});
       const result = r.result;
       if (result && typeof result === 'object' && 'connected' in result) return result as BodyState;
-      return { connected: r.receipt?.accepted === true, sessionControllable: false, backend: 'client-mod' };
+      return { connected: false, sessionControllable: false, backend: 'client-mod' };
     },
     join: async (_opts?: ConnectOptions) => error('session not controllable'),
     leave: async () => error('session not controllable'),
@@ -115,7 +116,7 @@ export class ClientModBodyAdapter implements BodyPort {
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.cleanup();
-      p.resolve(error('socket closed'));
+      p.resolve({ receipt: error('socket closed') });
     }
     this.pending.clear();
     this.socket?.destroy();
@@ -155,7 +156,7 @@ export class ClientModBodyAdapter implements BodyPort {
         }, this.opts.timeoutMs);
         const cleanup = (): void => signal?.removeEventListener('abort', abort);
         this.pending.set(id, {
-          resolve: (receipt) => done(receipt),
+          resolve: (frame) => done(frame.receipt, frame.result),
           timer,
           cleanup,
         });
@@ -197,7 +198,7 @@ export class ClientModBodyAdapter implements BodyPort {
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
           p.cleanup();
-          p.resolve(error('socket closed'));
+          p.resolve({ receipt: error('socket closed') });
         }
         this.pending.clear();
       });
@@ -209,15 +210,19 @@ export class ClientModBodyAdapter implements BodyPort {
     const batch = this.decoder.push(chunk);
     for (const value of batch.values) {
       const frame = value as WireFrame;
-      if (typeof frame.id !== 'number' || frame.id === 0) continue;
+      if (typeof frame.id !== 'number') continue;
+      if (frame.id === 0) {
+        if (frame.receipt) for (const wake of this.stopWaiters.splice(0)) wake();
+        continue;
+      }
       if (frame.event === 'progress' && !frame.receipt) continue;
       const p = this.pending.get(frame.id);
       if (!p) continue;
       if (frame.error) {
-        p.resolve(error(frame.error));
+        p.resolve({ receipt: error(frame.error) });
         continue;
       }
-      if (frame.receipt) p.resolve(frame.receipt);
+      if (frame.receipt) p.resolve({ receipt: frame.receipt, ...(frame.result !== undefined ? { result: frame.result } : {}) });
     }
   }
 }

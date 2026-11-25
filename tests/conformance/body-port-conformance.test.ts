@@ -45,6 +45,18 @@ async function inventory(world: ObserverWorldPort): Promise<Array<{ invSlot: num
   return s.value.inventory ?? [];
 }
 
+async function entityIds(world: ObserverWorldPort): Promise<number[]> {
+  const s = await world.snapshot({ scope: { kind: 'egocentric', radius: 16 }, want: ['entities'] });
+  if (isUnknown(s)) return [];
+  return (s.value.entities ?? []).map((e) => e.id);
+}
+
+async function selfFact(world: ObserverWorldPort): Promise<{ pos: Vec3; vel: Vec3 }> {
+  const s = await world.snapshot({ scope: { kind: 'egocentric', radius: 0 }, want: ['self'] });
+  if (isUnknown(s) || !s.value.self) throw new Error('no self');
+  return { pos: s.value.self.pos, vel: s.value.self.vel };
+}
+
 async function waitFor<T>(fn: () => Promise<T | undefined>, ms: number): Promise<T | undefined> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -123,11 +135,35 @@ describe.skipIf(!ENABLED)('BodyPort conformance C1–C5', () => {
       await sleep(200);
       const t0 = Date.now();
       await be.body.motion.stop();
+      const stopMs = Date.now() - t0;
       const r = await walking;
-      expect(Date.now() - t0).toBeLessThan(150);
+      await sleep(300);
+      const after = await selfFact(be.world);
+      expect(stopMs).toBeLessThan(150);
       expect(r.code).toBe('cancelled');
+      expect(Math.hypot(after.vel[0], after.vel[1], after.vel[2])).toBeLessThan(0.1);
+      expect((await blockAt(be.world, [x, y - 1, z]))?.id).toBe('minecraft:stone');
     }, 30000);
 
+
+    it(`${backend} C2b_track_stop`, async () => {
+      const be = b();
+      const [x, y, z] = await resetArena(be);
+      await command(be.body, `/summon minecraft:zombie ${x + 3} ${y} ${z}`);
+      const id = await waitFor(async () => (await entityIds(be.world))[0], 3000);
+      assert(id !== undefined, 'zombie not observed');
+      const tracking = be.body.motion.track(id, 100);
+      await sleep(100);
+      const t0 = Date.now();
+      await be.body.motion.stop();
+      const stopMs = Date.now() - t0;
+      const r = await tracking;
+      await sleep(300);
+      const after = await selfFact(be.world);
+      expect(stopMs).toBeLessThan(150);
+      expect(r.code).toBe('cancelled');
+      expect(Math.hypot(after.vel[0], after.vel[1], after.vel[2])).toBeLessThan(0.1);
+    }, 30000);
     it(`${backend} C3_precision_slab`, async () => {
       const be = b();
       const [x, y, z] = await resetArena(be);
@@ -143,18 +179,34 @@ describe.skipIf(!ENABLED)('BodyPort conformance C1–C5', () => {
       }, 3000);
       assert(slabTop, 'no slab placed');
       expect(slabTop.props?.type).toBe('top');
+
+      const bottomWall: Vec3 = [x + 2, y, z + 2];
+      await command(be.body, `/setblock ${bottomWall[0]} ${bottomWall[1]} ${bottomWall[2]} minecraft:stone`);
+      const bottom = await be.body.hand.useBlock(bottomWall, 'north', { hitUv: [0.5, 0.2] });
+      expect(bottom.accepted).toBe(true);
+      const slabBottom = await waitFor(async () => {
+        const block = await blockAt(be.world, [bottomWall[0], bottomWall[1], bottomWall[2] - 1]);
+        return block?.id.includes('slab') ? block : undefined;
+      }, 3000);
+      assert(slabBottom, 'no bottom slab placed');
+      expect(slabBottom.props?.type).toBe('bottom');
     }, 40000);
 
     it(`${backend} C4_pure_walk_no_dig`, async () => {
       const be = b();
       const [x, y, z] = await resetArena(be);
-      await command(be.body, `/fill ${x - 6} ${y} ${z - 1} ${x + 6} ${y + 2} ${z - 1} minecraft:dirt`);
-      const before = await blockAt(be.world, [x, y, z - 1]);
+      await command(be.body, `/fill ${x - 1} ${y} ${z - 1} ${x + 1} ${y + 2} ${z - 1} minecraft:dirt`);
+      await command(be.body, `/fill ${x - 1} ${y} ${z + 1} ${x + 1} ${y + 2} ${z + 1} minecraft:dirt`);
+      await command(be.body, `/fill ${x - 1} ${y} ${z} ${x - 1} ${y + 2} ${z} minecraft:dirt`);
+      await command(be.body, `/fill ${x + 1} ${y} ${z} ${x + 1} ${y + 2} ${z} minecraft:dirt`);
+      const walls: Vec3[] = [[x, y, z - 1], [x, y, z + 1], [x - 1, y, z], [x + 1, y, z]];
+      const before = await Promise.all(walls.map((p) => blockAt(be.world, p)));
       const t0 = Date.now();
-      const r = await be.body.motion.walk([x, y, z - 4], { range: 0, thinkTimeoutMs: 300 });
+      const r = await be.body.motion.walk([x + 4, y, z], { range: 0, thinkTimeoutMs: 300 });
       expect(Date.now() - t0).toBeLessThan(500);
       expect(r.code).toBe('no_path');
-      expect((await blockAt(be.world, [x, y, z - 1]))?.id).toBe(before?.id);
+      const after = await Promise.all(walls.map((p) => blockAt(be.world, p)));
+      expect(after).toEqual(before);
     }, 30000);
 
     it(`${backend} C5_window_precision`, async () => {
@@ -184,7 +236,9 @@ describe.skipIf(!ENABLED)('BodyPort conformance C1–C5', () => {
       }, 3000);
       assert(invAfter, 'inventory did not settle to 61/1/1/1');
       const win = await be.world.snapshot({ scope: { kind: 'egocentric', radius: 0 }, want: ['window'] });
-      if (!isUnknown(win)) expect(win.value.window?.carried ?? null).toBeNull();
+      assert(!isUnknown(win), 'window observation unknown');
+      assert(win.value.window !== undefined, 'window not observed');
+      expect(win.value.window?.carried ?? null).toBeNull();
     }, 40000);
   }
 });

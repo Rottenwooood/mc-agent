@@ -126,7 +126,7 @@ runtime.stop();
 bus.stop();
 store.stop();
 console.log('ok   look: brief projection with hud');
-console.log('ok   lease: P1 guard preempted P3 and hard-stopped the body');
+console.log('ok   lease: P0 guard preempted P3 and hard-stopped the body');
 console.log('ok   watcher: timer fired once');
 console.log('ok   watchdog: motion stall aborted only its lease');
 console.log('KERNEL-V2 PASS');

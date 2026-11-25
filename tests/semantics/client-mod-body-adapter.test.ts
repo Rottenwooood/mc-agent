@@ -10,10 +10,12 @@ describe('ClientModBodyAdapter', () => {
   let port: number;
   let frames: Frame[];
   let sockets: net.Socket[] = [];
+  let connected = true;
 
   beforeEach(async () => {
     frames = [];
     sockets = [];
+    connected = true;
     server = net.createServer((socket) => {
       sockets.push(socket);
       let buf = '';
@@ -28,13 +30,16 @@ describe('ClientModBodyAdapter', () => {
           if (!line) continue;
           const frame = JSON.parse(line) as Frame;
           frames.push(frame);
-          if (frame.id === 0) continue;
+          if (frame.id === 0) {
+            socket.write(JSON.stringify({ id: 0, receipt: { accepted: true, code: 'ok', detail: 'motion stopped' } }) + '\n');
+            continue;
+          }
           const respond = (): void => {
             if (frame.op === 'session.state') {
               socket.write(JSON.stringify({
                 id: frame.id,
                 receipt: { accepted: true, code: 'ok' },
-                result: { connected: true, sessionControllable: false, backend: 'client-mod' },
+                result: { connected, sessionControllable: false, backend: 'client-mod' },
               }) + '\n');
             } else {
               socket.write(JSON.stringify({ id: frame.id, receipt: { accepted: true, code: 'ok' } }) + '\n');
@@ -65,6 +70,15 @@ describe('ClientModBodyAdapter', () => {
     expect(frames[0]!.args).toMatchObject({ pos: [3, 64, 4], range: 1 });
     expect(frames[1]!.args).toMatchObject({ pos: [1, 64, 2], face: 'north', hitUv: [0.5, 0.8] });
     expect(frames[2]!.args).toMatchObject({ menuSlot: 3, mode: 'swap_hotbar', hotbar: 2 });
+    await body.close();
+  });
+
+  it('uses the frame result for session state instead of receipt acceptance', async () => {
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    connected = false;
+    const state = await body.session.state();
+    expect(state.connected).toBe(false);
+    expect(state.backend).toBe('client-mod');
     await body.close();
   });
 
