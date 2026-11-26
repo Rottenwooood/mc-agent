@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { getEventListeners } from 'node:events';
-import { MineflayerBodyAdapter } from '@mc-agent/adapters-mineflayer';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { MineflayerBodyAdapter, mineflayerLookAngles } from '@mc-agent/adapters-mineflayer';
 import type { Face } from '@mc-agent/schema';
 
 class V {
@@ -12,6 +14,10 @@ class V {
   equals(o: V): boolean { return this.x === o.x && this.y === o.y && this.z === o.z; }
 }
 const v = (x: number, y: number, z: number): V => new V(x, y, z);
+const adapterRequire = createRequire(fileURLToPath(new URL('../../packages/adapters/mineflayer/package.json', import.meta.url)));
+const lockedRequire = createRequire(adapterRequire.resolve('mineflayer/package.json'));
+const WorldSync = lockedRequire('prismarine-world/src/worldsync.js') as new (world: unknown) => any;
+const Vec3 = lockedRequire('vec3') as new (x: number, y: number, z: number) => any;
 
 const FACES: Face[] = ['up', 'down', 'north', 'south', 'east', 'west'];
 const FACE_VEC: Record<Face, [number, number, number]> = {
@@ -31,6 +37,7 @@ function fakeBot() {
     packets: [] as Array<Record<string, unknown>>,
     digs: [] as Array<{ face: number[]; packetFace: number }>,
     looks: [] as number[][],
+    angleLooks: [] as Array<{ yaw: number; pitch: number }>,
     rayFace: FACE_NUM.east,
     rayPosition: target,
   };
@@ -38,11 +45,12 @@ function fakeBot() {
     entity: { position: v(0.5, 64, 0.5), eyeHeight: 1.62 },
     blockAt: () => block,
     lookAt: async (p: any) => { state.looks.push([p.x, p.y, p.z]); },
+    look: async (yaw: number, pitch: number) => { state.angleLooks.push({ yaw, pitch }); },
     activateBlock: async (_block: any, direction: any, cursor: any) => {
       state.activations.push({ direction: [direction.x, direction.y, direction.z], cursor: [cursor.x, cursor.y, cursor.z] });
     },
     dig: async (_block: any, _force: boolean, face: any) => {
-      // Mirrors mineflayer@4.33.0 digging.js: digFace vector selects targetDigFace.
+      // Mirrors mineflayer@4.39.0 digging.js: digFace vector selects targetDigFace.
       let packetFace = 1;
       if (face.x) packetFace = face.x > 0 ? 5 : 4;
       else if (face.y) packetFace = face.y > 0 ? 1 : 0;
@@ -122,6 +130,101 @@ describe('MineflayerBodyAdapter', () => {
     expect(far.accepted).toBe(false);
     expect(far.code).toBe('out_of_reach');
     expect(state.digs).toHaveLength(1);
+  });
+
+  it('converts Minecraft yaw/pitch degrees at the Mineflayer boundary', async () => {
+    const lockedConv = lockedRequire('mineflayer/lib/conversions.js') as {
+      fromNotchianYaw(yaw: number): number;
+      fromNotchianPitch(pitch: number): number;
+    };
+    const forward = (yaw: number, pitch: number): [number, number, number] => [
+      -Math.sin(yaw) * Math.cos(pitch),
+      Math.sin(pitch),
+      -Math.cos(yaw) * Math.cos(pitch),
+    ];
+    const zero = mineflayerLookAngles(0, 0);
+    expect(zero.yaw).toBeCloseTo(lockedConv.fromNotchianYaw(0), 12);
+    expect(zero.pitch).toBeCloseTo(lockedConv.fromNotchianPitch(0), 12);
+    const south = forward(zero.yaw, zero.pitch);
+    expect(south[0]).toBeCloseTo(0, 12);
+    expect(south[1]).toBeCloseTo(0, 12);
+    expect(south[2]).toBeCloseTo(1, 12);
+    const angled = mineflayerLookAngles(90, 30);
+    expect(angled.yaw).toBeCloseTo(lockedConv.fromNotchianYaw(90), 12);
+    expect(angled.pitch).toBeCloseTo(lockedConv.fromNotchianPitch(30), 12);
+    const westDown = forward(angled.yaw, angled.pitch);
+    expect(westDown[0]).toBeCloseTo(-Math.cos(Math.PI / 6), 12);
+    expect(westDown[1]).toBeCloseTo(-0.5, 12);
+    expect(westDown[2]).toBeCloseTo(0, 12);
+    const body = new MineflayerBodyAdapter();
+    const { bot, state } = fakeBot();
+    attach(body, bot);
+    await body.motion.aim({ yaw: 0, pitch: 0 });
+    await body.motion.aim({ yaw: 90, pitch: 30 });
+    expect(state.angleLooks[0]!.yaw).toBeCloseTo(lockedConv.fromNotchianYaw(0), 12);
+    expect(state.angleLooks[0]!.pitch).toBeCloseTo(lockedConv.fromNotchianPitch(0), 12);
+    expect(state.angleLooks[1]!.yaw).toBeCloseTo(lockedConv.fromNotchianYaw(90), 12);
+    expect(state.angleLooks[1]!.pitch).toBeCloseTo(lockedConv.fromNotchianPitch(30), 12);
+  });
+
+  it('uses the locked prismarine-world first-hit face before calling dig', async () => {
+    const fullCube = [[0, 0, 0, 1, 1, 1]];
+    const target = { name: 'minecraft:stone', shapes: fullCube };
+    const blocker = { name: 'minecraft:dirt', shapes: fullCube };
+    const chunk = (block: any) => ({
+      getBlock: (p: any) => (p.y === 64 && p.z === 0 ? block : null),
+    });
+    const source = (withBlocker: boolean) => ({
+      getLoadedColumnAt: (pos: any) => {
+        if (Math.floor(pos.y) !== 64 || Math.floor(pos.z) !== 0) return null;
+        if (Math.floor(pos.x) === 1) return chunk(target);
+        if (withBlocker && Math.floor(pos.x) === 2) return chunk(blocker);
+        return null;
+      },
+    });
+    const world = new WorldSync(source(false));
+    const digs: Array<{ face: number[] }> = [];
+    const bot: any = {
+      entity: { position: new Vec3(3, 64.5, 0.5), eyeHeight: 0.12 },
+      blockAt: (pos: any) => world.getBlock(pos),
+      world,
+      lookAt: async () => {},
+      dig: async (_block: any, _force: boolean, face: any) => { digs.push({ face: [face.x, face.y, face.z] }); },
+      stopDigging: () => {},
+    };
+    const body = new MineflayerBodyAdapter();
+    attach(body, bot);
+    const legal = await body.hand.mine([1, 64, 0], 'east');
+    expect(legal.accepted).toBe(true);
+    expect(digs).toEqual([{ face: [1, 0, 0] }]);
+
+    const wrongFace = await body.hand.mine([1, 64, 0], 'west');
+    expect(wrongFace.accepted).toBe(false);
+    expect(wrongFace.code).toBe('blocked_by');
+    expect(digs).toHaveLength(1);
+
+    // A block between the eye and the target must be the first hit; the target face is not used.
+    bot.entity.position = new Vec3(3.5, 64.5, 0.5);
+    const blockedWorld = new WorldSync(source(true));
+    bot.world = blockedWorld;
+    bot.blockAt = (pos: any) => blockedWorld.getBlock(pos);
+    const blocked = await body.hand.mine([1, 64, 0], 'east');
+    expect(blocked.accepted).toBe(false);
+    expect(blocked.code).toBe('blocked_by');
+    expect(digs).toHaveLength(1);
+  });
+
+  it('releases the parent signal and active operation when the initial block lookup throws', async () => {
+    const body = new MineflayerBodyAdapter();
+    const { bot } = fakeBot();
+    attach(body, bot);
+    bot.blockAt = () => { throw new Error('block lookup failed'); };
+    const parent = new AbortController();
+    const result = await body.hand.mine([1, 64, 2], 'east', { signal: parent.signal });
+    expect(result.accepted).toBe(false);
+    expect(result.code).toBe('error');
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect((body as unknown as { active: Set<AbortController> }).active.size).toBe(0);
   });
 
   it('removes parent abort listeners after success, rejection, cancellation and explicit stop', async () => {

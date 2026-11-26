@@ -73,8 +73,12 @@ export class MineflayerBodyAdapter implements BodyPort {
     aim: async (target) => {
       const bot = this.b();
       try {
-        if ('yaw' in target) await bot.look(target.yaw, target.pitch, true);
-        else await bot.lookAt(V(target.pos), true);
+        if ('yaw' in target) {
+          const { yaw, pitch } = mineflayerLookAngles(target.yaw, target.pitch);
+          await bot.look(yaw, pitch, true);
+        } else {
+          await bot.lookAt(V(target.pos), true);
+        }
         return ok();
       } catch (e) {
         return no('error', msg(e));
@@ -158,38 +162,39 @@ export class MineflayerBodyAdapter implements BodyPort {
       const bot = this.b();
       if (opts?.signal?.aborted) return cancelled();
       const op = this.begin(opts?.signal);
-      const block = bot.blockAt(V(pos));
-      if (!block) { op.end(); return no('error', 'no block at position'); }
-      const target = block.position;
-      const direction = FACE_VEC[face];
-      const checkLos = (): { faceCenter: any; blocker?: any } => {
-        const faceCenter = target.offset(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
-        const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
-        const dir = faceCenter.minus(eye);
-        if (dir.norm() > 4.5) return { faceCenter, blocker: { pos: [target.x, target.y, target.z], block: 'out_of_reach' } };
-        dir.normalize();
-        const match = (inputBlock: any, iter: any): boolean => !!iter.intersect(inputBlock.shapes, inputBlock.position);
-        const hit = bot.world.raycast(eye, dir, 4.5, match);
-        if (!hit || !hit.position.equals(target)) {
-          return {
-            faceCenter,
-            blocker: hit ? { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } : { pos: [target.x, target.y, target.z], block: 'no_hit' },
-          };
-        }
-        if (hit.face !== FACE_NUM[face]) {
-          return {
-            faceCenter,
-            blocker: { pos: [target.x, target.y, target.z], block: `wrong_face:${String(hit.face)}` },
-          };
-        }
-        return { faceCenter };
-      };
-      let los = checkLos();
-      if (los.blocker) {
-        op.end();
-        return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'first LOS hit is not the target', blocker: los.blocker };
-      }
       try {
+        const block = bot.blockAt(V(pos));
+        if (!block) return no('error', 'no block at position');
+        const target = block.position;
+        const direction = FACE_VEC[face];
+        const checkLos = (): { faceCenter: any; blocker?: any } => {
+          const faceCenter = target.offset(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
+          const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+          const dir = faceCenter.minus(eye);
+          if (dir.norm() > 4.5) return { faceCenter, blocker: { pos: [target.x, target.y, target.z], block: 'out_of_reach' } };
+          dir.normalize();
+          // Prismarine WorldSync only fills face/intersect on its default branch. Supplying a
+          // matcher returns the block without the face, so use the same default intersection
+          // that will also supply the face sent to dig.
+          const hit = bot.world.raycast(eye, dir, 4.5);
+          if (!hit || !hit.position.equals(target)) {
+            return {
+              faceCenter,
+              blocker: hit ? { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } : { pos: [target.x, target.y, target.z], block: 'no_hit' },
+            };
+          }
+          if (hit.face !== FACE_NUM[face]) {
+            return {
+              faceCenter,
+              blocker: { pos: [target.x, target.y, target.z], block: `wrong_face:${String(hit.face)}` },
+            };
+          }
+          return { faceCenter };
+        };
+        let los = checkLos();
+        if (los.blocker) {
+          return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'first LOS hit is not the target', blocker: los.blocker };
+        }
         await bot.lookAt(los.faceCenter, true);
         await sleep(50, op.signal);
         if (op.signal.aborted) return cancelled();
@@ -463,6 +468,16 @@ export class MineflayerBodyAdapter implements BodyPort {
     try { bot.stopDigging(); } catch { /* ignore */ }
     try { bot.deactivateItem(); } catch { /* ignore */ }
   }
+}
+
+/** Minecraft yaw/pitch degrees -> Mineflayer's radian yaw/pitch (fromNotchian*). */
+export function mineflayerLookAngles(yaw: number, pitch: number): { yaw: number; pitch: number } {
+  const rad = Math.PI / 180;
+  const mod = (value: number): number => ((value % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+  return {
+    yaw: mod(Math.PI - yaw * rad),
+    pitch: mod(-pitch * rad + Math.PI) - Math.PI,
+  };
 }
 
 function anySignal(a: AbortSignal | undefined, b: AbortSignal): { signal: AbortSignal; dispose: () => void } {
