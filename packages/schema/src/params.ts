@@ -112,6 +112,7 @@ function innerSchema(schema: ParamSchema): JsonSchema {
           fluid: {
             type: 'object',
             properties: {
+              kind: { type: 'string', enum: ['water', 'lava', 'other'] },
               amount: { type: 'number' },
               falling: { type: 'boolean' },
               source: { type: 'boolean' },
@@ -158,7 +159,8 @@ function innerSchema(schema: ParamSchema): JsonSchema {
 
 function validFluid(value: unknown): boolean {
   return isRecord(value)
-    && Object.keys(value).every((key) => key === 'amount' || key === 'falling' || key === 'source')
+    && Object.keys(value).every((key) => key === 'kind' || key === 'amount' || key === 'falling' || key === 'source')
+    && (value.kind === undefined || value.kind === 'water' || value.kind === 'lava' || value.kind === 'other')
     && typeof value.amount === 'number' && Number.isFinite(value.amount)
     && typeof value.falling === 'boolean'
     && typeof value.source === 'boolean';

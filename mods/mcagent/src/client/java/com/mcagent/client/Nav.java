@@ -2,7 +2,9 @@ package com.mcagent.client;
 
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -28,19 +30,33 @@ public final class Nav {
 
     /** True when a position is a place a player can stand (feet+head free, solid support). */
     public static boolean standable(ClientLevel level, BlockPos pos) {
+        return standable(level, pos, false);
+    }
+
+    /** True when a position is standable under WalkProfile water rules (never allows swimming/lava). */
+    public static boolean standable(ClientLevel level, BlockPos pos, boolean allowWater) {
         if (!level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
             return false;
         }
-        return passable(level, pos)
-                && passable(level, pos.above())
-                && !passable(level, pos.below());
+        BlockPos belowPos = pos.below();
+        BlockState below = level.getBlockState(belowPos);
+        return passable(level, pos, allowWater)
+                && passable(level, pos.above(), allowWater)
+                && !below.getCollisionShape(level, belowPos).isEmpty();
     }
 
-    /** Free of collision and of fluid (fluids are avoided for safety in pathing). */
+    /** Free of collision and of unsafe fluids (when allowWater=true, only water is passable, never lava). */
     public static boolean passable(ClientLevel level, BlockPos pos) {
+        return passable(level, pos, false);
+    }
+
+    public static boolean passable(ClientLevel level, BlockPos pos, boolean allowWater) {
         BlockState st = level.getBlockState(pos);
-        if (!st.getFluidState().isEmpty()) {
-            return false;
+        FluidState fs = st.getFluidState();
+        if (!fs.isEmpty()) {
+            if (!allowWater || !fs.is(FluidTags.WATER)) {
+                return false;
+            }
         }
         return st.getCollisionShape(level, pos).isEmpty();
     }
@@ -52,7 +68,14 @@ public final class Nav {
      */
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
                                           int range, int maxNodes, double maxDist, long thinkTimeoutMs) {
-        BlockPos s = nearestStandable(level, start, 3);
+        return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs, 3, false);
+    }
+
+    public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
+                                          int range, int maxNodes, double maxDist, long thinkTimeoutMs,
+                                          int maxDrop, boolean allowWater) {
+        int dropLimit = Math.max(0, Math.min(4, maxDrop));
+        BlockPos s = nearestStandable(level, start, 3, allowWater);
         if (s == null) {
             return List.of();
         }
@@ -95,26 +118,25 @@ public final class Nav {
                         continue;
                     }
                     boolean diagonal = dx != 0 && dz != 0;
-                    if (diagonal && (!clearColumn(level, cur.pos.offset(dx, 0, 0))
-                            || !clearColumn(level, cur.pos.offset(0, 0, dz)))) {
+                    if (diagonal && (!clearColumn(level, cur.pos.offset(dx, 0, 0), allowWater)
+                            || !clearColumn(level, cur.pos.offset(0, 0, dz), allowWater))) {
                         continue; // never cut a corner through a wall
                     }
-                    // When tunnelling, only step down 1 (a larger fall would need to dig a block
-                    // that is out of reach); without modification, falls of up to 3 are fine.
-                    for (int dy = -3; dy <= 1; dy++) {
+                    for (int dy = -dropLimit; dy <= 1; dy++) {
                         BlockPos next = cur.pos.offset(dx, dy, dz);
-                        if (!standable(level, next) || !level.hasChunk(next.getX() >> 4, next.getZ() >> 4)) {
+                        if (!standable(level, next, allowWater) || !level.hasChunk(next.getX() >> 4, next.getZ() >> 4)) {
                             continue;
                         }
-                        if (dy == 1 && !clearColumn(level, cur.pos)) {
+                        if (dy == 1 && !clearColumn(level, cur.pos, allowWater)) {
                             continue;
                         }
                         long nk = next.asLong();
                         if (closed.contains(nk)) {
                             continue;
                         }
+                        double waterCost = !level.getBlockState(next).getFluidState().isEmpty() ? 1.5 : 0.0;
                         double step = (diagonal ? 1.414 : 1.0)
-                                + (dy > 0 ? 1.5 : (dy < 0 ? 0.5 * -dy : 0.0));
+                                + (dy > 0 ? 1.5 : (dy < 0 ? 0.5 * -dy : 0.0)) + waterCost;
                         double g = cur.g + step;
                         Node prev = best.get(nk);
                         if (prev != null && prev.g <= g) {
@@ -138,8 +160,8 @@ public final class Nav {
         return path;
     }
 
-    private static boolean clearColumn(ClientLevel level, BlockPos feet) {
-        return passable(level, feet) && passable(level, feet.above());
+    private static boolean clearColumn(ClientLevel level, BlockPos feet, boolean allowWater) {
+        return passable(level, feet, allowWater) && passable(level, feet.above(), allowWater);
     }
 
     private static double heuristic(BlockPos a, BlockPos goal, int range) {
@@ -166,7 +188,11 @@ public final class Nav {
 
     /** Closest standable node to {@code origin} within {@code radius} (inclusive of origin). */
     public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius) {
-        if (standable(level, origin)) {
+        return nearestStandable(level, origin, radius, false);
+    }
+
+    public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius, boolean allowWater) {
+        if (standable(level, origin, allowWater)) {
             return origin;
         }
         for (int r = 1; r <= radius; r++) {
@@ -177,7 +203,7 @@ public final class Nav {
                             continue;
                         }
                         BlockPos p = origin.offset(dx, dy, dz);
-                        if (standable(level, p)) {
+                        if (standable(level, p, allowWater)) {
                             return p;
                         }
                     }

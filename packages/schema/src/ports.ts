@@ -56,12 +56,127 @@ export interface WindowOpOpts extends AbortOpts {
   expectedWindowId?: number;
 }
 
+/** Shared dual-backend walking profile; defaults live here once (spec §3.3, §4.3). */
+export interface WalkProfile {
+  allowSprint?: boolean;
+  maxDrop?: number;
+  allowWater?: boolean;
+}
+
+export interface ResolvedWalkProfile {
+  allowSprint: boolean;
+  maxDrop: number;
+  allowWater: boolean;
+}
+
+/** Positive finite execution budget; explicit overrides default, clamped by hard limits (spec §3.3). */
+export interface ActionBudget {
+  stallTicks?: number;
+  maxTicks?: number;
+}
+
+export interface ResolvedActionBudget {
+  stallTicks: number;
+  maxTicks: number;
+}
+
+export interface WalkOptions {
+  range: number;
+  maxNodes?: number;
+  thinkTimeoutMs?: number;
+  profile?: WalkProfile;
+  signal?: AbortSignal;
+}
+
+export const DEFAULT_WALK_PROFILE: Readonly<ResolvedWalkProfile> = Object.freeze({
+  allowSprint: true,
+  maxDrop: 3,
+  allowWater: false,
+});
+
+export const WALK_HARD_LIMITS = Object.freeze({
+  maxDrop: 4,
+  maxNodes: 60000,
+  defaultMaxNodes: 20000,
+  thinkTimeoutMs: 5000,
+  defaultThinkTimeoutMs: 300,
+  minThinkTimeoutMs: 10,
+});
+
+export const DEFAULT_ACTION_BUDGET: Readonly<ResolvedActionBudget> = Object.freeze({
+  stallTicks: 60,
+  maxTicks: 1200,
+});
+
+export const ACTION_BUDGET_HARD_LIMITS: Readonly<ResolvedActionBudget> = Object.freeze({
+  stallTicks: 200,
+  maxTicks: 6000,
+});
+
+function assertPositiveFinite(value: number, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number`);
+  }
+  return value;
+}
+
+export function resolveWalkProfile(
+  explicit?: WalkProfile,
+  sessionDefault?: WalkProfile,
+): ResolvedWalkProfile {
+  const allowSprint = explicit?.allowSprint ?? sessionDefault?.allowSprint ?? DEFAULT_WALK_PROFILE.allowSprint;
+  const allowWater = explicit?.allowWater ?? sessionDefault?.allowWater ?? DEFAULT_WALK_PROFILE.allowWater;
+  const rawDrop = explicit?.maxDrop ?? sessionDefault?.maxDrop ?? DEFAULT_WALK_PROFILE.maxDrop;
+  if (typeof rawDrop !== 'number' || !Number.isFinite(rawDrop) || !Number.isInteger(rawDrop) || rawDrop < 0) {
+    throw new Error('WalkProfile.maxDrop must be a non-negative integer');
+  }
+  return {
+    allowSprint: Boolean(allowSprint),
+    maxDrop: Math.min(rawDrop, WALK_HARD_LIMITS.maxDrop),
+    allowWater: Boolean(allowWater),
+  };
+}
+
+export function resolveWalkSearch(
+  opts?: { maxNodes?: number; thinkTimeoutMs?: number },
+  sessionDefault?: { maxNodes?: number; thinkTimeoutMs?: number },
+): { maxNodes: number; thinkTimeoutMs: number } {
+  const rawNodes = opts?.maxNodes ?? sessionDefault?.maxNodes ?? WALK_HARD_LIMITS.defaultMaxNodes;
+  const rawThink = opts?.thinkTimeoutMs ?? sessionDefault?.thinkTimeoutMs ?? WALK_HARD_LIMITS.defaultThinkTimeoutMs;
+  assertPositiveFinite(rawNodes, 'maxNodes');
+  assertPositiveFinite(rawThink, 'thinkTimeoutMs');
+  return {
+    maxNodes: Math.min(Math.floor(rawNodes), WALK_HARD_LIMITS.maxNodes),
+    thinkTimeoutMs: Math.max(
+      WALK_HARD_LIMITS.minThinkTimeoutMs,
+      Math.min(Math.floor(rawThink), WALK_HARD_LIMITS.thinkTimeoutMs),
+    ),
+  };
+}
+
+export function resolveActionBudget(
+  explicit?: ActionBudget,
+  sessionDefault?: ActionBudget,
+  hardLimit: ActionBudget = ACTION_BUDGET_HARD_LIMITS,
+): ResolvedActionBudget {
+  const rawStall = explicit?.stallTicks ?? sessionDefault?.stallTicks ?? DEFAULT_ACTION_BUDGET.stallTicks;
+  const rawMax = explicit?.maxTicks ?? sessionDefault?.maxTicks ?? DEFAULT_ACTION_BUDGET.maxTicks;
+  assertPositiveFinite(rawStall, 'ActionBudget.stallTicks');
+  assertPositiveFinite(rawMax, 'ActionBudget.maxTicks');
+  const hardStall = hardLimit.stallTicks !== undefined ? assertPositiveFinite(hardLimit.stallTicks, 'hardLimit.stallTicks') : ACTION_BUDGET_HARD_LIMITS.stallTicks;
+  const hardMax = hardLimit.maxTicks !== undefined ? assertPositiveFinite(hardLimit.maxTicks, 'hardLimit.maxTicks') : ACTION_BUDGET_HARD_LIMITS.maxTicks;
+  return {
+    stallTicks: Math.min(Math.floor(rawStall), Math.floor(hardStall)),
+    maxTicks: Math.min(Math.floor(rawMax), Math.floor(hardMax)),
+  };
+}
+
 export interface BodyPort {
   readonly motion: {
     aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<Receipt>;
     steer(controls: ControlFlags, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
     /** Pure walking: canDig=false, canPlace=false; fails fast with no_path. */
-    walk(pos: Vec3, opts: { range: number; maxNodes?: number; thinkTimeoutMs?: number; signal?: AbortSignal }): Promise<Receipt>;
+    walk(pos: Vec3, opts: WalkOptions): Promise<Receipt>;
     /** 20Hz closed-loop aim at the entity centre; ends on maxTicks, target loss, signal or stop(). */
     track(entityId: number, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
     /** Highest priority 1-tick hard stop: keys, pathing, digging, item use, pending tasks. */

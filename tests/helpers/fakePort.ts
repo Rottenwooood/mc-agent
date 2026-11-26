@@ -9,6 +9,8 @@ import type {
   SnapshotRequest,
   StreamFrame,
   TagTable,
+  ToolCapabilityFact,
+  ToolCapabilityRequest,
   WorldPort,
   WorldSnapshot,
 } from '@mc-agent/schema';
@@ -57,10 +59,13 @@ export class FakeWorldPort implements WorldPort {
   };
   raycastResult: MaybeFact<RaycastResult> = unknown('no raycast');
   recipesResult: MaybeFact<RecipesResponse> = unknown('no recipes');
+  toolEvalHandler: (req: ToolCapabilityRequest) => MaybeFact<ToolCapabilityFact> | Promise<MaybeFact<ToolCapabilityFact>> = () =>
+    unknown('no tool_eval configured');
 
   readonly snapshotRequests: SnapshotRequest[] = [];
   readonly streamCalls: Array<EventCursor | undefined> = [];
   readonly raycastRequests: Array<{ targetPos?: readonly number[]; face?: string; maxDistance?: number }> = [];
+  readonly toolEvalRequests: ToolCapabilityRequest[] = [];
   tagCalls = 0;
   readonly frames = new FrameSource();
 
@@ -94,6 +99,11 @@ export class FakeWorldPort implements WorldPort {
 
   async recipes(): Promise<MaybeFact<RecipesResponse>> {
     return this.recipesResult;
+  }
+
+  async toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>> {
+    this.toolEvalRequests.push(req);
+    return this.toolEvalHandler(req);
   }
 }
 

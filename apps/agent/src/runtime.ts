@@ -2,6 +2,7 @@
 // watcher, flow and tool registration; no module-level mutable state is used.
 
 import type {
+  ActionBudget,
   AmbientHud,
   BodyPort,
   FlowBudget,
@@ -9,6 +10,8 @@ import type {
   ProjectionConfig,
   ReflexExecutor,
   SurvivalRuleConfig,
+  TagSelector,
+  WalkProfile,
   WorldPort,
 } from '@mc-agent/schema';
 import { paramSchemaToJsonSchema } from '@mc-agent/schema';
@@ -34,6 +37,13 @@ export interface ResidentConfig {
   survivalRules?: readonly SurvivalRuleConfig[];
   projection?: ProjectionConfig;
   reflexHardLimit?: Partial<FlowBudget>;
+  walk?: WalkProfile;
+  walkMaxNodes?: number;
+  walkThinkTimeoutMs?: number;
+  actionBudget?: ActionBudget;
+  actionBudgetHardLimit?: ActionBudget;
+  bridgeBlocks?: TagSelector;
+  smeltWatch?: false | { policy: 'notify' | 'preempt' };
 }
 
 const object = (
@@ -99,6 +109,15 @@ export class ResidentRuntime {
       selfName: config.username,
       projector: this.projector,
       ...(config.reflexHardLimit ? { reflexHardLimit: config.reflexHardLimit } : {}),
+      l1: {
+        ...(config.walk ? { walk: config.walk } : {}),
+        ...(config.walkMaxNodes !== undefined ? { walkMaxNodes: config.walkMaxNodes } : {}),
+        ...(config.walkThinkTimeoutMs !== undefined ? { walkThinkTimeoutMs: config.walkThinkTimeoutMs } : {}),
+        ...(config.actionBudget ? { actionBudget: config.actionBudget } : {}),
+        ...(config.actionBudgetHardLimit ? { actionBudgetHardLimit: config.actionBudgetHardLimit } : {}),
+        ...(config.bridgeBlocks ? { bridgeBlocks: config.bridgeBlocks } : {}),
+        ...(config.smeltWatch !== undefined ? { smeltWatch: config.smeltWatch } : {}),
+      },
     });
     this.invoker = new KernelActionInvoker(this.kernel.l1, this.worldStore);
     this.flow = new FlowEvaluator({
@@ -254,13 +273,13 @@ export class ResidentRuntime {
       this.actionTool('obs.inventory', 'Read the authoritative player inventory.', object({ detail: { enum: ['summary', 'slots'], default: 'summary' } })),
       this.actionTool('obs.inspect', 'Inspect one block, entity or the open window.', object({ target: { type: 'object', additionalProperties: true } }, ['target'])),
       this.actionTool('obs.raycast', 'Raycast from the eye along the view.', object({ maxDistance: { type: 'number' } })),
-      this.actionTool('obs.recipes', 'Read recipes and a crafting plan for one item.', object({ item: { type: 'string' }, includeSmelting: { type: 'boolean' } }, ['item'])),
+      this.actionTool('obs.recipes', 'Read recipes and a crafting plan for one item.', object({ item: { type: 'string' }, includeSmelting: { type: 'boolean' }, recipeIndex: { type: 'integer', minimum: 0 }, preferIngredients: { type: 'array', items: { type: 'string' } } }, ['item'])),
       this.actionTool('obs.memory', 'Query discovered resources, structures and waypoints.', object({ query: { type: 'string' }, kind: { enum: ['resource', 'structure', 'waypoint', 'terrain'] }, radius: { type: 'number' }, includeStale: { type: 'boolean' } })),
 
       this.actionTool('body.motion.aim', 'Aim at yaw/pitch, a float Vec3, or a Target.', object({ target: aimTarget }, ['target'])),
-      this.actionTool('body.motion.steer', 'Apply movement controls for bounded ticks.', object({ controls: { type: 'object', additionalProperties: true }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true } }, ['controls'])),
-      this.actionTool('body.motion.walk', 'Walk to a target without digging or placing.', object({ target, range: { type: 'number', default: 1 } }, ['target'])),
-      this.actionTool('body.motion.track', 'Track an entity for bounded ticks.', object({ entityId: { type: 'integer' }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true } }, ['entityId'])),
+      this.actionTool('body.motion.steer', 'Apply movement controls for bounded ticks.', object({ controls: { type: 'object', additionalProperties: true }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true }, budget: this.budgetSchema() }, ['controls'])),
+      this.actionTool('body.motion.walk', 'Walk to a target without digging or placing.', object({ target, range: { type: 'number', default: 1 }, profile: { type: 'object', additionalProperties: true }, maxNodes: { type: 'integer', minimum: 1 }, thinkTimeoutMs: { type: 'integer', minimum: 1 }, budget: this.budgetSchema() }, ['target'])),
+      this.actionTool('body.motion.track', 'Track an entity for bounded ticks.', object({ entityId: { type: 'integer' }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true }, budget: this.budgetSchema() }, ['entityId'])),
       this.actionTool('body.motion.stop', 'Hard-stop all body motion and item use.', object()),
       this.actionTool('body.hand.select', 'Select a hotbar slot 0..8.', object({ slot: { type: 'integer', minimum: 0, maximum: 8 } }, ['slot'])),
       this.actionTool('body.hand.mine', 'Mine the exact block position with strict line of sight.', object({ pos: vec3, face: { enum: ['north', 'east', 'south', 'west', 'up', 'down'] } }, ['pos'])),
@@ -325,21 +344,21 @@ export class ResidentRuntime {
     const item = { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] };
     const itemStack = object({ item: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 64 }, metaFilter: { type: 'object', additionalProperties: true } }, ['item']);
     const tools: Array<[string, string, Record<string, unknown>]> = [
-      ['act.nav.goto', 'Walk to a semantic target.', object({ target, range: { type: 'number' }, allowMine: { type: 'boolean' }, allowBridge: { type: 'boolean' }, maxSteps: { type: 'integer' }, report }, ['target'])],
-      ['act.inv.equip', 'Equip the best tool for a block/item.', object({ item, dest: { enum: ['hand', 'offhand', 'head', 'chest', 'legs', 'feet'] }, bestForBlock: { type: 'string' }, report }, ['item'])],
+      ['act.nav.goto', 'Walk to a semantic target.', object({ target, range: { type: 'number' }, allowMine: { type: 'boolean' }, allowBridge: { type: 'boolean' }, bridgeBlocks: item, profile: { type: 'object', additionalProperties: true }, maxSteps: { type: 'integer' }, maxNodes: { type: 'integer', minimum: 1 }, thinkTimeoutMs: { type: 'integer', minimum: 1 }, budget: this.budgetSchema(), report }, ['target'])],
+      ['act.inv.equip', 'Equip the best tool for a block/item.', object({ item, dest: { enum: ['hand', 'offhand', 'head', 'chest', 'legs', 'feet'] }, invSlot: { type: 'integer', minimum: 0, maximum: 40 }, bestFor: target, prefer: { type: 'array', items: { type: 'string' } }, budget: this.budgetSchema(), report }, ['item'])],
       ['act.inv.distribute', 'Distribute items across inventory slots exactly.', object({ item: { type: 'string' }, layout: { type: 'array', minItems: 1, items: object({ slot: { type: 'integer', minimum: 0, maximum: 35 }, count: { type: 'integer', minimum: 0, maximum: 64 } }, ['slot', 'count']) }, clearOthers: { type: 'boolean' }, report }, ['item', 'layout'])],
       ['act.inv.collect', 'Walk over and collect nearby drops.', object({ radius: { type: 'number' }, filter: { type: 'string' }, maxPickups: { type: 'integer' }, report })],
       ['act.inv.transfer', 'Deposit/withdraw between inventory and a container.', object({ target, items: { type: 'array', minItems: 1, items: itemStack }, direction: { enum: ['deposit', 'withdraw'] }, report }, ['target', 'items', 'direction'])],
       ['act.block.mine', 'Mine one target block with the best tool and collect its drop.', object({ target, autoApproach: { type: 'boolean' }, allowModifyApproach: { type: 'boolean' }, breakThrough: { type: 'boolean' }, equipBest: { type: 'boolean' }, report }, ['target'])],
-      ['act.block.place', 'Place a block at a target cell.', object({ target, block: { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] }, autoApproach: { type: 'boolean' }, replaceExisting: { type: 'boolean' }, report }, ['target', 'block'])],
-      ['act.work.craft', 'Craft a recipe, opening a table when required.', object({ item: { type: 'string' }, count: { type: 'integer', minimum: 1 }, table: target, autoPlaceTable: { type: 'boolean' }, report }, ['item'])],
-      ['act.work.smelt_load', 'Load a furnace with input and fuel and register a watch.', object({ target, input: itemStack, fuel: itemStack, watchId: { type: 'string' }, report }, ['target'])],
+      ['act.block.place', 'Place a block at a target cell.', object({ target, block: { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] }, autoApproach: { type: 'boolean' }, replaceExisting: { type: 'boolean' }, sneak: { type: 'boolean' }, selfOverlap: { enum: ['retreat', 'abort'] }, budget: this.budgetSchema(), report }, ['target', 'block'])],
+      ['act.work.craft', 'Craft a recipe, opening a table when required.', object({ item: { type: 'string' }, count: { type: 'integer', minimum: 1 }, table: target, autoPlaceTable: { type: 'boolean' }, recipeIndex: { type: 'integer', minimum: 0 }, preferIngredients: { type: 'array', items: { type: 'string' } }, budget: this.budgetSchema(), report }, ['item'])],
+      ['act.work.smelt_load', 'Load a furnace with input and fuel and register a watch.', object({ target, input: itemStack, fuel: itemStack, watch: { anyOf: [{ type: 'boolean', enum: [false] }, object({ id: { type: 'string' }, policy: { enum: ['notify', 'preempt'] } })] }, mode: { enum: ['add', 'ensure_at_least'] }, budget: this.budgetSchema(), report }, ['target'])],
       ['act.work.smelt_take', 'Take furnace output and optionally refuel.', object({ target, takeOutput: { type: 'boolean' }, takeInput: { type: 'boolean' }, takeFuel: { type: 'boolean' }, report }, ['target'])],
       ['act.work.enchant', 'Enchant at an enchanting table.', object({ target, item: { type: 'string' }, lapis: { type: 'string' }, option: { type: 'integer' }, report }, ['target'])],
       ['act.work.anvil', 'Combine/rename at an anvil.', object({ target, item: { type: 'string' }, material: { type: 'string' }, name: { type: 'string' }, count: { type: 'integer' }, report }, ['target'])],
       ['act.work.trade', 'Execute a villager trade.', object({ target, entityId: { type: 'integer' }, index: { type: 'integer' }, report }, ['index'])],
       ['act.farm.till', 'Till a soil target.', object({ target, report }, ['target'])],
-      ['act.farm.plant', 'Plant a seed on a soil target.', object({ target, seed: { type: 'string' }, report }, ['target', 'seed'])],
+      ['act.farm.plant', 'Plant a seed on a soil target.', object({ target, seed: { type: 'string' }, face: { enum: ['north', 'east', 'south', 'west', 'up', 'down'] }, expectBlock: { type: 'object', additionalProperties: true }, budget: this.budgetSchema(), report }, ['target', 'seed'])],
       ['act.farm.harvest', 'Harvest a mature crop.', object({ target, report }, ['target'])],
     ];
     return tools.map(([name, description, inputSchema]) => this.actionTool(name, description, inputSchema));

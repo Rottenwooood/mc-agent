@@ -66,6 +66,7 @@ public final class HttpApi {
     private static final int PORT = 8765;
     private static final int MAX_ITEMS_CAP = 65536;
     private static final int DEFAULT_ITEMS_CAP = 8192;
+    private static final int MAX_TOOL_EVAL_TARGETS = Math.max(1, Integer.getInteger("mcagent.observer.maxToolEvalTargets", 64));
     private static final Gson GSON = new Gson();
 
     private static HttpServer http;
@@ -92,6 +93,7 @@ public final class HttpApi {
             http.createContext("/tags", ex -> handle(ex, HttpApi::tags));
             http.createContext("/raycast", ex -> handle(ex, HttpApi::raycast));
             http.createContext("/recipes", ex -> handle(ex, HttpApi::recipes));
+            http.createContext("/tool_eval", ex -> handle(ex, HttpApi::toolEval));
             http.createContext("/stream", HttpApi::stream);
             http.setExecutor(pool);
             http.start();
@@ -579,7 +581,7 @@ public final class HttpApi {
         }
         String wanted = normalize(item);
         RecipeManager manager = s.getRecipeManager();
-        JsonArray recipes = new JsonArray();
+        List<JsonObject> recipeList = new java.util.ArrayList<>();
         ItemStack probe = null;
         if (byIngredient) {
             ResourceLocation probeId = ResourceLocation.tryParse(wanted);
@@ -589,22 +591,28 @@ public final class HttpApi {
         }
         for (Recipe<?> recipe : manager.getRecipes()) {
             ItemStack result = recipe.getResultItem(s.registryAccess());
+            String recipeId = recipe.getId().toString();
             if (byIngredient) {
                 if (!includeSmelting || probe == null || !(recipe instanceof AbstractCookingRecipe cooking)) continue;
                 if (!ingredientMatches(cooking, probe)) continue;
-                JsonObject cooked = cookingJson(cooking, result);
-                if (cooked != null) recipes.add(cooked);
+                JsonObject cooked = cookingJson(recipeId, cooking, result);
+                if (cooked != null) recipeList.add(cooked);
                 continue;
             }
             if (result.isEmpty() || !normalize(itemId(result)).equals(wanted)) continue;
             if (recipe instanceof ShapedRecipe shaped) {
-                recipes.add(shapedJson(shaped, result));
+                recipeList.add(shapedJson(recipeId, shaped, result));
             } else if (recipe instanceof ShapelessRecipe shapeless) {
-                recipes.add(shapelessJson(shapeless, result));
+                recipeList.add(shapelessJson(recipeId, shapeless, result));
             } else if (includeSmelting && recipe instanceof AbstractCookingRecipe cooking) {
-                JsonObject cooked = cookingJson(cooking, result);
-                if (cooked != null) recipes.add(cooked);
+                JsonObject cooked = cookingJson(recipeId, cooking, result);
+                if (cooked != null) recipeList.add(cooked);
             }
+        }
+        recipeList.sort(java.util.Comparator.comparing(o -> o.get("id").getAsString()));
+        JsonArray recipes = new JsonArray();
+        for (JsonObject entry : recipeList) {
+            recipes.add(entry);
         }
         JsonObject out = new JsonObject();
         out.addProperty("server_tick", ObserverMod.tick);
@@ -613,7 +621,157 @@ public final class HttpApi {
         return out;
     }
 
-    private static JsonObject shapedJson(ShapedRecipe recipe, ItemStack result) {
+    private static JsonObject toolEval(HttpExchange ex) throws Exception {
+        JsonObject req = readJson(ex);
+        return onServer(() -> toolEvalOnServer(req));
+    }
+
+    private static JsonObject toolEvalOnServer(JsonObject req) {
+        MinecraftServer s = ObserverMod.server;
+        if (s == null) {
+            throw new IllegalStateException("server not running");
+        }
+        if (!req.has("targets") || !req.get("targets").isJsonArray()) {
+            return error("missing targets");
+        }
+        JsonArray reqTargets = req.getAsJsonArray("targets");
+        if (reqTargets.isEmpty()) {
+            return error("empty targets");
+        }
+        if (reqTargets.size() > MAX_TOOL_EVAL_TARGETS) {
+            return error("too many targets: " + reqTargets.size() + " > " + MAX_TOOL_EVAL_TARGETS);
+        }
+        ServerPlayer player = resolvePlayer(s, req, Map.of());
+        if (player == null) {
+            return error("player not found");
+        }
+        ServerLevel level = player.serverLevel();
+        String actualDim = level.dimension().location().toString();
+        String reqDim = str(req, "dimension", null);
+        if (reqDim == null || !reqDim.equals(actualDim)) {
+            return error("dimension mismatch");
+        }
+
+        var inv = player.getInventory();
+        List<Integer> candidateSlots = new java.util.ArrayList<>();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            if (!inv.getItem(i).isEmpty()) {
+                candidateSlots.add(i);
+            }
+        }
+        JsonArray inventoryOut = inventoryJson(player);
+        JsonArray targetsOut = new JsonArray();
+
+        for (JsonElement elem : reqTargets) {
+            if (!elem.isJsonObject()) {
+                return error("invalid target entry");
+            }
+            JsonObject target = elem.getAsJsonObject();
+            if (!target.has("pos") || !target.get("pos").isJsonArray() || target.getAsJsonArray("pos").size() != 3) {
+                return error("invalid target pos");
+            }
+            if (!target.has("expected") || !target.get("expected").isJsonObject()) {
+                return error("missing target expected spec");
+            }
+            JsonArray pArr = target.getAsJsonArray("pos");
+            int x = pArr.get(0).getAsInt();
+            int y = pArr.get(1).getAsInt();
+            int z = pArr.get(2).getAsInt();
+            if (y < level.getMinBuildHeight() || y >= level.getMaxBuildHeight()) {
+                return error("target out of world bounds");
+            }
+            double dx = player.getX() - (x + 0.5);
+            double dz = player.getZ() - (z + 0.5);
+            if (dx * dx + dz * dz > 48.0 * 48.0) {
+                return error("target outside observer range");
+            }
+            int[] single = new int[] {x, y, z};
+            if (!chunksLoaded(level, single, single)) {
+                return error("target chunk not loaded");
+            }
+            BlockPos bpos = new BlockPos(x, y, z);
+            if (!Surface.isExposed(level, bpos)) {
+                return error("target not exposed");
+            }
+            BlockState state = level.getBlockState(bpos);
+            JsonObject actualSpec = JsonViews.spec(level, bpos, state, true);
+            if (!matchesExpectedSpec(actualSpec, target.getAsJsonObject("expected"))) {
+                return error("target state mismatch at " + x + "," + y + "," + z);
+            }
+
+            boolean reqTool = state.requiresCorrectToolForDrops();
+            JsonArray tools = new JsonArray();
+            for (Integer slot : candidateSlots) {
+                ItemStack stack = inv.getItem(slot);
+                JsonObject tool = new JsonObject();
+                tool.addProperty("inv_slot", slot);
+                tool.addProperty("correct_for_drops", !reqTool || stack.isCorrectToolForDrops(state));
+                tool.addProperty("base_destroy_speed", stack.getDestroySpeed(state));
+                tools.add(tool);
+            }
+            JsonObject handTool = new JsonObject();
+            handTool.add("inv_slot", com.google.gson.JsonNull.INSTANCE);
+            handTool.addProperty("correct_for_drops", !reqTool || ItemStack.EMPTY.isCorrectToolForDrops(state));
+            handTool.addProperty("base_destroy_speed", ItemStack.EMPTY.getDestroySpeed(state));
+            tools.add(handTool);
+
+            JsonObject entry = new JsonObject();
+            entry.add("pos", JsonViews.vec(x, y, z));
+            entry.add("spec", actualSpec);
+            entry.addProperty("requires_correct_tool_for_drops", reqTool);
+            entry.add("tools", tools);
+            targetsOut.add(entry);
+        }
+
+        JsonObject cursor = new JsonObject();
+        cursor.addProperty("epoch", ObserverMod.events.epoch());
+        cursor.addProperty("seq", ObserverMod.events.latestSeq());
+
+        JsonObject out = new JsonObject();
+        out.add("cursor", cursor);
+        out.addProperty("dimension", actualDim);
+        out.addProperty("server_tick", ObserverMod.tick);
+        out.add("inventory", inventoryOut);
+        out.add("targets", targetsOut);
+        out.addProperty("caveat", "base_destroy_speed_only");
+        return out;
+    }
+
+    private static boolean matchesExpectedSpec(JsonObject actual, JsonObject expected) {
+        String expId = str(expected, "id", null);
+        if (expId == null || !normalize(expId).equals(actual.get("id").getAsString())) {
+            return false;
+        }
+        if (expected.has("props") && !expected.get("props").isJsonNull()) {
+            if (!expected.get("props").isJsonObject()) return false;
+            JsonObject expProps = expected.getAsJsonObject("props");
+            JsonObject actProps = actual.has("props") && actual.get("props").isJsonObject()
+                    ? actual.getAsJsonObject("props") : new JsonObject();
+            for (Map.Entry<String, JsonElement> e : expProps.entrySet()) {
+                JsonElement av = actProps.get(e.getKey());
+                if (av == null || !av.getAsString().equals(e.getValue().getAsString())) {
+                    return false;
+                }
+            }
+        }
+        boolean expHasFluid = expected.has("fluid") && !expected.get("fluid").isJsonNull();
+        boolean actHasFluid = actual.has("fluid") && actual.get("fluid").isJsonObject();
+        if (expHasFluid != actHasFluid) {
+            return false;
+        }
+        if (expHasFluid) {
+            if (!expected.get("fluid").isJsonObject()) return false;
+            JsonObject ef = expected.getAsJsonObject("fluid");
+            JsonObject af = actual.getAsJsonObject("fluid");
+            if (ef.has("kind") && !ef.get("kind").getAsString().equals(af.get("kind").getAsString())) return false;
+            if (!ef.has("amount") || ef.get("amount").getAsInt() != af.get("amount").getAsInt()) return false;
+            if (!ef.has("falling") || ef.get("falling").getAsBoolean() != af.get("falling").getAsBoolean()) return false;
+            if (!ef.has("source") || ef.get("source").getAsBoolean() != af.get("source").getAsBoolean()) return false;
+        }
+        return true;
+    }
+
+    private static JsonObject shapedJson(String id, ShapedRecipe recipe, ItemStack result) {
         int width = recipe.getWidth();
         int height = recipe.getHeight();
         JsonArray ingredients = new JsonArray();
@@ -627,10 +785,10 @@ public final class HttpApi {
             e.addProperty("count", 1);
             ingredients.add(e);
         }
-        return recipeJson("crafting_shaped", result, width > 2 || height > 2, ingredients, width, height, null);
+        return recipeJson(id, "crafting_shaped", result, width > 2 || height > 2, ingredients, width, height, null);
     }
 
-    private static JsonObject shapelessJson(ShapelessRecipe recipe, ItemStack result) {
+    private static JsonObject shapelessJson(String id, ShapelessRecipe recipe, ItemStack result) {
         JsonArray ingredients = new JsonArray();
         for (Ingredient ing : recipe.getIngredients()) {
             if (ing.isEmpty()) continue;
@@ -639,7 +797,7 @@ public final class HttpApi {
             e.addProperty("count", 1);
             ingredients.add(e);
         }
-        return recipeJson("crafting_shapeless", result, recipe.getIngredients().size() > 4, ingredients, null, null, null);
+        return recipeJson(id, "crafting_shapeless", result, recipe.getIngredients().size() > 4, ingredients, null, null, null);
     }
 
     private static boolean ingredientMatches(AbstractCookingRecipe recipe, ItemStack probe) {
@@ -649,7 +807,7 @@ public final class HttpApi {
         return false;
     }
 
-    private static JsonObject cookingJson(AbstractCookingRecipe recipe, ItemStack result) {
+    private static JsonObject cookingJson(String id, AbstractCookingRecipe recipe, ItemStack result) {
         JsonArray ingredients = new JsonArray();
         for (Ingredient ing : recipe.getIngredients()) {
             if (ing.isEmpty()) continue;
@@ -662,12 +820,13 @@ public final class HttpApi {
                 : recipe.getType() == RecipeType.BLASTING ? "blasting"
                 : recipe.getType() == RecipeType.SMOKING ? "smoking" : null;
         if (kind == null) return null;
-        return recipeJson(kind, result, false, ingredients, null, null, recipe.getCookingTime());
+        return recipeJson(id, kind, result, false, ingredients, null, null, recipe.getCookingTime());
     }
 
-    private static JsonObject recipeJson(String kind, ItemStack result, boolean requiresTable,
+    private static JsonObject recipeJson(String id, String kind, ItemStack result, boolean requiresTable,
                                          JsonArray ingredients, Integer width, Integer height, Integer cookingTicks) {
         JsonObject o = new JsonObject();
+        o.addProperty("id", id);
         o.addProperty("kind", kind);
         JsonObject res = new JsonObject();
         res.addProperty("item", itemId(result));

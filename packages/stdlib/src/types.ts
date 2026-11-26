@@ -1,4 +1,5 @@
 import type {
+  ActionBudget,
   ActionResult,
   AmbientHud,
   BlockSpec,
@@ -10,12 +11,24 @@ import type {
   LookParams,
   Receipt,
   RecipeQuery,
+  TagSelector,
   Target,
   Vec3,
+  WalkProfile,
   WatchSpec,
 } from '@mc-agent/schema';
-import type { StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
+import type { PlanRecipeOptions, StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
 import type { BodyLease } from '@mc-agent/kernel';
+
+export interface L2Defaults {
+  walk?: WalkProfile;
+  walkMaxNodes?: number;
+  walkThinkTimeoutMs?: number;
+  actionBudget?: ActionBudget;
+  actionBudgetHardLimit?: ActionBudget;
+  bridgeBlocks?: TagSelector;
+  smeltWatch?: false | { policy: 'notify' | 'preempt' };
+}
 
 /** The subset of L1 that L2 may call; L2 never sees BodyPort or WorldPort. */
 export interface StdlibKernel {
@@ -23,8 +36,8 @@ export interface StdlibKernel {
   inventory(detail?: 'summary' | 'slots'): ActionResult;
   inspect(target: unknown): ActionResult;
   raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
-  recipes(item: string, opts?: RecipeQuery): Promise<ActionResult>;
-  walk(target: Target, range?: number): Promise<ActionResult>;
+  recipes(item: string, opts?: RecipeQuery & PlanRecipeOptions): Promise<ActionResult>;
+  walk(target: Target, range?: number, opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget }): Promise<ActionResult>;
   aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult>;
   mine(pos: Vec3, face?: Face): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
@@ -40,6 +53,8 @@ export interface StdlibKernel {
   stop(): Promise<ActionResult>;
   addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;
   awaitWatch(opts: { ids?: string[]; until?: unknown; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult>;
+  withBudgetScope?<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T>;
+  readonly defaults?: L2Defaults;
 }
 
 export interface PhaseResult<T = unknown> {
@@ -62,6 +77,10 @@ export interface L2Context {
   selfName?: string;
   /** Existing completion-boundary diff engine, when running through StdlibActions. */
   diff?: StateDiffEngine;
+  /** Session defaults inherited from ResidentConfig / KernelRuntime. */
+  defaults?: L2Defaults;
+  /** Remaining action budget deadline in ticks/ms inside current scope. */
+  budget?: { startTick: number; maxTicks: number; stallTicks: number };
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;

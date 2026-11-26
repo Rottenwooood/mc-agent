@@ -224,7 +224,7 @@ try {
   if (isUnknown(standard)) fail('standard look unknown', standard);
   if (standard.value.text.length > 3200) fail('standard text over budget');
   if (!standard.value.text.includes('diamond_ore')) fail('standard look missed the ore', standard.value.text);
-  if (!standard.value.text.includes('tool=pickaxe')) fail('standard look missed tool affordance');
+  if (!standard.value.text.includes('tool=unknown')) fail('standard look missed unknown tool affordance before tool_eval');
   ok(`look standard: ${standard.value.text.length} chars`);
 
   const voxel = await projector.projectLook({ detail: 'voxel' });

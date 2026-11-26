@@ -124,7 +124,7 @@ describe('ObservationProjector', () => {
   });
 
   it('projects brief and standard views with budgets and affordances', async () => {
-    const { bus, store, projector } = await make();
+    const { port, bus, store, projector } = await make();
     const brief = await projector.projectLook({ detail: 'brief' });
     expect(isUnknown(brief)).toBe(false);
     if (isUnknown(brief)) return;
@@ -140,10 +140,34 @@ describe('ObservationProjector', () => {
     expect(JSON.stringify(standard.value).length).toBeLessThanOrEqual(3456);
     expect(standard.value.text).toContain('background:');
     expect(standard.value.text).toContain('diamond_ore');
-    expect(standard.value.text).toContain('tool=pickaxe(have)');
+    expect(standard.value.text).toContain('tool=unknown');
     expect(standard.value.text).toContain('state=facing=north');
     expect(standard.value.text).toContain('obj:log:');
     expect(standard.value.text).toContain('n=2');
+
+    // After explicit authoritative toolCapability warmup, projection uses the cache with zero HTTP.
+    port.toolEvalHandler = (req) => fact({
+      cursor: { epoch: 1, seq: 0 },
+      dimension: req.dimension,
+      serverTick: 100,
+      inventory: store.inventory?.value ?? [],
+      targets: req.targets.map((t) => ({
+        pos: t.pos,
+        spec: t.expected,
+        requiresCorrectToolForDrops: t.expected.id.includes('ore'),
+        tools: [{ invSlot: 0, correctForDrops: true, baseDestroySpeed: 6 }],
+      })),
+      caveat: 'base_destroy_speed_only',
+    }, 100);
+    const oreMatch = standard.value.text.match(/- (obj:ore:\S+)/);
+    const oreAnchor = oreMatch ? store.resolveObject(oreMatch[1]!)?.anchor : undefined;
+    expect(oreAnchor).toBeDefined();
+    await store.toolCapability([oreAnchor!]);
+    const warmed = await projector.projectLook();
+    expect(isUnknown(warmed)).toBe(false);
+    if (!isUnknown(warmed)) {
+      expect(warmed.value.text).toContain('tool=required(have)');
+    }
 
     const tight = await projector.projectLook({ detail: 'standard', maxChars: 180 });
     expect(isUnknown(tight)).toBe(false);

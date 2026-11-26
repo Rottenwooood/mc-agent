@@ -34,6 +34,9 @@ public final class WalkTask extends ControlTask {
     private final long stopAtMs;
     private final int maxNodes;
     private final long thinkTimeoutMs;
+    private final boolean allowSprint;
+    private final int maxDrop;
+    private final boolean allowWater;
 
     private List<BlockPos> path = List.of();
     private int index;
@@ -43,6 +46,12 @@ public final class WalkTask extends ControlTask {
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
                     GoalSource goal, int range, long stopAtMs, int maxNodes, long thinkTimeoutMs) {
+        this(mc, input, label, budgetMs, goal, range, stopAtMs, maxNodes, thinkTimeoutMs, true, 3, false);
+    }
+
+    public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
+                    GoalSource goal, int range, long stopAtMs, int maxNodes, long thinkTimeoutMs,
+                    boolean allowSprint, int maxDrop, boolean allowWater) {
         super(label, budgetMs);
         this.mc = mc;
         this.input = input;
@@ -51,6 +60,9 @@ public final class WalkTask extends ControlTask {
         this.stopAtMs = stopAtMs;
         this.maxNodes = Math.max(1, maxNodes);
         this.thinkTimeoutMs = Math.max(10, thinkTimeoutMs);
+        this.allowSprint = allowSprint;
+        this.maxDrop = Math.max(0, Math.min(4, maxDrop));
+        this.allowWater = allowWater;
     }
 
     @Override
@@ -83,6 +95,7 @@ public final class WalkTask extends ControlTask {
         BlockPos pblock = p.blockPosition();
         if (Nav.dist3(pblock, target) <= Math.max(0, range)) {
             input.reset();
+            p.setSprinting(false);
             if (p.onGround()) {
                 settle++;
                 if (settle >= 2) {
@@ -97,13 +110,14 @@ public final class WalkTask extends ControlTask {
         settle = 0;
 
         if (path.isEmpty() || index >= path.size()) {
-            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST, thinkTimeoutMs);
+            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater);
             index = 0;
             nodeTicks = 0;
             if (path.isEmpty()) {
                 input.reset();
+                p.setSprinting(false);
                 JsonObject receipt = Wire.rejected("no_path: no walkable path to target");
-                JsonObject blocker = findBlocker(level, pblock, target);
+                JsonObject blocker = findBlocker(level, pblock, target, allowWater);
                 if (blocker != null) receipt.add("blocker", blocker);
                 complete(receipt);
                 return true;
@@ -139,17 +153,21 @@ public final class WalkTask extends ControlTask {
         // Jump only when standing right at a one-block step up (never bounce from far away).
         input.jumping = p.onGround() && dy > 0.5 && hd < 1.6;
         input.shiftKeyDown = false;
+        boolean inFluid = !level.getBlockState(pblock).getFluidState().isEmpty();
+        p.setSprinting(allowSprint && !inFluid && !input.jumping && hd > 1.5 && p.onGround() && p.getFoodData().getFoodLevel() > 6);
         return false;
     }
 
     @Override
     protected void onCancel() {
         input.reset();
+        LocalPlayer p = mc.player;
+        if (p != null) p.setSprinting(false);
     }
 
     /** Best known blocking cell/block when the pure-walk search finds no path. */
-    private static JsonObject findBlocker(ClientLevel level, BlockPos start, BlockPos target) {
-        if (!Nav.standable(level, target)) {
+    private static JsonObject findBlocker(ClientLevel level, BlockPos start, BlockPos target, boolean allowWater) {
+        if (!Nav.standable(level, target, allowWater)) {
             return blocker(level, target);
         }
         double dx = target.getX() - start.getX();
@@ -162,8 +180,8 @@ public final class WalkTask extends ControlTask {
                     (int) Math.floor(start.getX() + dx * t),
                     (int) Math.floor(start.getY() + dy * t),
                     (int) Math.floor(start.getZ() + dz * t));
-            if (!Nav.passable(level, pos)) return blocker(level, pos);
-            if (!Nav.passable(level, pos.above())) return blocker(level, pos.above());
+            if (!Nav.passable(level, pos, allowWater)) return blocker(level, pos);
+            if (!Nav.passable(level, pos.above(), allowWater)) return blocker(level, pos.above());
         }
         return null;
     }

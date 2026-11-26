@@ -55,6 +55,8 @@ export interface RaycastResult {
 export type RecipeKind = 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
 
 export interface RecipeEntry {
+  /** Authoritative RecipeManager registration id; server recipes are sorted by this id. */
+  id?: string;
   kind: RecipeKind;
   result: { item: string; count: number };
   requiresTable: boolean;
@@ -74,6 +76,35 @@ export interface RecipeQuery {
   includeSmelting?: boolean;
   /** Match cooking recipes by input item instead of result; public obs.recipes keeps result semantics. */
   byIngredient?: boolean;
+}
+
+/** Batch tool evaluation against observed targets and real player inventory (no block_id bypass). */
+export interface ToolCapabilityRequest {
+  dimension: string;
+  targets: Array<{ pos: Vec3; expected: BlockSpec }>;
+}
+
+export interface ToolCapabilityCandidate {
+  /** 0..40 for real non-empty player inventory slot; null for explicit empty hand. */
+  invSlot: number | null;
+  correctForDrops: boolean;
+  baseDestroySpeed: number;
+}
+
+export interface ToolCapabilityTargetResult {
+  pos: Vec3;
+  spec: BlockSpec;
+  requiresCorrectToolForDrops: boolean;
+  tools: ToolCapabilityCandidate[];
+}
+
+export interface ToolCapabilityFact {
+  cursor: EventCursor;
+  dimension: string;
+  serverTick: number;
+  inventory: InvItemStack[];
+  targets: ToolCapabilityTargetResult[];
+  caveat: 'base_destroy_speed_only';
 }
 
 export type StreamFrame =
@@ -113,4 +144,6 @@ export interface WorldPort {
   stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame>;
   raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>>;
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>>;
+  /** Read-only capability oracle on observed targets and real inventory slots; returns Unknown if unconfirmable. */
+  toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>>;
 }

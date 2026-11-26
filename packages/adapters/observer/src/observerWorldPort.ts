@@ -20,12 +20,14 @@ import type {
   SnapshotRequest,
   StreamFrame,
   TagTable,
+  ToolCapabilityFact,
+  ToolCapabilityRequest,
   Vec3,
   WorldPort,
   WorldSnapshot,
 } from '@mc-agent/schema';
 import { unknown } from '@mc-agent/schema';
-import { coverage, eventPage, frameCursor, health, raycast, recipes as convertRecipes, snapshot, streamFrame, tags } from './convert.js';
+import { coverage, eventPage, frameCursor, health, raycast, recipes as convertRecipes, snapshot, streamFrame, tags, toolCapability } from './convert.js';
 import type {
   WireEvents,
   WireHealth,
@@ -33,6 +35,7 @@ import type {
   WireRecipes,
   WireSnapshot,
   WireTags,
+  WireToolEval,
 } from './wire.js';
 
 const RECONNECT_MIN_MS = 200;
@@ -293,6 +296,31 @@ export class ObserverWorldPort implements WorldPort {
       });
       return {
         value: convertRecipes(w),
+        source: 'authoritative',
+        observedTick: w.server_tick,
+        coverage: { loaded: true, truncated: false },
+      };
+    } catch (e) {
+      return unknown(reasonOf(e));
+    }
+  }
+
+  async toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>> {
+    const body = this.withPlayer({
+      dimension: req.dimension,
+      targets: req.targets.map((t) => ({
+        pos: [...t.pos],
+        expected: {
+          id: t.expected.id,
+          ...(t.expected.props !== undefined ? { props: t.expected.props } : {}),
+          ...(t.expected.fluid !== undefined ? { fluid: t.expected.fluid } : {}),
+        },
+      })),
+    });
+    try {
+      const w = await this.post<WireToolEval>('/tool_eval', body);
+      return {
+        value: toolCapability(w),
         source: 'authoritative',
         observedTick: w.server_tick,
         coverage: { loaded: true, truncated: false },

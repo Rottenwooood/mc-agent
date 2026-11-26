@@ -15,9 +15,11 @@ import type {
   Face,
   Hand,
   Receipt,
+  ResolvedWalkProfile,
   Vec3,
   WindowOpOpts,
 } from '@mc-agent/schema';
+import { DEFAULT_WALK_PROFILE, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const { pathfinder, Movements, goals } = pathfinderPkg as any;
@@ -117,11 +119,19 @@ export class MineflayerBodyAdapter implements BodyPort {
     walk: async (pos, opts) => {
       const bot = this.b();
       if (opts.signal?.aborted) return cancelled();
+      let profile: ResolvedWalkProfile;
+      let search: { maxNodes: number; thinkTimeoutMs: number };
+      try {
+        profile = resolveWalkProfile(opts.profile);
+        search = resolveWalkSearch(opts);
+      } catch (e) {
+        return no('error', msg(e));
+      }
       const op = this.begin(opts.signal);
       try {
-        this.strictMovements(bot);
+        this.strictMovements(bot, profile);
         const goal = new goals.GoalNear(pos[0], pos[1], pos[2], Math.max(0, Math.floor(opts.range)));
-        const pre = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, opts.thinkTimeoutMs ?? 300);
+        const pre = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, search.thinkTimeoutMs);
         if (!pre || pre.status !== 'success') return no('no_path', `path status ${pre?.status ?? 'none'}`);
         if (op.signal.aborted) return cancelled();
         await raceAbort(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
@@ -465,7 +475,7 @@ export class MineflayerBodyAdapter implements BodyPort {
     bot.loadPlugin(pathfinder);
     this.bot = bot;
     this.opts = merged;
-    this.strictMovements(bot);
+    this.strictMovements(bot, DEFAULT_WALK_PROFILE);
   }
 
   private b(): any {
@@ -473,15 +483,49 @@ export class MineflayerBodyAdapter implements BodyPort {
     return this.bot;
   }
 
-  private strictMovements(bot: any): void {
+  private strictMovements(bot: any, profile: ResolvedWalkProfile): void {
     const mcData = bot.registry ?? mcDataFactory(bot.version);
     const moves = new Movements(bot, mcData);
     moves.canDig = false;
     moves.allow1by1towers = false;
     moves.allowParkour = false;
     moves.canOpenDoors = false;
-    moves.allowSprinting = true;
+    moves.allowSprinting = profile.allowSprint;
+    moves.maxDropDown = profile.maxDrop;
+    moves.infiniteLiquidDropdownDistance = false;
     moves.scafoldingBlocks = [];
+    const waterIds = new Set<number>();
+    const lavaIds = new Set<number>();
+    for (const name of ['water', 'flowing_water']) {
+      const id = mcData.blocksByName?.[name]?.id;
+      if (id !== undefined) waterIds.add(id);
+    }
+    for (const name of ['lava', 'flowing_lava']) {
+      const id = mcData.blocksByName?.[name]?.id;
+      if (id !== undefined) {
+        lavaIds.add(id);
+        moves.blocksToAvoid?.add?.(id);
+      }
+    }
+    if (!profile.allowWater) {
+      for (const id of waterIds) moves.blocksToAvoid?.add?.(id);
+    } else {
+      for (const id of waterIds) moves.blocksToAvoid?.delete?.(id);
+      moves.liquidCost = 4;
+    }
+    moves.exclusionAreasStep = [
+      (block: any) => {
+        if (!block) return 1000;
+        if (lavaIds.has(block.type)) return 1000;
+        if (waterIds.has(block.type)) {
+          if (!profile.allowWater) return 1000;
+          const below = block.position ? bot.blockAt?.(block.position.offset(0, -1, 0), false) : null;
+          // Allow wading in water with solid support only; forbid deep-water swimming.
+          if (!below || below.boundingBox !== 'block') return 1000;
+        }
+        return 0;
+      },
+    ];
     bot.pathfinder?.setMovements?.(moves);
   }
 

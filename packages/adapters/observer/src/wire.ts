@@ -9,6 +9,7 @@ export interface WireCoverage {
 }
 
 export interface WireFluid {
+  kind?: 'water' | 'lava' | 'other';
   amount: number;
   falling: boolean;
   source: boolean;
@@ -169,6 +170,7 @@ export interface WireRaycast {
 }
 
 export interface WireRecipe {
+  id?: string;
   kind: 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
   result: { item: string; count: number };
   requires_table: boolean;
@@ -183,6 +185,25 @@ export interface WireRecipes {
   server_tick: number;
   recipes: WireRecipe[];
   fuel_ticks: Record<string, number>;
+}
+
+export interface WireToolEval {
+  ok: boolean;
+  cursor: { epoch: number; seq: number };
+  dimension: string;
+  server_tick: number;
+  inventory: WireItem[];
+  targets: Array<{
+    pos: number[];
+    spec: WireBlockSpec;
+    requires_correct_tool_for_drops: boolean;
+    tools: Array<{
+      inv_slot: number | null;
+      correct_for_drops: boolean;
+      base_destroy_speed: number;
+    }>;
+  }>;
+  caveat: 'base_destroy_speed_only';
 }
 
 export interface WireHealth {

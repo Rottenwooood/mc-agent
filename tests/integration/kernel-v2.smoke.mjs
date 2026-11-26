@@ -45,6 +45,7 @@ class FakePort {
   stream(cursor, signal) { return this.frames.iterate(signal); }
   async raycast() { return this.raycastResult; }
   async recipes() { return { unknown: true, reason: 'no recipes' }; }
+  async toolEval() { return { unknown: true, reason: 'no tool_eval' }; }
 }
 
 class FakeBody {

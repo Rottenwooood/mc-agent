@@ -3,6 +3,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
+  ActionBudget,
   ActionResult,
   BodyPort,
   Box,
@@ -15,15 +16,27 @@ import type {
   LookParams,
   MaybeFact,
   Receipt,
+  ResolvedActionBudget,
+  ResolvedWalkProfile,
   TagSelector,
   Target,
   Vec3,
   OrdinaryWatchSpec,
+  WalkProfile,
   WatchSpec,
   WindowState,
   RecipeQuery,
 } from '@mc-agent/schema';
-import { invSlotToMenuSlot, isUnknown, normalizeId, receiptCodeToReason } from '@mc-agent/schema';
+import {
+  DEFAULT_ACTION_BUDGET,
+  invSlotToMenuSlot,
+  isUnknown,
+  normalizeId,
+  receiptCodeToReason,
+  resolveActionBudget,
+  resolveWalkProfile,
+  resolveWalkSearch,
+} from '@mc-agent/schema';
 import { planRecipe, type ObservationProjector, type StateCheckpoint, type StateDiffEngine, type WorldStore, type WorldDiff } from '@mc-agent/world/v2';
 import { dist } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
@@ -55,6 +68,13 @@ export interface L1Config {
   mineReach: number;
   stallTicks: number;
   maxTicks: number;
+  walk?: WalkProfile;
+  walkMaxNodes?: number;
+  walkThinkTimeoutMs?: number;
+  actionBudget?: ActionBudget;
+  actionBudgetHardLimit?: ActionBudget;
+  bridgeBlocks?: TagSelector;
+  smeltWatch?: false | { policy: 'notify' | 'preempt' };
   /** The authoritative server-side actor name for this body, when known. */
   selfName?: string;
 }
@@ -64,9 +84,23 @@ export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
   settleMs: 80,
   walkRange: 1,
   mineReach: 4.5,
-  stallTicks: 60,
-  maxTicks: 1200,
+  stallTicks: DEFAULT_ACTION_BUDGET.stallTicks,
+  maxTicks: DEFAULT_ACTION_BUDGET.maxTicks,
 });
+
+export class ActionBudgetExceededError extends Error {
+  constructor(message = 'action budget exceeded') {
+    super(message);
+    this.name = 'ActionBudgetExceededError';
+  }
+}
+
+export class ActionBudgetInvalidError extends Error {
+  constructor(message = 'invalid action budget') {
+    super(message);
+    this.name = 'ActionBudgetInvalidError';
+  }
+}
 
 type IntentContext = { checked: boolean };
 function isIntentExempt(tool: string): boolean {
@@ -93,6 +127,7 @@ class SafetyBlocked extends Error {
 export class L1Kernel {
   private lastReturnTicket: ReflexTicket;
   private readonly intentContext = new AsyncLocalStorage<IntentContext>();
+  private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number }>();
   private readonly cfg: L1Config;
 
   constructor(private readonly deps: L1Deps, cfg: Partial<L1Config> = {}) {
@@ -101,6 +136,77 @@ export class L1Kernel {
   }
 
   get selfName(): string | undefined { return this.cfg.selfName; }
+
+  get defaults(): {
+    walk?: WalkProfile;
+    walkMaxNodes?: number;
+    walkThinkTimeoutMs?: number;
+    actionBudget?: ActionBudget;
+    actionBudgetHardLimit?: ActionBudget;
+    bridgeBlocks?: TagSelector;
+    smeltWatch?: false | { policy: 'notify' | 'preempt' };
+  } {
+    return {
+      ...(this.cfg.walk ? { walk: this.cfg.walk } : {}),
+      ...(this.cfg.walkMaxNodes !== undefined ? { walkMaxNodes: this.cfg.walkMaxNodes } : {}),
+      ...(this.cfg.walkThinkTimeoutMs !== undefined ? { walkThinkTimeoutMs: this.cfg.walkThinkTimeoutMs } : {}),
+      ...(this.cfg.actionBudget ? { actionBudget: this.cfg.actionBudget } : {}),
+      ...(this.cfg.actionBudgetHardLimit ? { actionBudgetHardLimit: this.cfg.actionBudgetHardLimit } : {}),
+      ...(this.cfg.bridgeBlocks ? { bridgeBlocks: this.cfg.bridgeBlocks } : {}),
+      ...(this.cfg.smeltWatch !== undefined ? { smeltWatch: this.cfg.smeltWatch } : {}),
+    };
+  }
+
+  private sessionBudgetDefaults(): ActionBudget {
+    return {
+      stallTicks: this.cfg.actionBudget?.stallTicks ?? this.cfg.stallTicks,
+      maxTicks: this.cfg.actionBudget?.maxTicks ?? this.cfg.maxTicks,
+    };
+  }
+
+  /** Run an L2 or parent Flow scope with cumulative maxTicks cap (never extends parent budget). */
+  async withBudgetScope<T>(explicitBudget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T> {
+    const parent = this.budgetContext.getStore();
+    let resolved: ResolvedActionBudget;
+    try {
+      resolved = resolveActionBudget(explicitBudget, this.sessionBudgetDefaults(), this.cfg.actionBudgetHardLimit);
+    } catch (e) {
+      throw new ActionBudgetInvalidError(String((e as Error)?.message ?? e));
+    }
+    const nowTick = this.deps.store.serverTick;
+    let maxTicks = resolved.maxTicks;
+    if (parent) {
+      const parentElapsed = Math.max(0, nowTick - parent.startTick);
+      const remaining = parent.maxTicks - parentElapsed;
+      if (remaining <= 0) {
+        throw new ActionBudgetExceededError(`${parentElapsed} ticks >= parent limit ${parent.maxTicks}`);
+      }
+      maxTicks = Math.min(maxTicks, remaining);
+    }
+    return this.budgetContext.run({ startTick: nowTick, stallTicks: resolved.stallTicks, maxTicks }, fn);
+  }
+
+  private effectiveBudget(explicit?: ActionBudget): ResolvedActionBudget | { error: ActionResult['reason']; detail: string } {
+    const scope = this.budgetContext.getStore();
+    const fallback: ActionBudget = scope
+      ? { stallTicks: scope.stallTicks, maxTicks: scope.maxTicks }
+      : this.sessionBudgetDefaults();
+    let resolved: ResolvedActionBudget;
+    try {
+      resolved = resolveActionBudget(explicit, fallback, this.cfg.actionBudgetHardLimit);
+    } catch (e) {
+      return { error: 'precondition_failed', detail: String((e as Error)?.message ?? e) };
+    }
+    if (scope) {
+      const elapsed = Math.max(0, this.deps.store.serverTick - scope.startTick);
+      const remaining = scope.maxTicks - elapsed;
+      if (remaining <= 0) {
+        return { error: 'budget_exceeded', detail: `${elapsed} ticks >= budget limit ${scope.maxTicks}` };
+      }
+      resolved = { stallTicks: resolved.stallTicks, maxTicks: Math.min(resolved.maxTicks, remaining) };
+    }
+    return resolved;
+  }
 
   /** One external call may enter the intent gate once; internal Flow/L2 steps inherit it. */
   async runExternal<T>(fn: () => Promise<T>): Promise<T> {
@@ -160,11 +266,23 @@ export class L1Kernel {
     return this.read('obs.raycast', f);
   }
 
-  async recipes(item: string, opts: RecipeQuery = {}): Promise<ActionResult> {
-    const f = await this.deps.store.recipes(item, opts);
+  async recipes(
+    item: string,
+    opts: RecipeQuery & { recipeIndex?: number; preferIngredients?: readonly string[] } = {},
+  ): Promise<ActionResult> {
+    const f = await this.deps.store.recipes(item, {
+      ...(opts.includeSmelting !== undefined ? { includeSmelting: opts.includeSmelting } : {}),
+      ...(opts.byIngredient !== undefined ? { byIngredient: opts.byIngredient } : {}),
+    });
     if (isUnknown(f)) return this.read('obs.recipes', f);
     const inventory = this.deps.store.inventory?.value ?? [];
-    const plan = planRecipe(f.value, inventory, item, 1);
+    const plan = planRecipe(f.value, inventory, item, 1, {
+      ...(opts.recipeIndex !== undefined ? { recipeIndex: opts.recipeIndex } : {}),
+      ...(opts.preferIngredients !== undefined ? { preferIngredients: opts.preferIngredients } : {}),
+    });
+    if (opts.recipeIndex !== undefined && !plan) {
+      return this.fail('obs.recipes', 'precondition_failed', `invalid or non-matching recipeIndex ${opts.recipeIndex}`);
+    }
     return this.ok('obs.recipes', { ...f.value, plan }, true, f);
   }
 
@@ -196,24 +314,39 @@ export class L1Kernel {
     });
   }
 
-  async steer(controls: Parameters<BodyPort['motion']['steer']>[0], ticks = this.cfg.defaultTicks, mode: WatchdogMode = 'generic', until?: Expr): Promise<ActionResult> {
+  async steer(controls: Parameters<BodyPort['motion']['steer']>[0], ticks = this.cfg.defaultTicks, mode: WatchdogMode = 'generic', until?: Expr, budget?: ActionBudget): Promise<ActionResult> {
     return this.bodyAction('body.motion.steer', 3, 'steer', false, mode, async (signal) =>
       this.deps.body.motion.steer(controls, Math.max(1, ticks), { signal }),
-    undefined, until);
+    undefined, until, 'generic', budget);
   }
 
-  async walk(target: Target, range = this.cfg.walkRange): Promise<ActionResult> {
+  async walk(
+    target: Target,
+    range = this.cfg.walkRange,
+    opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget },
+  ): Promise<ActionResult> {
     const pos = resolveTarget(this.deps.store, target);
     if (!pos) return this.fail('body.motion.walk', 'precondition_failed', 'target not resolved');
+    let profile: ResolvedWalkProfile;
+    let search: { maxNodes: number; thinkTimeoutMs: number };
+    try {
+      profile = resolveWalkProfile(opts?.profile, this.cfg.walk);
+      search = resolveWalkSearch(opts, {
+        ...(this.cfg.walkMaxNodes !== undefined ? { maxNodes: this.cfg.walkMaxNodes } : {}),
+        ...(this.cfg.walkThinkTimeoutMs !== undefined ? { thinkTimeoutMs: this.cfg.walkThinkTimeoutMs } : {}),
+      });
+    } catch (e) {
+      return this.fail('body.motion.walk', 'precondition_failed', String((e as Error)?.message ?? e));
+    }
     return this.bodyAction('body.motion.walk', 3, 'walk', false, 'motion', async (signal) =>
-      this.deps.body.motion.walk(pos, { range: Math.max(0, range), signal }),
-    undefined, undefined, 'generic');
+      this.deps.body.motion.walk(pos, { range: Math.max(0, range), ...search, profile, signal }),
+    undefined, undefined, 'generic', opts?.budget);
   }
 
-  async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr): Promise<ActionResult> {
+  async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr, budget?: ActionBudget): Promise<ActionResult> {
     return this.bodyAction('body.motion.track', 3, 'track', true, null, async (signal) =>
       this.deps.body.motion.track(entityId, Math.max(1, ticks), { signal }),
-    undefined, until);
+    undefined, until, 'generic', budget);
   }
 
   async stop(): Promise<ActionResult> {
@@ -671,11 +804,26 @@ export class L1Kernel {
     target?: Vec3,
     until?: Expr,
     effectMode: EffectMode = 'generic',
+    budget?: ActionBudget,
   ): Promise<ActionResult> {
     const stale = this.staleCheck(tool);
     if (stale) return stale;
     const blocked = this.preflight(tool);
     if (blocked) return blocked;
+    const eff = this.effectiveBudget(budget);
+    if ('error' in eff) {
+      if (eff.error === 'budget_exceeded') {
+        return {
+          tool,
+          effectStatus: 'unobservable',
+          controlStatus: 'interrupted',
+          reason: 'budget_exceeded',
+          reasonDetail: eff.detail,
+          hud: this.hud(),
+        };
+      }
+      return this.fail(tool, eff.error ?? 'precondition_failed', eff.detail);
+    }
     const cp = this.deps.diff.checkpoint();
     let untilHit = false;
     let abortReason: unknown;
@@ -692,8 +840,8 @@ export class L1Kernel {
         if (!isLifecycleExempt(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, {
-              stallTicks: this.cfg.stallTicks,
-              maxTicks: this.cfg.maxTicks,
+              stallTicks: eff.stallTicks,
+              maxTicks: eff.maxTicks,
               mode,
               ...(target ? { target } : {}),
               expire: (reason, detail) => { void step.cancel(reason, detail); },

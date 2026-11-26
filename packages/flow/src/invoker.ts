@@ -1,4 +1,4 @@
-import type { ActionResult, CompoundActionResult, Expr, GuardSpec, Target, Vec3, WatchSpec } from '@mc-agent/schema';
+import type { ActionBudget, ActionResult, CompoundActionResult, Expr, GuardSpec, Target, Vec3, WalkProfile, WatchSpec } from '@mc-agent/schema';
 import { L1Kernel } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { L2_ACTIONS, StdlibActions } from '@mc-agent/stdlib';
@@ -10,6 +10,7 @@ export interface FlowActionInvoker {
   readonly lease?: import('@mc-agent/kernel').BodyLease;
   has(name: string): boolean;
   invoke(name: string, args: Record<string, unknown>, opts?: { report?: 'detail' | 'compact'; signal?: AbortSignal }): Promise<FlowActionResult>;
+  withBudgetScope?<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T>;
 }
 
 /** The only bridge from Flow to L1/L2; it never reaches BodyPort or WorldPort. */
@@ -17,7 +18,11 @@ export class KernelActionInvoker implements FlowActionInvoker {
   private readonly l2: StdlibActions;
 
   constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
-    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName);
+    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName, kernel.defaults);
+  }
+
+  withBudgetScope<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T> {
+    return this.kernel.withBudgetScope(budget, fn);
   }
 
   readonly names = [...L1_NAMES, ...L2_ACTIONS];
@@ -42,9 +47,18 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'obs.recipes': return k.recipes(String(args.item), args as never);
       case 'obs.memory': return k.memory(args);
       case 'body.motion.aim': return k.aim(args.target as never);
-      case 'body.motion.steer': return k.steer(args.controls as never, Number(args.ticks ?? 100), 'generic', args.until as Expr | undefined);
-      case 'body.motion.walk': return k.walk(args.target as Target, Number(args.range ?? 1));
-      case 'body.motion.track': return k.track(Number(args.entityId), Number(args.ticks ?? 100), args.until as Expr | undefined);
+      case 'body.motion.steer': return k.steer(args.controls as never, Number(args.ticks ?? 100), 'generic', args.until as Expr | undefined, args.budget as ActionBudget | undefined);
+      case 'body.motion.walk': return k.walk(
+        args.target as Target,
+        args.range !== undefined ? Number(args.range) : undefined,
+        {
+          ...(args.profile !== undefined ? { profile: args.profile as WalkProfile } : {}),
+          ...(args.maxNodes !== undefined ? { maxNodes: Number(args.maxNodes) } : {}),
+          ...(args.thinkTimeoutMs !== undefined ? { thinkTimeoutMs: Number(args.thinkTimeoutMs) } : {}),
+          ...(args.budget !== undefined ? { budget: args.budget as ActionBudget } : {}),
+        },
+      );
+      case 'body.motion.track': return k.track(Number(args.entityId), Number(args.ticks ?? 100), args.until as Expr | undefined, args.budget as ActionBudget | undefined);
       case 'body.motion.stop': return k.stop();
       case 'body.hand.select': return k.select(Number(args.slot));
       case 'body.hand.mine': {

@@ -18,7 +18,7 @@ export type { AwaitResult, WatchDescription, WatchPolicy, WatchRegistration } fr
 export { AlertMailbox } from './alerts.js';
 export { evalExpr, evalTri } from './expr.js';
 export type { ExprContext } from './expr.js';
-export { L1Kernel, DEFAULT_L1_CONFIG, resolveTarget } from './l1.js';
+export { L1Kernel, DEFAULT_L1_CONFIG, resolveTarget, ActionBudgetExceededError, ActionBudgetInvalidError } from './l1.js';
 export type { L1Config, L1Deps } from './l1.js';
 export { KernelRuntime } from './runtime.js';
 export type { KernelRuntimeOptions } from './runtime.js';

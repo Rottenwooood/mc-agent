@@ -17,13 +17,22 @@ export interface Box {
   max: Vec3;
 }
 
+export type FluidKind = 'water' | 'lava' | 'other';
+
+export interface FluidSpec {
+  kind?: FluidKind;
+  amount: number;
+  falling: boolean;
+  source: boolean;
+}
+
 export interface BlockSpec {
   /** Fully qualified id, e.g. "minecraft:oak_stairs". */
   id: string;
   /** State properties, e.g. { facing: "north", type: "bottom" }; values are always strings. */
   props?: Record<string, string>;
   /** Fluid cells only (waterlogged blocks included). Flow direction reads this, never props.level. */
-  fluid?: { amount: number; falling: boolean; source: boolean };
+  fluid?: FluidSpec;
 }
 
 export interface ItemMeta {

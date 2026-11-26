@@ -318,9 +318,25 @@ private int findInventorySlot(Item item) {
                 Math.max(1, optInt(args, "maxNodes", DEFAULT_MAX_NODES)));
         long thinkTimeoutMs = Math.min(MAX_THINK_TIMEOUT_MS,
                 Math.max(10, optLong(args, "thinkTimeoutMs", DEFAULT_THINK_TIMEOUT_MS)));
+        boolean allowSprint = true;
+        int maxDrop = 3;
+        boolean allowWater = false;
+        if (args.has("profile") && args.get("profile").isJsonObject()) {
+            JsonObject prof = args.getAsJsonObject("profile");
+            if (prof.has("allowSprint") && !prof.get("allowSprint").isJsonNull()) {
+                allowSprint = prof.get("allowSprint").getAsBoolean();
+            }
+            if (prof.has("maxDrop") && !prof.get("maxDrop").isJsonNull()) {
+                maxDrop = Math.max(0, Math.min(4, prof.get("maxDrop").getAsInt()));
+            }
+            if (prof.has("allowWater") && !prof.get("allowWater").isJsonNull()) {
+                allowWater = prof.get("allowWater").getAsBoolean();
+            }
+        }
         long timeout = optLong(args, "timeoutMs", 15000);
         return new WalkTask(mc, input, "goto", timeout + 2000,
-                (pl, lv) -> goal, range, 0, maxNodes, thinkTimeoutMs);
+                (pl, lv) -> goal, range, 0, maxNodes, thinkTimeoutMs,
+                allowSprint, maxDrop, allowWater);
     }
 
 public ControlTask steerTask(JsonObject args) {

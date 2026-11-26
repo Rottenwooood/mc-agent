@@ -18,6 +18,7 @@ import type {
   SlotSection,
   StreamFrame,
   TagTable,
+  ToolCapabilityFact,
   Vec3,
   WindowSlot,
   WindowState,
@@ -36,6 +37,7 @@ import type {
   WireRecipe,
   WireSnapshot,
   WireTags,
+  WireToolEval,
   WireWindow,
   WireSelf,
   WireWindowSlot,
@@ -56,7 +58,14 @@ export function coverage(c: WireCoverage): Coverage {
 export function blockSpec(s: WireBlockSpec): BlockSpec {
   const out: BlockSpec = { id: s.id };
   if (s.props && Object.keys(s.props).length > 0) out.props = { ...s.props };
-  if (s.fluid) out.fluid = { ...s.fluid };
+  if (s.fluid) {
+    out.fluid = {
+      ...(s.fluid.kind !== undefined ? { kind: s.fluid.kind } : {}),
+      amount: s.fluid.amount,
+      falling: s.fluid.falling,
+      source: s.fluid.source,
+    };
+  }
   return out;
 }
 
@@ -272,6 +281,7 @@ export function raycast(w: WireRaycast): RaycastResult {
 
 export function recipe(r: WireRecipe): RecipeEntry {
   const out: RecipeEntry = {
+    ...(r.id !== undefined ? { id: r.id } : {}),
     kind: r.kind,
     result: { item: r.result.item, count: r.result.count },
     requiresTable: r.requires_table,
@@ -289,6 +299,26 @@ export function recipe(r: WireRecipe): RecipeEntry {
 
 export function recipes(w: { recipes: WireRecipe[]; fuel_ticks: Record<string, number> }): RecipesResponse {
   return { recipes: w.recipes.map(recipe), fuelTicks: { ...w.fuel_ticks } };
+}
+
+export function toolCapability(w: WireToolEval): ToolCapabilityFact {
+  return {
+    cursor: { epoch: w.cursor.epoch, seq: w.cursor.seq },
+    dimension: w.dimension,
+    serverTick: w.server_tick,
+    inventory: inventory(w.inventory),
+    targets: w.targets.map((t) => ({
+      pos: vec3(t.pos),
+      spec: blockSpec(t.spec),
+      requiresCorrectToolForDrops: t.requires_correct_tool_for_drops,
+      tools: t.tools.map((cand) => ({
+        invSlot: cand.inv_slot,
+        correctForDrops: cand.correct_for_drops,
+        baseDestroySpeed: cand.base_destroy_speed,
+      })),
+    })),
+    caveat: w.caveat,
+  };
 }
 
 /** A wire event name plus its JSON payload, or null for events this build does not know. */

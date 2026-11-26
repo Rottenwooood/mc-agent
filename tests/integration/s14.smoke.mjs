@@ -49,7 +49,12 @@ class Kernel {
   inventory() { return ok('obs.inventory', this.store.inventory.value); }
   inspect() { return ok('obs.inspect'); }
   raycast() { return Promise.resolve(ok('obs.raycast')); }
-  recipes() { return Promise.resolve(ok('obs.recipes')); }
+  recipes() {
+    return Promise.resolve(ok('obs.recipes', {
+      recipes: [{ id: 'minecraft:iron_ingot_from_smelting_raw_iron', kind: 'smelting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 200 }],
+      fuelTicks: {},
+    }));
+  }
   walk() { return Promise.resolve(ok('body.motion.walk')); }
   mine() { return Promise.resolve(ok('body.hand.mine')); }
   useBlock() { const win = this.store.window.value; const slots = win.slots.some((s) => s.invIndex !== undefined) ? win.slots : [...win.slots, ...this.store.inventory.value.map((stack) => ({ menuSlot: stack.invSlot < 9 ? 36 + stack.invSlot : stack.invSlot, section: 'main', invIndex: stack.invSlot, stack: { item: stack.item, count: stack.count } }))]; this.store.window.value = { ...win, windowId: 1, slots }; return Promise.resolve(ok('body.hand.use_block')); }

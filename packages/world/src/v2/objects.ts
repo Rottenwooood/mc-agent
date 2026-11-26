@@ -162,26 +162,18 @@ export function resolveObjectHandle(
 export function projectObjects(
   cells: readonly ExposedCell[],
   self: { pos: Vec3; feetCell: Vec3; dimension: string },
-  inventory: readonly { item: string }[],
+  _inventory: readonly { item: string }[],
   hazards: { isHazard(spec: BlockSpec): boolean },
   adjacentHazard: (pos: Vec3) => boolean,
   focus: string,
   visible?: ReadonlySet<string>,
   stats?: ObjectBuildStats,
+  toolCapability?: (pos: Vec3) => { requiresCorrectToolForDrops: boolean; tools: ReadonlyArray<{ invSlot: number | null; correctForDrops: boolean }> } | undefined,
 ): WorldObject[] {
   const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
   if (stats) stats.indexBuilds += 1;
   const seen = new Set<string>();
   const objects: WorldObject[] = [];
-  const haveTool = (tool: string | null): boolean =>
-    tool !== null && inventory.some((slot) => normalizeId(slot.item).includes(tool));
-  const toolFor = (id: string): string | null => {
-    if (id.endsWith('_ore') || id.includes('stone') || id.includes('deepslate')) return 'pickaxe';
-    if (id.endsWith('_log') || id.endsWith('_wood') || id.endsWith('_planks')) return 'axe';
-    if (id.includes('dirt') || id.includes('sand') || id.includes('gravel') || id.includes('clay')) return 'shovel';
-    if (id.endsWith('_leaves') || id.includes('wool')) return 'shears';
-    return null;
-  };
   for (const cell of cells) {
     if (seen.has(key(cell.pos))) continue;
     const component = componentCells(cells, cell, byKey, stats);
@@ -192,7 +184,7 @@ export function projectObjects(
     const kind = classifyBlock(id, anchorCell.spec);
     const [min, max] = bboxOf(component.map((c) => c.pos));
     const d = dist(anchorCell.pos, self.pos);
-    const tool = toolFor(id);
+    const cap = toolCapability?.(anchorCell.pos);
     const danger = component.some((c) => hazards.isHazard(c.spec)) || component.some((c) => adjacentHazard(c.pos));
     objects.push({
       handle: objectHandle(kind, anchorCell.pos, self.dimension, component),
@@ -205,8 +197,8 @@ export function projectObjects(
       bbox: [min, max],
       touchable: d <= 4.5,
       losHint: d <= 4.5 ? 'likely' : 'unknown',
-      needTool: tool,
-      haveTool: haveTool(tool),
+      needTool: cap ? cap.requiresCorrectToolForDrops : undefined,
+      haveTool: cap ? cap.tools.some((t) => t.correctForDrops) : undefined,
       ...(stateSummary(anchorCell.spec) ? { stateSummary: stateSummary(anchorCell.spec)! } : {}),
       hazardsAdjacent: danger,
       cells: component.length,

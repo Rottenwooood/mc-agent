@@ -212,6 +212,11 @@ export class FlowEvaluator {
             }
           });
           try {
+            if (this.opts.actions.withBudgetScope) {
+              return await this.opts.actions.withBudgetScope({ maxTicks: Math.max(1, budget.maxTicks) }, () =>
+                this.runInternal(program, params, report),
+              );
+            }
             return await this.runInternal(program, params, report);
           } finally {
             clearTimeout(timer);

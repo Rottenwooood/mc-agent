@@ -1,4 +1,5 @@
 import type {
+  ActionBudget,
   ActionResult,
   AmbientHud,
   BlockSpec,
@@ -6,13 +7,24 @@ import type {
   Hand,
   InvItemStack,
   ItemStackData,
+  ResolvedWalkProfile,
   TagSelector,
   Target,
+  ToolCapabilityCandidate,
   Vec3,
+  WalkProfile,
   WindowState,
 } from '@mc-agent/schema';
-import { INVENTORY_MENU, invSlotToMenuSlot, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
-import { planRecipe, type WorldStore } from '@mc-agent/world/v2';
+import {
+  INVENTORY_MENU,
+  invSlotToMenuSlot,
+  isUnknown,
+  matchBlockSpec,
+  normalizeId,
+  resolveWalkProfile,
+  resolveWalkSearch,
+} from '@mc-agent/schema';
+import { planRecipe, stableSpecKey, type WorldStore } from '@mc-agent/world/v2';
 import { resolveTarget } from '@mc-agent/kernel';
 import type { L2Context, RawExecutionResult } from './types.js';
 
@@ -74,66 +86,40 @@ function checkActive(ctx: L2Context): void {
   if (ctx.signal.aborted) throw new Error('cancelled');
 }
 const AIR = new Set(['minecraft:air', 'minecraft:cave_air', 'minecraft:void_air']);
+const DEFAULT_BRIDGE_BLOCKS: TagSelector = { kind: 'block', id: 'minecraft:cobblestone' };
 
-type ToolKind = 'pickaxe' | 'axe' | 'shovel' | 'hoe';
-
-const TOOL_IDS: Record<ToolKind, string[]> = {
-  pickaxe: ['minecraft:netherite_pickaxe', 'minecraft:diamond_pickaxe', 'minecraft:iron_pickaxe', 'minecraft:stone_pickaxe', 'minecraft:golden_pickaxe', 'minecraft:wooden_pickaxe'],
-  axe: ['minecraft:netherite_axe', 'minecraft:diamond_axe', 'minecraft:iron_axe', 'minecraft:stone_axe', 'minecraft:golden_axe', 'minecraft:wooden_axe'],
-  shovel: ['minecraft:netherite_shovel', 'minecraft:diamond_shovel', 'minecraft:iron_shovel', 'minecraft:stone_shovel', 'minecraft:golden_shovel', 'minecraft:wooden_shovel'],
-  hoe: ['minecraft:netherite_hoe', 'minecraft:diamond_hoe', 'minecraft:iron_hoe', 'minecraft:stone_hoe', 'minecraft:golden_hoe', 'minecraft:wooden_hoe'],
+const FACE_DELTA: Record<Face, Vec3> = {
+  up: [0, 1, 0],
+  down: [0, -1, 0],
+  north: [0, 0, -1],
+  south: [0, 0, 1],
+  east: [1, 0, 0],
+  west: [-1, 0, 0],
 };
 
-function blockTags(ctx: L2Context): Record<string, string[]> {
-  return ctx.store.tags?.value.blocks ?? {};
-}
-
-function inBlockTag(ctx: L2Context, id: string, tag: string): boolean {
-  const normalized = normalizeId(id);
-  return (blockTags(ctx)[tag] ?? []).some((entry) => normalizeId(entry) === normalized);
-}
-
-function toolKindForBlock(ctx: L2Context, id: string): ToolKind | undefined {
-  for (const kind of ['pickaxe', 'axe', 'shovel', 'hoe'] as const) {
-    if (inBlockTag(ctx, id, `minecraft:mineable/${kind}`)) return kind;
-  }
-  const block = normalizeId(id);
-  // Fallback for harnesses without the server tag table; production tags win above.
-  if (block.includes('log') || block.includes('wood') || block.includes('planks') || block.includes('stem') || block.includes('hyphae')) return 'axe';
-  if (block.includes('stone') || block.includes('ore') || block.includes('deepslate') || block.includes('obsidian') || block.includes('netherite') || block.includes('brick')) return 'pickaxe';
-  if (block.includes('dirt') || block.includes('grass') || block.includes('sand') || block.includes('gravel') || block.includes('clay') || block.includes('snow') || block.includes('soul')) return 'shovel';
-  if (block.includes('wheat') || block.includes('carrot') || block.includes('potato') || block.includes('beetroot')) return 'hoe';
-  return undefined;
-}
-
-function requiredToolTier(ctx: L2Context, id: string): number | undefined {
-  if (inBlockTag(ctx, id, 'minecraft:needs_diamond_tool')) return 5;
-  if (inBlockTag(ctx, id, 'minecraft:needs_iron_tool')) return 4;
-  if (inBlockTag(ctx, id, 'minecraft:needs_stone_tool')) return 3;
-  return undefined;
-}
-
-function toolRank(item: string): number {
-  const id = normalizeId(item);
-  if (id.includes('netherite')) return 6;
-  if (id.includes('diamond')) return 5;
-  if (id.includes('iron')) return 4;
-  if (id.includes('stone')) return 3;
-  if (id.includes('golden')) return 2;
-  if (id.includes('wooden')) return 1;
-  return 0;
-}
-
-const FURNACE_KINDS: Record<string, { recipeKind: 'smelting' | 'blasting' | 'smoking'; ticks: number }> = {
-  'minecraft:furnace': { recipeKind: 'smelting', ticks: 200 },
-  'minecraft:blast_furnace': { recipeKind: 'blasting', ticks: 100 },
-  'minecraft:smoker': { recipeKind: 'smoking', ticks: 100 },
+const FURNACE_RECIPE_KIND: Record<string, 'smelting' | 'blasting' | 'smoking'> = {
+  'minecraft:furnace': 'smelting',
+  'minecraft:blast_furnace': 'blasting',
+  'minecraft:smoker': 'smoking',
 };
 
-function furnaceKind(id: string): { id: string; recipeKind: 'smelting' | 'blasting' | 'smoking'; ticks: number } | undefined {
+function furnaceKind(id: string): { id: string; recipeKind: 'smelting' | 'blasting' | 'smoking' } | undefined {
   const normalized = normalizeId(id);
-  const kind = FURNACE_KINDS[normalized];
-  return kind ? { id: normalized, ...kind } : undefined;
+  const recipeKind = FURNACE_RECIPE_KIND[normalized];
+  return recipeKind ? { id: normalized, recipeKind } : undefined;
+}
+
+function itemTagEntries(ctx: L2Context, tag: string): string[] {
+  const table = ctx.store.tags?.value.items ?? {};
+  const bare = tag.replace(/^#/, '');
+  return table[bare] ?? table[normalizeId(bare)] ?? [];
+}
+
+function describeSelector(sel: string | TagSelector): string {
+  if (typeof sel === 'string') return sel;
+  if (sel.kind === 'block') return sel.id;
+  if (sel.kind === 'any_of') return sel.ids.join('|');
+  return `#${sel.tag}`;
 }
 
 function hazardNeighbor(ctx: L2Context, pos: Vec3, includeFluid = false): { pos: Vec3; id: string } | undefined {
@@ -187,8 +173,7 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
   if (typeof item === 'string') return normalizeId(stack.item) === normalizeId(item);
   if (item.kind === 'any_of') return item.ids.some((id) => normalizeId(id) === normalizeId(stack.item));
   if (item.kind === 'block') return normalizeId(item.id) === normalizeId(stack.item);
-  const table = ctx.store.tags?.value.items ?? {};
-  const tags = table[item.tag.replace(/^#/, '')] ?? [];
+  const tags = itemTagEntries(ctx, item.tag);
   return tags.some((id: string) => normalizeId(id) === normalizeId(stack.item));
 }
 
@@ -785,37 +770,87 @@ export async function trade(
 
 export async function equip(
   ctx: L2Context,
-  args: { item: string | TagSelector; dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet'; bestForBlock?: string },
+  args: {
+    item: string | TagSelector;
+    dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet';
+    invSlot?: number;
+    bestFor?: Target;
+    prefer?: string[];
+  },
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.equip';
   const hud = ctx.hud();
   const inv = inventory(ctx);
   const dest = args.dest ?? 'hand';
-  let candidates = inv.filter((s) => matchItem(s, args.item, ctx));
-  if (args.bestForBlock) {
-    const hint = toolKindForBlock(ctx, args.bestForBlock);
-    const suffix = hint ? `_${hint}` : undefined;
-    const remaining = (stack: InvItemStack): number =>
-      stack.meta?.maxDamage !== undefined ? stack.meta.maxDamage - (stack.meta.damage ?? 0) : Number.MAX_SAFE_INTEGER;
-    candidates = [...candidates].sort((a, b) => {
-      const hintDelta = suffix
-        ? Number(normalizeId(b.item).endsWith(suffix)) - Number(normalizeId(a.item).endsWith(suffix))
-        : 0;
-      return hintDelta || remaining(b) - remaining(a) || toolRank(b.item) - toolRank(a.item);
-    });
+  const preferOrder = (args.prefer ?? []).map(normalizeId);
+  const preferRank = (itemId: string): number => {
+    const idx = preferOrder.indexOf(normalizeId(itemId));
+    return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+  };
+
+  let candidates: InvItemStack[];
+  if (args.invSlot !== undefined) {
+    const exact = inv.find((s) => s.invSlot === args.invSlot && s.count > 0);
+    if (!exact) return fail(tool, hud, 'precondition_failed', `no item at invSlot ${args.invSlot}`);
+    if (!matchItem(exact, args.item, ctx)) {
+      return fail(tool, hud, 'precondition_failed', `invSlot ${args.invSlot} (${exact.item}) does not match ${describeSelector(args.item)}`);
+    }
+    candidates = [exact];
+  } else {
+    candidates = inv
+      .filter((s) => s.count > 0 && matchItem(s, args.item, ctx))
+      .sort((a, b) => a.invSlot - b.invSlot);
   }
-  const undamaged = candidates.filter((s) => !(s.meta?.damage !== undefined && s.meta.maxDamage !== undefined && s.meta.damage >= s.meta.maxDamage - 1));
-  const stack = (undamaged.length > 0 ? undamaged : candidates).find((s) => s.count > 0);
-  if (!stack) return fail(tool, hud, 'precondition_failed', `no ${String(args.item)} in inventory`);
+  if (candidates.length === 0) return fail(tool, hud, 'precondition_failed', `no ${describeSelector(args.item)} in inventory`);
+
+  let stack: InvItemStack;
+  if (args.bestFor !== undefined) {
+    const targetPos = resolveTarget(ctx.store, args.bestFor);
+    if (!targetPos) return fail(tool, hud, 'precondition_failed', 'bestFor target did not resolve');
+    const capFact = await ctx.store.toolCapability([targetPos]);
+    if (isUnknown(capFact)) return fail(tool, hud, 'insufficient_evidence', capFact.reason);
+    const cap = capFact.value.targets[0];
+    if (!cap) return fail(tool, hud, 'insufficient_evidence', 'missing tool capability result');
+    const bySlot = new Map<number, ToolCapabilityCandidate>();
+    for (const cand of cap.tools) {
+      if (cand.invSlot !== null) bySlot.set(cand.invSlot, cand);
+    }
+    const qualified = candidates.filter((s) => {
+      const c = bySlot.get(s.invSlot);
+      if (!c) return false;
+      return !cap.requiresCorrectToolForDrops || c.correctForDrops;
+    });
+    if (qualified.length === 0) {
+      return fail(tool, hud, 'precondition_failed', `no qualified tool for ${normalizeId(cap.spec.id)}`);
+    }
+    qualified.sort((a, b) => {
+      const ca = bySlot.get(a.invSlot)!;
+      const cb = bySlot.get(b.invSlot)!;
+      if (cb.baseDestroySpeed !== ca.baseDestroySpeed) return cb.baseDestroySpeed - ca.baseDestroySpeed;
+      const ra = preferRank(a.item);
+      const rb = preferRank(b.item);
+      if (ra !== rb) return ra - rb;
+      return a.invSlot - b.invSlot;
+    });
+    stack = qualified[0]!;
+  } else {
+    if (preferOrder.length > 0) {
+      candidates = [...candidates].sort((a, b) => preferRank(a.item) - preferRank(b.item) || a.invSlot - b.invSlot);
+    }
+    stack = candidates[0]!;
+  }
 
   const beforeSelf = ctx.store.self?.value;
   const armorInvSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
-  const already = dest === 'hand'
-    ? sameStack(beforeSelf?.mainHand, stack)
-    : dest === 'offhand'
-      ? sameStack(beforeSelf?.offHand, stack)
-      : inv.some((s) => s.invSlot === armorInvSlot && sameStack(s, stack));
-  if (already) return noOp(tool, hud, { equipped: stack.item, dest });
+  const explicitHotbar = args.invSlot !== undefined && dest === 'hand' && stack.invSlot < 9;
+  const already = !explicitHotbar && (
+    dest === 'hand'
+      ? sameStack(beforeSelf?.mainHand, stack)
+      : dest === 'offhand'
+        ? sameStack(beforeSelf?.offHand, stack)
+        : inv.some((s) => s.invSlot === armorInvSlot && sameStack(s, stack))
+  );
+  if (already) return noOp(tool, hud, { equipped: stack.item, dest, invSlot: stack.invSlot });
 
   if (dest === 'hand') {
     if (stack.invSlot < 9) {
@@ -844,12 +879,12 @@ export async function equip(
     return inv2.some((s) => s.invSlot === armorInvSlot && sameStack(s, stack));
   }, 1500);
   if (!after) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to ${dest}`);
-  return ok(tool, hud, { equipped: stack.item, dest });
+  return ok(tool, hud, { equipped: stack.item, dest, invSlot: stack.invSlot });
 }
 
 export async function placeBlock(
   ctx: L2Context,
-  args: { target: Target; block: BlockSpec; autoApproach?: boolean; replaceExisting?: boolean },
+  args: { target: Target; block: BlockSpec; autoApproach?: boolean; replaceExisting?: boolean; sneak?: boolean; selfOverlap?: 'retreat' | 'abort' },
 ): Promise<RawExecutionResult> {
   const tool = 'act.block.place';
   const hud = ctx.hud();
@@ -880,8 +915,14 @@ export async function placeBlock(
     const mined = await ctx.kernel.mine(pos);
     if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
   }
+  const selfOverlap = args.selfOverlap ?? 'retreat';
+  const overlapsSelf = (s: NonNullable<typeof self>): boolean =>
+    s.feetCell[0] === pos[0] && s.feetCell[2] === pos[2] && (s.feetCell[1] === pos[1] || s.feetCell[1] + 1 === pos[1]);
   let self = ctx.store.self?.value;
-  if (self && ((self.feetCell[0] === pos[0] && self.feetCell[2] === pos[2] && (self.feetCell[1] === pos[1] || self.feetCell[1] + 1 === pos[1])))) {
+  if (self && overlapsSelf(self)) {
+    if (selfOverlap === 'abort') {
+      return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
+    }
     const retreats: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
     let moved = false;
     for (const d of retreats) {
@@ -890,7 +931,7 @@ export async function placeBlock(
     }
     if (!moved) return fail(tool, hud, 'precondition_failed', 'player occupies target cell and cannot retreat');
     self = ctx.store.self?.value;
-    if (self && self.feetCell[0] === pos[0] && self.feetCell[2] === pos[2] && (self.feetCell[1] === pos[1] || self.feetCell[1] + 1 === pos[1])) {
+    if (self && overlapsSelf(self)) {
       return fail(tool, hud, 'precondition_failed', 'player still occupies target cell');
     }
   }
@@ -908,8 +949,8 @@ export async function placeBlock(
       if (!succeeded(walked)) return fail(tool, hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'cannot stand opposite desired facing');
       const deadline = Date.now() + 1500;
       while (Date.now() < deadline) {
-        const self = ctx.store.self?.value;
-        if (self && self.feetCell[0] === stand[0] && self.feetCell[1] === stand[1] && self.feetCell[2] === stand[2]) break;
+        const sNow = ctx.store.self?.value;
+        if (sNow && sNow.feetCell[0] === stand[0] && sNow.feetCell[1] === stand[1] && sNow.feetCell[2] === stand[2]) break;
         await new Promise((r) => setTimeout(r, 50));
       }
     }
@@ -942,10 +983,8 @@ export async function placeBlock(
   }
   if (!ref) return fail(tool, hud, 'blocked_by_obstacle', 'no reference face');
   const uv: [number, number] = half === 'top' ? [0.5, 0.8] : half === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
-  const placed = await ctx.kernel.useBlock(ref.pos, ref.face, {
-    hitUv: uv,
-    ...(ref.block.id.includes('chest') || ref.block.id.includes('furnace') || ref.block.id.includes('crafting_table') ? { sneak: true } : {}),
-  });
+  const sneak = args.sneak ?? true;
+  const placed = await ctx.kernel.useBlock(ref.pos, ref.face, { hitUv: uv, sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
   const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, args.block), 1500);
   if (!after) {
@@ -970,28 +1009,25 @@ export async function mineBlock(
   const danger = hazardNeighbor(ctx, pos);
   if (danger) return fail(tool, hud, 'blocked_by_obstacle', `target is adjacent to hazard ${danger.id} at ${danger.pos.join(',')}`);
   if (args.equipBest !== false) {
-    const kind = toolKindForBlock(ctx, before.value.id);
-    const requiredTier = requiredToolTier(ctx, before.value.id);
-    if (kind || requiredTier !== undefined) {
-      const toolIds = kind ? TOOL_IDS[kind] : TOOL_IDS.pickaxe;
-      const eligible = requiredTier === undefined ? toolIds : toolIds.filter((id) => toolRank(id) >= requiredTier);
-      const available = eligible.filter((id) => inventory(ctx).some((stack) => normalizeId(stack.item) === normalizeId(id)));
-      if (available.length === 0) {
-        // Axe/shovel/hoe targets remain hand-breakable; pickaxe-class and needs_* blocks
-        // cannot produce their drop without a suitable tool.
-        if (kind === 'pickaxe' || requiredTier !== undefined) {
-          return fail(tool, hud, 'precondition_failed', `no suitable tool for ${normalizeId(before.value.id)}`);
-        }
-      } else {
-        const equipped = await equip(ctx, { item: { kind: 'any_of', ids: available }, dest: 'hand', bestForBlock: before.value.id });
-        if (!succeeded(equipped)) return equipped;
-        if (requiredTier !== undefined) {
-          const equippedTool = (equipped.data as { equipped?: string } | undefined)?.equipped;
-          if (!equippedTool || toolRank(equippedTool) < requiredTier) {
-            return fail(tool, hud, 'precondition_failed', `requires tool tier >= ${requiredTier} for ${normalizeId(before.value.id)}`);
-          }
-        }
-      }
+    const capFact = await ctx.store.toolCapability([{ pos, expected: before.value }]);
+    if (isUnknown(capFact)) return fail(tool, hud, 'insufficient_evidence', capFact.reason);
+    const cap = capFact.value.targets[0];
+    if (!cap) return fail(tool, hud, 'insufficient_evidence', 'missing tool capability result');
+    const qualified = cap.tools.filter((t) => t.correctForDrops);
+    if (qualified.length === 0) {
+      return fail(tool, hud, 'precondition_failed', `no qualified tool for ${normalizeId(before.value.id)}`);
+    }
+    qualified.sort((a, b) => {
+      if (b.baseDestroySpeed !== a.baseDestroySpeed) return b.baseDestroySpeed - a.baseDestroySpeed;
+      return (a.invSlot ?? Number.MAX_SAFE_INTEGER) - (b.invSlot ?? Number.MAX_SAFE_INTEGER);
+    });
+    const best = qualified[0]!;
+    const handSpeed = cap.tools.find((t) => t.invSlot === null)?.baseDestroySpeed ?? 1;
+    if (best.invSlot !== null && (cap.requiresCorrectToolForDrops || best.baseDestroySpeed > handSpeed)) {
+      const slotStack = capFact.value.inventory.find((s) => s.invSlot === best.invSlot);
+      if (!slotStack) return fail(tool, hud, 'insufficient_evidence', `evaluated slot ${best.invSlot} missing from inventory`);
+      const equipped = await equip(ctx, { item: slotStack.item, dest: 'hand', invSlot: best.invSlot, bestFor: { kind: 'cell', pos } });
+      if (!succeeded(equipped)) return equipped;
     }
   }
   if (args.autoApproach !== false) {
@@ -1033,64 +1069,177 @@ export async function mineBlock(
 
 export async function goto(
   ctx: L2Context,
-  args: { target: Target; range?: number; allowMine?: boolean; allowBridge?: boolean; maxSteps?: number },
+  args: {
+    target: Target;
+    range?: number;
+    allowMine?: boolean;
+    allowBridge?: boolean;
+    bridgeBlocks?: TagSelector;
+    profile?: WalkProfile;
+    maxSteps?: number;
+    maxNodes?: number;
+    thinkTimeoutMs?: number;
+    budget?: ActionBudget;
+  },
 ): Promise<RawExecutionResult> {
   const tool = 'act.nav.goto';
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
-  const walked = await ctx.kernel.walk({ kind: 'cell', pos }, args.range ?? 1.5);
-  if (succeeded(walked)) return ok(tool, walked.hud, { resolvedPos: pos, mode: 'pure_walk' }, walked.delta);
-  if (!args.allowMine && !args.allowBridge) {
-    return fail(tool, walked.hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'pure walk has no path');
+  let profile: ResolvedWalkProfile;
+  let search: { maxNodes: number; thinkTimeoutMs: number };
+  try {
+    profile = resolveWalkProfile(args.profile, ctx.defaults?.walk);
+    search = resolveWalkSearch(args, {
+      ...(ctx.defaults?.walkMaxNodes !== undefined ? { maxNodes: ctx.defaults.walkMaxNodes } : {}),
+      ...(ctx.defaults?.walkThinkTimeoutMs !== undefined ? { thinkTimeoutMs: ctx.defaults.walkThinkTimeoutMs } : {}),
+    });
+  } catch (e) {
+    return fail(tool, hud, 'precondition_failed', String((e as Error)?.message ?? e));
   }
-  // Bounded 3D terrain planner (spec §7.2): A* over observed cells, no fixed-direction digging.
+  const range = Math.max(0, args.range ?? 1.5);
+  const walked = await ctx.kernel.walk({ kind: 'cell', pos }, range, {
+    profile,
+    maxNodes: search.maxNodes,
+    thinkTimeoutMs: search.thinkTimeoutMs,
+    ...(args.budget ? { budget: args.budget } : {}),
+  });
+  if (succeeded(walked)) return ok(tool, walked.hud, { resolvedPos: pos, mode: 'pure_walk', profile }, walked.delta);
+  if (walked.reason !== 'no_path') {
+    return {
+      ...walked,
+      tool,
+      hud: walked.hud ?? hud,
+    };
+  }
+  if (!args.allowMine && !args.allowBridge) {
+    return {
+      ...fail(tool, walked.hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'pure walk has no path'),
+      ...(walked.evidence ? { evidence: walked.evidence } : {}),
+    };
+  }
+  // Bounded 3D terrain planner (spec §7.2): A* over observed cells, shared profile/risk rules.
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
   const startPos: Vec3 = [self.feetCell[0], self.feetCell[1], self.feetCell[2]];
-  // Search budget and macro step budget are independent (spec §7.2): maxSteps limits
-  // how many path segments may be executed, never how many nodes A* may inspect.
-  const searchLimit = 4000;
+  const searchLimit = Math.min(4000, search.maxNodes);
+  const deadline = Date.now() + search.thinkTimeoutMs;
   const maxSteps = Math.max(1, Math.floor(args.maxSteps ?? 64));
-  const range = Math.max(0, args.range ?? 1.5);
   const allowMine = args.allowMine === true;
   const allowBridge = args.allowBridge === true;
+  const bridgeSelector = args.bridgeBlocks ?? ctx.defaults?.bridgeBlocks ?? DEFAULT_BRIDGE_BLOCKS;
+  const inv = inventory(ctx);
+  const availableBridgeCount = inv.filter((s) => s.count > 0 && matchItem(s, bridgeSelector, ctx)).reduce((n, s) => n + s.count, 0);
+  const pickBridgeBlock = (): InvItemStack | undefined =>
+    inventory(ctx).find((s) => s.count > 0 && matchItem(s, bridgeSelector, ctx));
   const withinRange = (p: Vec3): boolean => Math.hypot(p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]) <= range;
   const key = (p: Vec3) => `${p[0]},${p[1]},${p[2]}`;
-  const solidState = (p: Vec3): boolean | undefined => {
+
+  type CellStatus = 'open' | 'water' | 'solid' | 'hazard' | 'fluid_blocked' | 'unknown';
+  const cellStatus = (p: Vec3): { status: CellStatus; spec?: BlockSpec } => {
     const f = ctx.store.blockAt(p);
-    if (isUnknown(f)) return undefined;
-    return ctx.store.solidAt(p);
+    if (isUnknown(f)) return { status: 'unknown' };
+    if (ctx.store.hazards.isHazard(f.value)) return { status: 'hazard', spec: f.value };
+    if (ctx.store.hazards.isFluid(f.value)) {
+      if (!profile.allowWater || !ctx.store.hazards.isWater(f.value)) {
+        return { status: 'fluid_blocked', spec: f.value };
+      }
+      const solid = ctx.store.solidAt(p);
+      if (solid === undefined) return { status: 'unknown', spec: f.value };
+      return { status: solid ? 'solid' : 'water', spec: f.value };
+    }
+    const solid = ctx.store.solidAt(p);
+    if (solid === undefined) return { status: 'unknown', spec: f.value };
+    return { status: solid ? 'solid' : 'open', spec: f.value };
   };
-  const blockedByHazard = (p: Vec3): boolean => {
-    const f = ctx.store.blockAt(p);
-    return !isUnknown(f) && (ctx.store.hazards.isHazard(f.value) || ctx.store.hazards.isFluid(f.value));
+
+  let sawUnknownFrontier = false;
+  let sawNoBridge = false;
+  let firstBlocker: { pos: Vec3; id: string; fluidFlowDir?: string } | undefined;
+  const noteBlocker = (p: Vec3, spec?: BlockSpec): void => {
+    if (firstBlocker || !spec) return;
+    const flow = spec.fluid ? ctx.store.hazards.fluidFlowDir(ctx.store.activeShell ?? { get: () => undefined }, p) : undefined;
+    firstBlocker = { pos: p, id: normalizeId(spec.id), ...(flow ? { fluidFlowDir: flow } : {}) };
   };
-  const canUse = (p: Vec3, standing: boolean): boolean => {
-    if (blockedByHazard(p) || blockedByHazard([p[0], p[1] + 1, p[2]]) || blockedByHazard([p[0], p[1] - 1, p[2]])) return false;
-    if (!standing) return true;
-    const feet = solidState(p);
-    const head = solidState([p[0], p[1] + 1, p[2]]);
-    if (feet === undefined || head === undefined) return false;
-    if (feet && !allowMine) return false;
-    if (head && !allowMine) return false;
-    const floor = solidState([p[0], p[1] - 1, p[2]]);
-    if (floor === undefined) return false;
-    if (!floor && !allowBridge) return false;
-    return true;
+
+  const evaluateMove = (
+    from: Vec3,
+    q: Vec3,
+    dy: number,
+    usedBridges: number,
+  ): { ok: true; bridgeCost: number; stepCost: number } | { ok: false } => {
+    const feet = cellStatus(q);
+    const head = cellStatus([q[0], q[1] + 1, q[2]]);
+    const floorPos: Vec3 = [q[0], q[1] - 1, q[2]];
+    const floor = cellStatus(floorPos);
+    if (feet.status === 'unknown' || head.status === 'unknown' || floor.status === 'unknown') {
+      sawUnknownFrontier = true;
+      return { ok: false };
+    }
+    if (feet.status === 'hazard' || head.status === 'hazard' || floor.status === 'hazard') {
+      noteBlocker(feet.status === 'hazard' ? q : head.status === 'hazard' ? [q[0], q[1] + 1, q[2]] : floorPos,
+        feet.spec ?? head.spec ?? floor.spec);
+      return { ok: false };
+    }
+    if (feet.status === 'fluid_blocked' || head.status === 'fluid_blocked' || floor.status === 'fluid_blocked') {
+      noteBlocker(feet.status === 'fluid_blocked' ? q : head.status === 'fluid_blocked' ? [q[0], q[1] + 1, q[2]] : floorPos,
+        feet.spec ?? head.spec ?? floor.spec);
+      return { ok: false };
+    }
+    const needsMine = feet.status === 'solid' || head.status === 'solid';
+    if (needsMine && !allowMine) {
+      noteBlocker(feet.status === 'solid' ? q : [q[0], q[1] + 1, q[2]], feet.spec ?? head.spec);
+      return { ok: false };
+    }
+    // Water node requires solid support (no swimming over unsupported water).
+    const needsBridge = floor.status === 'open' || floor.status === 'water';
+    if (needsBridge) {
+      if (!allowBridge || floor.status === 'water') {
+        noteBlocker(floorPos, floor.spec);
+        return { ok: false };
+      }
+      if (usedBridges + 1 > availableBridgeCount) {
+        sawNoBridge = true;
+        noteBlocker(floorPos, floor.spec);
+        return { ok: false };
+      }
+    }
+    // Terrain modification steps remain bounded to dy in [-1, 1]; pure walk obeys maxDrop.
+    if ((needsMine || needsBridge) && dy < -1) return { ok: false };
+    if (dy < -1) {
+      for (let dropY = from[1]; dropY >= q[1] + 2; dropY -= 1) {
+        const col = cellStatus([q[0], dropY, q[2]]);
+        if (col.status === 'unknown') {
+          sawUnknownFrontier = true;
+          return { ok: false };
+        }
+        if (col.status === 'solid' || col.status === 'hazard' || col.status === 'fluid_blocked') {
+          return { ok: false };
+        }
+      }
+    }
+    const waterPenalty = feet.status === 'water' || head.status === 'water' ? 1.5 : 0;
+    const stepCost = 1 + (dy !== 0 ? Math.abs(dy) : 0) + (needsMine ? 1 : 0) + (needsBridge ? 1 : 0) + waterPenalty;
+    return { ok: true, bridgeCost: needsBridge ? 1 : 0, stepCost };
   };
+
   const h = (p: Vec3) => Math.abs(p[0] - pos[0]) + Math.abs(p[1] - pos[1]) + Math.abs(p[2] - pos[2]);
-  const open = new Map<string, { p: Vec3; g: number; f: number; parent?: string }>();
-  const nodes = new Map<string, { p: Vec3; g: number; f: number; parent?: string }>();
+  const open = new Map<string, { p: Vec3; g: number; f: number; bridges: number; parent?: string }>();
+  const nodes = new Map<string, { p: Vec3; g: number; f: number; bridges: number; parent?: string }>();
   const closed = new Set<string>();
-  const startNode = { p: startPos, g: 0, f: h(startPos) };
+  const startNode = { p: startPos, g: 0, f: h(startPos), bridges: 0 };
   open.set(key(startPos), startNode);
   nodes.set(key(startPos), startNode);
   let found: string | undefined;
   let visited = 0;
+  let timedOut = false;
   while (open.size > 0 && visited < searchLimit) {
+    if (Date.now() >= deadline) {
+      timedOut = true;
+      break;
+    }
     let bestKey: string | undefined;
-    let best: { p: Vec3; g: number; f: number; parent?: string } | undefined;
+    let best: { p: Vec3; g: number; f: number; bridges: number; parent?: string } | undefined;
     for (const [k, n] of open) if (!best || n.f < best.f) { best = n; bestKey = k; }
     if (!best || bestKey === undefined) break;
     open.delete(bestKey);
@@ -1099,17 +1248,35 @@ export async function goto(
     visited += 1;
     if (withinRange(best.p)) { found = bestKey; break; }
     const dirs: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
-    for (const d of dirs) for (const dy of [0, 1, -1]) {
-      const q: Vec3 = [best.p[0] + d[0], best.p[1] + dy, best.p[2] + d[2]];
-      if (!canUse(q, true)) continue;
-      const k = key(q);
-      if (closed.has(k)) continue;
-      const g = best.g + 1 + (dy === 0 ? 0 : 1);
-      const prev = open.get(k);
-      if (!prev || g < prev.g) { const node = { p: q, g, f: g + h(q), parent: bestKey }; open.set(k, node); nodes.set(k, node); }
+    for (const d of dirs) {
+      for (let dy = 1; dy >= -profile.maxDrop; dy -= 1) {
+        const q: Vec3 = [best.p[0] + d[0], best.p[1] + dy, best.p[2] + d[2]];
+        const k = key(q);
+        if (closed.has(k)) continue;
+        const evalRes = evaluateMove(best.p, q, dy, best.bridges);
+        if (!evalRes.ok) continue;
+        const g = best.g + evalRes.stepCost;
+        const prev = open.get(k);
+        if (!prev || g < prev.g) {
+          const node = { p: q, g, f: g + h(q), bridges: best.bridges + evalRes.bridgeCost, parent: bestKey };
+          open.set(k, node);
+          nodes.set(k, node);
+        }
+      }
     }
   }
-  if (!found) return fail(tool, walked.hud, 'no_path', 'terrain planner exhausted without a path');
+  if (!found) {
+    if (timedOut) {
+      return fail(tool, walked.hud, 'budget_exceeded', `terrain planner thinkTimeoutMs (${search.thinkTimeoutMs}ms) exceeded`);
+    }
+    if (sawUnknownFrontier && !firstBlocker) {
+      return fail(tool, walked.hud, 'insufficient_evidence', 'terrain coverage unknown');
+    }
+    return {
+      ...fail(tool, walked.hud, 'no_path', sawNoBridge ? 'insufficient bridgeBlocks in inventory' : 'terrain planner exhausted without a path'),
+      ...(firstBlocker ? { evidence: [{ claim: 'terrain_blocker', source: 'authoritative' as const, value: firstBlocker }] } : {}),
+    };
+  }
   const path: Vec3[] = [];
   for (let k: string | undefined = found; k; ) {
     const n = nodes.get(k);
@@ -1124,69 +1291,90 @@ export async function goto(
   let cur = startPos;
   for (const next of path.slice(1)) {
     checkActive(ctx);
-    let feetSolid = solidState(next);
-    let headSolid = solidState([next[0], next[1] + 1, next[2]]);
-    let floorSolid = solidState([next[0], next[1] - 1, next[2]]);
-    if (feetSolid === undefined || headSolid === undefined || floorSolid === undefined) {
+    let feet = cellStatus(next);
+    let head = cellStatus([next[0], next[1] + 1, next[2]]);
+    let floor = cellStatus([next[0], next[1] - 1, next[2]]);
+    if (feet.status === 'unknown' || head.status === 'unknown' || floor.status === 'unknown') {
       return fail(tool, hud, 'insufficient_evidence', 'terrain unknown during execution');
     }
-    if (blockedByHazard(next) || blockedByHazard([next[0], next[1] + 1, next[2]]) || blockedByHazard([next[0], next[1] - 1, next[2]])) {
-      return fail(tool, hud, 'blocked_by_obstacle', 'terrain cell is hazardous');
+    if (feet.status === 'hazard' || head.status === 'hazard' || floor.status === 'hazard'
+      || feet.status === 'fluid_blocked' || head.status === 'fluid_blocked' || floor.status === 'fluid_blocked') {
+      return fail(tool, hud, 'blocked_by_obstacle', 'terrain cell is hazardous or disallowed fluid');
     }
-    if (feetSolid === true) {
+    if (feet.status === 'solid') {
       if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: next }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
-      feetSolid = solidState(next);
+      feet = cellStatus(next);
     }
-    if (headSolid === true) {
+    if (head.status === 'solid') {
       if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain head requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] + 1, next[2]] }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
-      headSolid = solidState([next[0], next[1] + 1, next[2]]);
+      head = cellStatus([next[0], next[1] + 1, next[2]]);
     }
-    if (floorSolid === false) {
+    if (floor.status === 'open') {
       if (!allowBridge) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires bridging but allowBridge is false');
-      const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: 'minecraft:cobblestone' }, autoApproach: false });
+      const bridgeStack = pickBridgeBlock();
+      if (!bridgeStack) return fail(tool, hud, 'no_path', 'no matching bridgeBlocks in inventory');
+      const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: bridgeStack.item }, autoApproach: false });
       if (!succeeded(placed)) return placed;
-      floorSolid = solidState([next[0], next[1] - 1, next[2]]);
+      floor = cellStatus([next[0], next[1] - 1, next[2]]);
     }
-    // Re-observe the exact support/head/feet immediately before dispatching walk:
-    // mining or another actor may have changed the floor while this segment ran.
-    const finalFeet = ctx.store.blockAt(next);
-    const finalHead = ctx.store.blockAt([next[0], next[1] + 1, next[2]]);
-    const finalFloor = ctx.store.blockAt([next[0], next[1] - 1, next[2]]);
-    if (isUnknown(finalFeet) || isUnknown(finalHead) || isUnknown(finalFloor)) {
+    // Re-observe support/head/feet immediately before dispatching walk using the same policy.
+    feet = cellStatus(next);
+    head = cellStatus([next[0], next[1] + 1, next[2]]);
+    floor = cellStatus([next[0], next[1] - 1, next[2]]);
+    if (feet.status === 'unknown' || head.status === 'unknown' || floor.status === 'unknown') {
       return fail(tool, hud, 'insufficient_evidence', 'terrain changed to unknown before walk');
     }
-    if (blockedByHazard(next) || blockedByHazard([next[0], next[1] + 1, next[2]]) || blockedByHazard([next[0], next[1] - 1, next[2]])) {
+    if (feet.status === 'hazard' || head.status === 'hazard' || floor.status === 'hazard'
+      || feet.status === 'fluid_blocked' || head.status === 'fluid_blocked' || floor.status === 'fluid_blocked') {
       return fail(tool, hud, 'blocked_by_obstacle', 'terrain became hazardous before walk');
     }
-    if (solidState(next) !== false || solidState([next[0], next[1] + 1, next[2]]) !== false) {
-      return fail(tool, hud, 'blocked_by_obstacle', 'terrain obstruction or unknown remained before walk');
+    if (feet.status === 'solid' || head.status === 'solid') {
+      return fail(tool, hud, 'blocked_by_obstacle', 'terrain obstruction remained before walk');
     }
-    if (solidState([next[0], next[1] - 1, next[2]]) !== true) {
-      return fail(tool, hud, 'blocked_by_obstacle', 'terrain support missing before walk');
+    if (floor.status !== 'solid') {
+      return fail(tool, hud, 'blocked_by_obstacle', 'terrain solid support missing before walk');
     }
-    const step = await ctx.kernel.walk({ kind: 'cell', pos: next }, 0.45);
-    if (!succeeded(step)) return fail(tool, step.hud, step.reason ?? 'no_path', step.reasonDetail ?? 'terrain step failed');
+    const step = await ctx.kernel.walk({ kind: 'cell', pos: next }, 0.45, {
+      profile,
+      maxNodes: search.maxNodes,
+      thinkTimeoutMs: search.thinkTimeoutMs,
+      ...(args.budget ? { budget: args.budget } : {}),
+    });
+    if (!succeeded(step)) {
+      return {
+        ...fail(tool, step.hud, step.reason ?? 'no_path', step.reasonDetail ?? 'terrain step failed'),
+        ...(step.evidence ? { evidence: step.evidence } : {}),
+      };
+    }
     cur = next;
   }
   if (!withinRange(cur)) return fail(tool, hud, 'no_path', 'terrain path did not reach the requested range');
-  return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav', nodes: visited });
+  return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav', nodes: visited, profile });
 }
 
 export async function craft(
   ctx: L2Context,
-  args: { item: string; count?: number; table?: Target; autoPlaceTable?: boolean },
+  args: { item: string; count?: number; table?: Target; autoPlaceTable?: boolean; recipeIndex?: number; preferIngredients?: string[] },
 ): Promise<RawExecutionResult> {
   const tool = 'act.work.craft';
   const hud = ctx.hud();
   const count = Math.max(1, args.count ?? 1);
   const recipes = await ctx.store.recipes(args.item);
   if (isUnknown(recipes)) return fail(tool, hud, 'insufficient_evidence', recipes.reason);
-  const plan = planRecipe(recipes.value, inventory(ctx), args.item, count);
-  if (!plan) return { ...fail(tool, hud, 'precondition_failed', `no recipe for ${args.item}`), failedPhase: 'plan_recipe' };
+  const plan = planRecipe(recipes.value, inventory(ctx), args.item, count, {
+    ...(args.recipeIndex !== undefined ? { recipeIndex: args.recipeIndex } : {}),
+    ...(args.preferIngredients !== undefined ? { preferIngredients: args.preferIngredients } : {}),
+  });
+  if (!plan) {
+    const msg = args.recipeIndex !== undefined
+      ? `invalid or non-matching recipeIndex ${args.recipeIndex} for ${args.item}`
+      : `no recipe for ${args.item}`;
+    return { ...fail(tool, hud, 'precondition_failed', msg), failedPhase: 'plan_recipe' };
+  }
   if (plan.missing.length > 0) return { ...fail(tool, hud, 'precondition_failed', `missing ${plan.missing.map((m) => `${m.need - m.have} ${m.item}`).join(', ')}`), failedPhase: 'plan_recipe' };
 
   let tablePos: Vec3 | undefined;
@@ -1253,10 +1441,24 @@ export async function craft(
     const after = inventory(ctx);
     const gained = itemCount(after, args.item) - beforeCount;
     if (gained < count) {
-      lastResult = { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `gained ${gained}/${count}`, hud, data: { plan: plan.recipe, after } };
+      lastResult = {
+        tool,
+        effectStatus: 'ambiguous',
+        controlStatus: 'completed',
+        reason: 'effect_not_observed',
+        reasonDetail: `gained ${gained}/${count}`,
+        hud,
+        data: { recipeIndex: plan.recipeIndex, ...(plan.recipeId ? { recipeId: plan.recipeId } : {}), plan: plan.recipe, after },
+      };
       return lastResult;
     }
-    lastResult = ok(tool, hud, { item: args.item, gained, plan: plan.recipe });
+    lastResult = ok(tool, hud, {
+      item: args.item,
+      gained,
+      recipeIndex: plan.recipeIndex,
+      ...(plan.recipeId ? { recipeId: plan.recipeId } : {}),
+      plan: plan.recipe,
+    });
     return lastResult;
   } catch (e) {
     const aborted = abortedFailure(ctx);
@@ -1305,7 +1507,13 @@ function craftSlot(plan: { recipe: { width?: number }; requiresTable?: boolean }
 
 export async function smeltLoad(
   ctx: L2Context,
-  args: { target: Target; input?: { item: string; count?: number }; fuel?: { item: string; count?: number }; watchId?: string; mode?: 'add' | 'ensure_at_least' },
+  args: {
+    target: Target;
+    input?: { item: string; count?: number };
+    fuel?: { item: string; count?: number };
+    watch?: false | { id?: string; policy?: 'notify' | 'preempt' };
+    mode?: 'add' | 'ensure_at_least';
+  },
 ): Promise<RawExecutionResult> {
   const tool = 'act.work.smelt_load';
   const hud = ctx.hud();
@@ -1326,6 +1534,7 @@ export async function smeltLoad(
   if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'furnace window id missing');
   let loadedInput = args.input?.count ?? 0;
   let observedInput: { item: string; count: number } | undefined;
+  let observedFuel: { item: string; count: number } | undefined;
   let cleanupOk = true;
   try {
     const state = windowState(ctx)!;
@@ -1371,6 +1580,7 @@ export async function smeltLoad(
     loadedInput = inNow?.count ?? loadedInput;
     if (inNow) observedInput = { item: inNow.item, count: inNow.count };
     const fuelNow = after.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
+    if (fuelNow) observedFuel = { item: fuelNow.item, count: fuelNow.count };
     if (args.input && (!inNow || !sameItem(inNow, args.input.item) || inNow.count < targetInput)) {
       return fail(tool, hud, 'effect_not_observed', 'input slot did not reach requested count');
     }
@@ -1385,23 +1595,65 @@ export async function smeltLoad(
     cleanupOk = await closeWindowCleanup(ctx, openedWindowId);
   }
   if (!cleanupOk) return fail(tool, hud, 'effect_not_observed', 'furnace window close was not confirmed');
-  const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
-  let cookingTicks = furnace.ticks;
+
+  const loadedSummary = {
+    furnace: furnace.id,
+    recipeKind: furnace.recipeKind,
+    loadedInput,
+    ...(observedInput ? { input: observedInput } : {}),
+    ...(observedFuel ? { fuel: observedFuel } : {}),
+  };
+
+  const sessionWatch = ctx.defaults?.smeltWatch;
+  if (args.watch === false || (args.watch === undefined && sessionWatch === false)) {
+    return ok(tool, hud, { ...loadedSummary, watchRegistered: false });
+  }
+
+  const watchId = args.watch?.id ?? `smelt:${pos.join(',')}:${Date.now()}`;
+  const policy = args.watch?.policy ?? (sessionWatch ? sessionWatch.policy : 'notify');
   const recipeItem = observedInput?.item ?? args.input?.item;
+  let cookingTicks: number | undefined;
   if (recipeItem) {
     const rec = await ctx.kernel.recipes(recipeItem, { includeSmelting: true, byIngredient: true });
-    const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
-    cookingTicks = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks ?? furnace.ticks;
+    if (succeeded(rec)) {
+      const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
+      const found = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks;
+      if (typeof found === 'number' && Number.isFinite(found) && found > 0) {
+        cookingTicks = found;
+      }
+    }
+  }
+  if (cookingTicks === undefined) {
+    return {
+      tool,
+      effectStatus: 'ambiguous',
+      controlStatus: 'completed',
+      reason: 'insufficient_evidence',
+      reasonDetail: 'authoritative cookingTicks unavailable; watch not registered',
+      hud,
+      data: { ...loadedSummary, watchRegistered: false },
+    };
   }
   const ticks = Math.max(1, Math.max(1, loadedInput) * cookingTicks);
-  ctx.kernel.addWatch(watchId, {
+  const watchRes = ctx.kernel.addWatch(watchId, {
     kind: 'any_of',
     branches: [
       { kind: 'timer', afterTicks: ticks },
       { kind: 'predicate', predicate: { query: { kind: 'match_block', pos: { array: [pos[0], pos[1], pos[2]] }, expect: { object: { id: furnace.id, props: { object: { lit: 'false' } } } } } } },
     ],
-  }, 'notify');
-  return ok(tool, hud, { watchId, expectedTicks: ticks, furnace: furnace.id, recipeKind: furnace.recipeKind });
+  }, policy);
+  if (!succeeded(watchRes)) {
+    return {
+      tool,
+      effectStatus: 'ambiguous',
+      controlStatus: 'completed',
+      reason: watchRes.reason ?? 'precondition_failed',
+      reasonDetail: watchRes.reasonDetail ?? 'failed to register furnace watch',
+      hud,
+      data: { ...loadedSummary, watchRegistered: false },
+    };
+  }
+  return ok(tool, hud, { ...loadedSummary, watchId, policy, expectedTicks: ticks, cookingTicks, watchRegistered: true });
 }
 
 export async function smeltTake(
@@ -1603,6 +1855,9 @@ export async function stripLog(
     const approached = await approach(ctx, tool, hud, pos, 3.5, 4.5, args.allowModifyApproach === true);
     if (approached) return approached;
   }
+  if (itemTagEntries(ctx, 'minecraft:axes').length === 0) {
+    return fail(tool, hud, 'insufficient_evidence', 'minecraft:axes tag not available');
+  }
   const equipped = await equip(ctx, { item: { kind: 'tag', tag: 'minecraft:axes' } });
   if (!succeeded(equipped)) return equipped;
   const ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
@@ -1696,34 +1951,168 @@ export async function farmTill(ctx: L2Context, args: { target: Target }): Promis
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
-  const equipped = await equip(ctx, { item: { kind: 'any_of', ids: ['minecraft:wooden_hoe', 'minecraft:stone_hoe', 'minecraft:iron_hoe', 'minecraft:diamond_hoe', 'minecraft:netherite_hoe'] } });
+  if (itemTagEntries(ctx, 'minecraft:hoes').length === 0) {
+    return fail(tool, hud, 'insufficient_evidence', 'minecraft:hoes tag not available');
+  }
+  const equipped = await equip(ctx, { item: { kind: 'tag', tag: 'minecraft:hoes' } });
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'till rejected');
-  const after = ctx.store.blockAt(pos);
-  if (isUnknown(after)) return fail(tool, hud, 'insufficient_evidence', after.reason);
-  if (!normalizeId(after.value.id).endsWith('farmland')) return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'not farmland', hud };
+  const tilled = await waitBlock(ctx, pos, (spec) => normalizeId(spec.id).endsWith('farmland'), 1500);
+  if (!tilled) {
+    const after = ctx.store.blockAt(pos);
+    if (isUnknown(after)) return fail(tool, hud, 'insufficient_evidence', after.reason);
+    return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'not farmland', hud };
+  }
   return ok(tool, hud, { resolvedPos: pos });
 }
 
-export async function farmPlant(ctx: L2Context, args: { target: Target; seed: string }): Promise<RawExecutionResult> {
+export async function farmPlant(
+  ctx: L2Context,
+  args: { target: Target; seed: string; face?: Face; expectBlock?: BlockSpec },
+): Promise<RawExecutionResult> {
   const tool = 'act.farm.plant';
   const hud = ctx.hud();
-  const pos = resolveTarget(ctx.store, args.target);
-  if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
-  const approached = await approach(ctx, tool, hud, pos);
+  const supportPos = resolveTarget(ctx.store, args.target);
+  if (!supportPos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const face: Face = args.face ?? 'up';
+  const deltaFace = FACE_DELTA[face];
+  const cropPos: Vec3 = [supportPos[0] + deltaFace[0], supportPos[1] + deltaFace[1], supportPos[2] + deltaFace[2]];
+  const supportBefore = ctx.store.blockAt(supportPos);
+  if (isUnknown(supportBefore)) return fail(tool, hud, 'insufficient_evidence', supportBefore.reason);
+  if (AIR.has(normalizeId(supportBefore.value.id)) || ctx.store.hazards.isFluid(supportBefore.value)) {
+    return fail(tool, hud, 'precondition_failed', 'plant support cell is not solid');
+  }
+  const cropBefore = ctx.store.blockAt(cropPos);
+  if (isUnknown(cropBefore)) return fail(tool, hud, 'insufficient_evidence', cropBefore.reason);
+  if (!AIR.has(normalizeId(cropBefore.value.id))) {
+    return fail(tool, hud, 'precondition_failed', 'crop target cell is not air');
+  }
+  const selfBefore = ctx.store.self?.value;
+  if (!selfBefore) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
+  const gameMode = selfBefore.gameMode;
+  if (gameMode !== 'survival' && gameMode !== 'creative') {
+    return fail(tool, hud, 'insufficient_evidence', `cannot verify planting in gameMode ${String(gameMode)}`);
+  }
+
+  const approached = await approach(ctx, tool, hud, supportPos);
   if (approached) return approached;
   const equipped = await equip(ctx, { item: args.seed });
   if (!succeeded(equipped)) return equipped;
-  const used = await ctx.kernel.useBlock(pos, 'up');
-  if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'plant rejected');
-  const cropPos: Vec3 = [pos[0], pos[1] + 1, pos[2]];
-  const after = await waitBlock(ctx, cropPos, (spec) => {
-    const id = normalizeId(spec.id);
-    return id.includes('wheat') || id.includes('carrot') || id.includes('potato') || id.includes('beetroot') || id.includes('melon_stem') || id.includes('pumpkin_stem');
-  }, 1500);
-  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'crop not observed above target', hud };
-  return ok(tool, hud, { resolvedPos: pos, cropPos, crop: after.id });
+
+  const cropRecheck = ctx.store.blockAt(cropPos);
+  if (isUnknown(cropRecheck)) return fail(tool, hud, 'insufficient_evidence', cropRecheck.reason);
+  if (!AIR.has(normalizeId(cropRecheck.value.id))) {
+    return fail(tool, hud, 'precondition_failed', 'crop target cell ceased to be air');
+  }
+  const selfNow = ctx.store.self?.value;
+  if (!selfNow || (selfNow.gameMode !== 'survival' && selfNow.gameMode !== 'creative')) {
+    return fail(tool, hud, 'insufficient_evidence', `cannot verify planting in gameMode ${String(selfNow?.gameMode)}`);
+  }
+  if (!ctx.selfName) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: 'self actor is not configured', hud };
+  }
+  if (!ctx.diff) {
+    return fail(tool, hud, 'insufficient_evidence', 'completion diff is unavailable');
+  }
+
+  const checkpoint = ctx.diff.checkpoint();
+  const used = await ctx.kernel.useBlock(supportPos, face);
+  if (!succeeded(used)) return fail(tool, used.hud ?? hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'plant rejected');
+
+  const deadline = Date.now() + 1500;
+  const normalizedSeed = normalizeId(args.seed);
+  while (Date.now() < deadline) {
+    if (ctx.signal.aborted) {
+      const aborted = abortedFailure(ctx);
+      return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'plant cancelled'), controlStatus: 'interrupted' };
+    }
+    const delta = ctx.diff.diff(checkpoint);
+    if (delta.incomplete || delta.blocks.truncated) {
+      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'plant confirmation has an evidence gap', hud, delta };
+    }
+    const current = ctx.store.blockAt(cropPos);
+    const change = delta.blocks.changes.find((entry) => samePos(entry.pos, cropPos));
+    if (change) {
+      if (!AIR.has(normalizeId(change.before.id)) || AIR.has(normalizeId(change.after.id)) || change.actor !== ctx.selfName) {
+        return {
+          tool,
+          effectStatus: 'ambiguous',
+          controlStatus: 'completed',
+          reason: 'attribution_uncertain',
+          reasonDetail: `crop event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`,
+          hud,
+          delta,
+        };
+      }
+      if (isUnknown(current)) {
+        return fail(tool, hud, 'insufficient_evidence', current.reason);
+      }
+      if (stableSpecKey(current.value) !== stableSpecKey(change.after)) {
+        return {
+          tool,
+          effectStatus: 'ambiguous',
+          controlStatus: 'completed',
+          reason: 'attribution_uncertain',
+          reasonDetail: 'crop state diverged from checkpoint event',
+          hud,
+          delta,
+        };
+      }
+      if (args.expectBlock && (!matchBlockSpec(current.value, args.expectBlock) || !matchBlockSpec(change.after, args.expectBlock))) {
+        return {
+          tool,
+          effectStatus: 'fail',
+          controlStatus: 'completed',
+          reason: 'effect_not_observed',
+          reasonDetail: `planted block ${current.value.id} did not match ${args.expectBlock.id}`,
+          hud,
+          delta,
+          data: { resolvedPos: supportPos, cropPos, actual: current.value },
+        };
+      }
+      if (selfNow.gameMode === 'survival') {
+        const netSeedDelta = Object.entries(delta.inventory.netCounts)
+          .filter(([k]) => normalizeId(k) === normalizedSeed)
+          .reduce((sum, [, v]) => sum + v, 0);
+        if (netSeedDelta <= -1) {
+          return ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'survival' }, delta);
+        }
+      } else {
+        return ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'creative' }, delta);
+      }
+    } else if (!isUnknown(current) && !AIR.has(normalizeId(current.value.id))) {
+      // Observed a non-air block at cropPos without any checkpoint event: cannot attribute.
+      return {
+        tool,
+        effectStatus: 'ambiguous',
+        controlStatus: 'completed',
+        reason: 'attribution_uncertain',
+        reasonDetail: 'crop cell became non-air without a self-attributed checkpoint event',
+        hud,
+        delta,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  const finalDelta = ctx.diff.diff(checkpoint);
+  if (finalDelta.incomplete || finalDelta.blocks.truncated) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'plant confirmation has an evidence gap', hud, delta: finalDelta };
+  }
+  const finalChange = finalDelta.blocks.changes.find((entry) => samePos(entry.pos, cropPos));
+  if (finalChange && finalChange.actor === ctx.selfName && selfNow.gameMode === 'survival') {
+    return {
+      tool,
+      effectStatus: 'ambiguous',
+      controlStatus: 'completed',
+      reason: 'effect_not_observed',
+      reasonDetail: 'seed consumption was not confirmed in survival mode',
+      hud,
+      delta: finalDelta,
+    };
+  }
+  return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'crop not observed after planting', hud, delta: finalDelta };
 }
 
 export async function farmHarvest(ctx: L2Context, args: { target: Target }): Promise<RawExecutionResult> {

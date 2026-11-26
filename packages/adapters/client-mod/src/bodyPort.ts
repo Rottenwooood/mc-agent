@@ -15,6 +15,7 @@ import type {
   Receipt,
   Vec3,
 } from '@mc-agent/schema';
+import { resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
 export interface ClientModBodyOptions {
   host?: string;
@@ -71,12 +72,23 @@ export class ClientModBodyAdapter implements BodyPort {
   readonly motion: BodyPort['motion'] = {
     aim: (target) => this.call('motion.aim', { target }),
     steer: (controls, maxTicks, opts) => this.call('motion.steer', { controls, maxTicks }, opts),
-    walk: (pos, opts) => this.call('motion.walk', {
-      pos,
-      ...(opts.range !== undefined ? { range: opts.range } : {}),
-      ...(opts.maxNodes !== undefined ? { maxNodes: opts.maxNodes } : {}),
-      ...(opts.thinkTimeoutMs !== undefined ? { thinkTimeoutMs: opts.thinkTimeoutMs } : {}),
-    }, opts),
+    walk: (pos, opts) => {
+      let profile;
+      let search;
+      try {
+        profile = resolveWalkProfile(opts.profile);
+        search = resolveWalkSearch(opts);
+      } catch (e) {
+        return Promise.resolve(error(String((e as Error)?.message ?? e)));
+      }
+      return this.call('motion.walk', {
+        pos,
+        range: opts.range,
+        maxNodes: search.maxNodes,
+        thinkTimeoutMs: search.thinkTimeoutMs,
+        profile,
+      }, opts);
+    },
     track: (entityId, maxTicks, opts) => this.call('motion.track', { entityId, maxTicks }, opts),
     stop: async () => {
       // One physical stop per connection is shared by abort, timeout and the formal stop.

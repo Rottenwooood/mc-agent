@@ -1,12 +1,15 @@
 // Instance-local kernel assembly (spec §1.1-7, §9.3). No module-level mutable state.
 
 import type {
+  ActionBudget,
   BodyPort,
   FlowBudget,
   ObservationVersion,
   ProjectionConfig,
   ReflexExecutor,
   SurvivalRuleConfig,
+  TagSelector,
+  WalkProfile,
 } from '@mc-agent/schema';
 import { ObservationProjector, StateDiffEngine, type WorldStore } from '@mc-agent/world/v2';
 import { AlertMailbox } from './alerts.js';

@@ -1,17 +1,17 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
-import type { ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
-import { deltaHasChange } from '@mc-agent/schema';
+import type { ActionBudget, ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
+import { deltaHasChange, resolveActionBudget } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
-import { LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
+import { ActionBudgetExceededError, ActionBudgetInvalidError, LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
-import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
+import type { L2Context, L2Defaults, RawExecutionResult, StdlibKernel } from './types.js';
 import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog } from './actions.js';
 
 export { formatReport, GlassBoxRunner, executeL2 } from './runner.js';
 export { stripLog } from './actions.js';
 export { PhaseFailure } from './types.js';
-export type { L2ActionOptions, L2Context, PhaseResult, RawExecutionResult, StdlibKernel } from './types.js';
+export type { L2ActionOptions, L2Context, L2Defaults, PhaseResult, RawExecutionResult, StdlibKernel } from './types.js';
 
 export type L2Handler = (ctx: L2Context, args: Record<string, unknown>) => Promise<RawExecutionResult>;
 
@@ -39,14 +39,17 @@ export const L2_ACTIONS = Object.freeze(Object.keys(HANDLERS));
 
 export class StdlibActions {
   private readonly diff: StateDiffEngine;
+  private readonly defaults: L2Defaults | undefined;
 
   constructor(
     private readonly kernel: StdlibKernel,
     private readonly store: WorldStore,
     private readonly lease?: BodyLease,
     private readonly selfName?: string,
+    defaults?: L2Defaults,
   ) {
     this.diff = new StateDiffEngine(store);
+    this.defaults = defaults ?? kernel.defaults;
   }
 
   has(name: string): boolean {
@@ -71,6 +74,22 @@ export class StdlibActions {
       };
     }
     const mode = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
+    const explicitBudget = args.budget as ActionBudget | undefined;
+    let resolvedBudget: { startTick: number; maxTicks: number; stallTicks: number } | undefined;
+    try {
+      const eff = resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);
+      resolvedBudget = { startTick: this.store.serverTick ?? 0, maxTicks: eff.maxTicks, stallTicks: eff.stallTicks };
+    } catch (e) {
+      return {
+        tool: name,
+        effectStatus: 'unobservable',
+        controlStatus: 'blocked',
+        reason: 'precondition_failed',
+        reasonDetail: String((e as Error)?.message ?? e),
+        reportMode: mode,
+        hud: await this.fallbackHud(),
+      };
+    }
     const run = async (signal: AbortSignal): Promise<CompoundActionResult> => {
       const hud = await this.hud();
       const checkpoint = this.checkpoint();
@@ -90,16 +109,49 @@ export class StdlibActions {
         },
       });
       runner = new GlassBoxRunner(wrapped, this.store, signal, hud, this.selfName, this.diff);
-      return executeL2(name, mode, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
+      return executeL2(name, mode, runner, (ctx) => handler({
+        ...ctx,
+        lease: this.lease,
+        ...(this.defaults !== undefined ? { defaults: this.defaults } : {}),
+        ...(resolvedBudget !== undefined ? { budget: resolvedBudget } : {}),
+      }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
-    if (this.lease) {
+    const execute = (): Promise<CompoundActionResult> => {
+      if (this.lease) {
+        return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal)).catch((e) => this.leaseFailure(name, e, mode));
+      }
+      return run(opts.signal ?? new AbortController().signal);
+    };
+    if (this.kernel.withBudgetScope) {
       try {
-        return await this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
+        return await this.kernel.withBudgetScope(explicitBudget, execute);
       } catch (e) {
-        return this.leaseFailure(name, e, mode);
+        if (e instanceof ActionBudgetInvalidError) {
+          return {
+            tool: name,
+            effectStatus: 'unobservable',
+            controlStatus: 'blocked',
+            reason: 'precondition_failed',
+            reasonDetail: e.message,
+            reportMode: mode,
+            hud: await this.fallbackHud(),
+          };
+        }
+        if (e instanceof ActionBudgetExceededError) {
+          return {
+            tool: name,
+            effectStatus: 'unobservable',
+            controlStatus: 'interrupted',
+            reason: 'budget_exceeded',
+            reasonDetail: e.message,
+            reportMode: mode,
+            hud: await this.fallbackHud(),
+          };
+        }
+        throw e;
       }
     }
-    return run(opts.signal ?? new AbortController().signal);
+    return execute();
   }
 
   private async leaseFailure(

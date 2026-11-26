@@ -283,6 +283,8 @@ export class ObservationProjector {
       (pos) => this._hazardAdjacent(pos),
       focus,
       visible,
+      undefined,
+      (pos) => this.store.peekToolCapability(pos),
     );
   }
 
@@ -425,7 +427,11 @@ function objectLine(obj: WorldObject): string {
     `d=${obj.edgeDist}`,
     `touch=${obj.touchable ? 'y' : 'n'}`,
     `los=${obj.losHint}`,
-    obj.needTool ? `tool=${obj.needTool}${obj.haveTool ? '(have)' : '(missing)'}` : 'tool=none',
+    obj.needTool === undefined
+      ? 'tool=unknown'
+      : obj.needTool
+        ? `tool=required(${obj.haveTool === undefined ? 'unknown' : obj.haveTool ? 'have' : 'missing'})`
+        : 'tool=none',
     obj.hazardsAdjacent ? 'hazard≈' : 'hazard=none',
     obj.stateSummary ? `state=${obj.stateSummary}` : '',
   ]

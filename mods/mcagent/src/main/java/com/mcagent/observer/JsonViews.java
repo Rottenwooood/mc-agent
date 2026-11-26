@@ -8,6 +8,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
@@ -85,12 +86,19 @@ public final class JsonViews {
         FluidState fs = state.getFluidState();
         if (!fs.isEmpty()) {
             JsonObject f = new JsonObject();
+            f.addProperty("kind", fluidKind(fs));
             f.addProperty("amount", fs.getAmount());
             f.addProperty("falling", fs.getAmount() == 8 && !fs.isSource());
             f.addProperty("source", fs.isSource());
             o.add("fluid", f);
         }
         return o;
+    }
+
+    private static String fluidKind(FluidState fs) {
+        if (fs.is(FluidTags.WATER)) return "water";
+        if (fs.is(FluidTags.LAVA)) return "lava";
+        return "other";
     }
 
     private static <T extends Comparable<T>> String valueName(BlockState state, Property<T> p) {

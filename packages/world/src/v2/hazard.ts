@@ -19,6 +19,9 @@ const EXPLICIT_HAZARDS = new Set([
   'minecraft:sweet_berry_bush',
 ]);
 
+const EXPLICIT_LAVA = new Set(['minecraft:lava', 'minecraft:flowing_lava']);
+const EXPLICIT_WATER = new Set(['minecraft:water', 'minecraft:flowing_water']);
+
 const HORIZONTAL: ReadonlyArray<{ dir: Direction; delta: Vec3 }> = [
   { dir: 'north', delta: [0, 0, -1] },
   { dir: 'south', delta: [0, 0, 1] },
@@ -52,8 +55,14 @@ export class HazardRegistry {
     return spec.fluid !== undefined;
   }
 
+  isWater(spec: BlockSpec): boolean {
+    if (spec.fluid?.kind !== undefined) return spec.fluid.kind === 'water';
+    return EXPLICIT_WATER.has(normalizeId(spec.id));
+  }
+
   isLava(spec: BlockSpec): boolean {
-    return normalizeId(spec.id).includes('lava');
+    if (spec.fluid?.kind !== undefined) return spec.fluid.kind === 'lava';
+    return EXPLICIT_LAVA.has(normalizeId(spec.id));
   }
 
   isFire(spec: BlockSpec): boolean {
@@ -73,9 +82,9 @@ export class HazardRegistry {
   }
 
   isHazard(spec: BlockSpec): boolean {
+    if (spec.fluid?.kind === 'lava') return true;
     const id = normalizeId(spec.id);
     if (EXPLICIT_HAZARDS.has(id)) return true;
-    if (spec.fluid && id.endsWith('lava')) return true;
     if (!this.tags) return false;
     if (this.witherImmune.has(id)) return false;
     for (const tag of HAZARD_TAGS) {

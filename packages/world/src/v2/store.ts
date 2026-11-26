@@ -18,17 +18,20 @@ import type {
   SelfState,
   StreamFrame,
   TagTable,
+  ToolCapabilityFact,
+  ToolCapabilityTargetResult,
   Vec3,
   WindowState,
   WorldPort,
   WorldSnapshot,
 } from '@mc-agent/schema';
-import { isUnknown, unknown } from '@mc-agent/schema';
+import { isUnknown, matchBlockSpec, unknown } from '@mc-agent/schema';
 import type { EventBus } from './eventBus.js';
 import { DiscoveryGraph } from './discovery.js';
 import { HazardRegistry } from './hazard.js';
 import { SurfaceShell, computeFaces } from './surfaceShell.js';
 import { resolveObjectHandle, type ResolvedObject } from './objects.js';
+import { ToolCapabilityCache, stableInventoryKey, stableSpecKey } from './toolCapability.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
 import { expandBox, inBox, isAirSpec, key } from './util.js';
 
@@ -86,6 +89,7 @@ export class WorldStore implements ShellSource {
   readonly shells = new Map<string, SurfaceShell>();
   readonly discoveries = new Map<string, DiscoveryGraph>();
   readonly hazards = new HazardRegistry();
+  readonly toolCapabilities = new ToolCapabilityCache();
 
   private tick = 0;
   private seq = 0;
@@ -134,6 +138,7 @@ export class WorldStore implements ShellSource {
         this.taskToken += 1;
         this.raycastRevision += 1;
         this.invalidateCrosshair();
+        this.toolCapabilities.clear();
         if (sameEpoch) this.buffer ??= [];
         else this.buffer = [];
         if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
@@ -377,6 +382,7 @@ export class WorldStore implements ShellSource {
     this.removed.clear();
     this.raycastRevision += 1;
     this.invalidateCrosshair();
+    this.toolCapabilities.clear();
     for (const entity of snap.entities ?? []) this.entityMap.set(entity.id, entity);
   }
 
@@ -398,6 +404,9 @@ export class WorldStore implements ShellSource {
         if (previous && !sameView(selfView(previous), selfView(frame.self))) {
           this.raycastRevision += 1;
           this.invalidateCrosshair();
+        }
+        if (previous && previous.dimension !== frame.self.dimension) {
+          this.toolCapabilities.clear();
         }
         this.tick = Math.max(this.tick, frame.tick);
         this.lastObservationWall = Date.now();
@@ -422,6 +431,7 @@ export class WorldStore implements ShellSource {
           else this.inventoryMap.set(diff.invSlot, { ...diff.after });
         }
         this.inventoryFact = this.buildInventoryFact(frame.tick, FACT_COVERAGE);
+        this.toolCapabilities.invalidateInventory();
         return;
       }
       case 'window_changed': {
@@ -482,6 +492,7 @@ export class WorldStore implements ShellSource {
     }
     this.raycastRevision += 1;
     this.invalidateCrosshair();
+    this.toolCapabilities.invalidatePos(frame.dimension, frame.pos);
     if (patchShell) this.shells.get(frame.dimension)?.patch(frame.pos);
   }
 
@@ -631,6 +642,143 @@ export class WorldStore implements ShellSource {
 
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>> {
     return this.port.recipes(item, opts);
+  }
+
+  /** Cache-only synchronous lookup for Expr, HUD, and object projection (zero HTTP). */
+  peekToolCapability(pos: Vec3): ToolCapabilityTargetResult | undefined {
+    if (!this.isFresh()) return undefined;
+    const self = this.selfFact?.value;
+    const inv = this.inventoryFact?.value;
+    if (!self || !inv) return undefined;
+    const current = this.blockAt(pos);
+    if (isUnknown(current)) return undefined;
+    const entry = this.toolCapabilities.get(this.epoch, self.dimension, pos, current.value, stableInventoryKey(inv));
+    if (!entry) return undefined;
+    return {
+      pos: entry.pos,
+      spec: entry.spec,
+      requiresCorrectToolForDrops: entry.requiresCorrectToolForDrops,
+      tools: entry.tools.map((t) => ({ ...t })),
+    };
+  }
+
+  /**
+   * Authoritative batch tool capability query bound to epoch, dimension, BlockSpec, and inventory.
+   * Reuses valid cached entries and batches remaining targets; fails closed with Unknown on any mismatch.
+   */
+  async toolCapability(
+    targets: ReadonlyArray<Vec3 | { pos: Vec3; expected?: BlockSpec }>,
+  ): Promise<MaybeFact<ToolCapabilityFact>> {
+    if (!this.isFresh()) return unknown('observation stale');
+    const self = this.selfFact?.value;
+    const invFact = this.inventoryFact;
+    if (!self || !invFact) return unknown('self or inventory not observed');
+    if (targets.length === 0) return unknown('empty targets');
+
+    const dimension = self.dimension;
+    const epoch = this.epoch;
+    const inv = invFact.value;
+    const invSig = stableInventoryKey(inv);
+
+    const unique: Array<{ keyStr: string; pos: Vec3; expected: BlockSpec }> = [];
+    const seen = new Set<string>();
+    const requestedKeys: string[] = [];
+
+    for (const item of targets) {
+      const pos: Vec3 = 'pos' in item ? item.pos : item;
+      const expected = 'pos' in item ? item.expected : undefined;
+      const observed = this.blockAt(pos);
+      if (isUnknown(observed)) return unknown(observed.reason);
+      if (expected && !matchBlockSpec(observed.value, expected)) {
+        return unknown('expected block state mismatch before tool_eval');
+      }
+      const k = key(pos);
+      requestedKeys.push(k);
+      if (!seen.has(k)) {
+        seen.add(k);
+        unique.push({ keyStr: k, pos, expected: observed.value });
+      }
+    }
+
+    const byKey = new Map<string, ToolCapabilityTargetResult>();
+    const misses: Array<{ keyStr: string; pos: Vec3; expected: BlockSpec }> = [];
+    for (const u of unique) {
+      const cached = this.toolCapabilities.get(epoch, dimension, u.pos, u.expected, invSig);
+      if (cached) {
+        byKey.set(u.keyStr, {
+          pos: cached.pos,
+          spec: cached.spec,
+          requiresCorrectToolForDrops: cached.requiresCorrectToolForDrops,
+          tools: cached.tools.map((t) => ({ ...t })),
+        });
+      } else {
+        misses.push(u);
+      }
+    }
+
+    const BATCH_LIMIT = 64;
+    for (let i = 0; i < misses.length; i += BATCH_LIMIT) {
+      const batch = misses.slice(i, i + BATCH_LIMIT);
+      const res = await this.port.toolEval({
+        dimension,
+        targets: batch.map((b) => ({ pos: b.pos, expected: b.expected })),
+      });
+      if (isUnknown(res)) return res;
+      if (this.stopped || !this.isFresh()) return unknown('observation became stale during tool_eval');
+      const nowSelf = this.selfFact?.value;
+      const nowInv = this.inventoryFact?.value;
+      if (!nowSelf || !nowInv) return unknown('self or inventory lost during tool_eval');
+      if (nowSelf.dimension !== dimension || res.value.dimension !== dimension) {
+        return unknown('dimension changed during tool_eval');
+      }
+      if (this.epoch !== 0 && res.value.cursor.epoch !== this.epoch) {
+        return unknown('epoch changed during tool_eval');
+      }
+      if (stableInventoryKey(res.value.inventory) !== stableInventoryKey(nowInv)) {
+        return unknown('inventory changed during tool_eval');
+      }
+      const nowInvSig = stableInventoryKey(nowInv);
+      for (const evaluated of res.value.targets) {
+        const nowBlock = this.blockAt(evaluated.pos);
+        if (isUnknown(nowBlock)) return unknown('target became unknown during tool_eval');
+        if (stableSpecKey(nowBlock.value) !== stableSpecKey(evaluated.spec)) {
+          return unknown('target block changed during tool_eval');
+        }
+        const k = key(evaluated.pos);
+        this.toolCapabilities.set({
+          epoch: this.epoch,
+          dimension,
+          pos: evaluated.pos,
+          blockSig: stableSpecKey(evaluated.spec),
+          invSig: nowInvSig,
+          spec: evaluated.spec,
+          requiresCorrectToolForDrops: evaluated.requiresCorrectToolForDrops,
+          tools: evaluated.tools.map((t) => ({ ...t })),
+        });
+        byKey.set(k, evaluated);
+      }
+    }
+
+    const resultTargets: ToolCapabilityTargetResult[] = [];
+    for (const k of requestedKeys) {
+      const entry = byKey.get(k);
+      if (!entry) return unknown('missing tool capability result');
+      resultTargets.push(entry);
+    }
+
+    return {
+      value: {
+        cursor: { epoch: this.epoch, seq: this.seq },
+        dimension,
+        serverTick: this.tick,
+        inventory: [...(this.inventoryFact?.value ?? inv)],
+        targets: resultTargets,
+        caveat: 'base_destroy_speed_only',
+      },
+      source: 'authoritative',
+      observedTick: this.tick,
+      coverage: FACT_COVERAGE,
+    };
   }
 
   // ---- reads used by the projector/diff ----

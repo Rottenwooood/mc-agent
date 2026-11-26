@@ -71,8 +71,8 @@ export interface ObjectAffordance {
   bbox: [Vec3, Vec3];
   touchable: boolean;
   losHint: LosHint;
-  needTool: string | null;
-  haveTool: boolean;
+  needTool: boolean | undefined;
+  haveTool: boolean | undefined;
   stateSummary?: string;
   hazardsAdjacent: boolean;
 }

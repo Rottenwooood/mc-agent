@@ -47,19 +47,59 @@ const worldDelta = (pos: Vec3, before: string, after: string): WorldDelta => ({
 
 class FakeStore {
   serverTick = 100;
-  self = { value: { feetCell: [0, 64, 0] as Vec3, pos: [0.5, 64, 0.5] as Vec3, mainHand: null, offHand: null } };
+  streamEpoch = 1;
+  eventSeq = 1;
+  entities = new Map<number, import('@mc-agent/schema').EntityFact>();
+  self = { value: { feetCell: [0, 64, 0] as Vec3, pos: [0.5, 64, 0.5] as Vec3, mainHand: null as ItemStackData | null, offHand: null as ItemStackData | null, gameMode: 'survival' as 'survival' | 'creative' | 'adventure' | 'spectator', dimension: 'minecraft:overworld' } };
   inventory: { value: InvItemStack[] };
   window: { value: WindowState };
-  tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'] } } };
-  hazards = { isHazard: () => false, isFluid: (b: BlockSpec) => !!b.fluid };
+  tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'], 'minecraft:hoes': ['minecraft:wooden_hoe', 'minecraft:stone_hoe', 'minecraft:iron_hoe', 'minecraft:diamond_hoe', 'minecraft:netherite_hoe'], 'minecraft:axes': ['minecraft:wooden_axe', 'minecraft:stone_axe', 'minecraft:iron_axe', 'minecraft:diamond_axe', 'minecraft:netherite_axe'] } } };
+  hazards = { isHazard: (b: BlockSpec) => b.fluid?.kind === 'lava' || b.id.includes('lava'), isFluid: (b: BlockSpec) => !!b.fluid, isWater: (b: BlockSpec) => b.fluid?.kind === 'water' || b.id.includes('water'), fluidFlowDir: () => undefined };
   blocks = new Map<string, BlockSpec>();
+  blockChanges: Array<{ seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor?: string }> = [];
   private readonly tickListeners = new Set<(frame: { tick: number }) => void>();
   readonly eventBus = {
     on: (_kind: string, cb: (frame: { tick: number }) => void) => { this.tickListeners.add(cb); return () => this.tickListeners.delete(cb); },
   };
   emitTick(tick: number): void { this.serverTick = tick; for (const cb of this.tickListeners) cb({ tick }); }
+  blockChangesSince(seq: number) {
+    return { changes: this.blockChanges.filter((c) => c.seq > seq) };
+  }
   recipes(): Promise<MaybeFact<{ recipes: []; fuelTicks: Record<string, number> }>> {
     return Promise.resolve({ value: { recipes: [], fuelTicks: {} }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
+  }
+  async toolCapability(targets: ReadonlyArray<Vec3 | { pos: Vec3; expected?: BlockSpec }>) {
+    const tierOf = (id: string) => (id.includes('diamond') ? 5 : id.includes('iron') ? 4 : id.includes('stone') ? 3 : id.includes('wooden') ? 1 : 0);
+    const out = [];
+    for (const entry of targets) {
+      const pos = 'pos' in entry ? entry.pos : entry;
+      const spec = this.blocks.get(pos.join(',')) ?? { id: 'minecraft:air' };
+      const id = spec.id.includes(':') ? spec.id : `minecraft:${spec.id}`;
+      const blockTags = this.tags.value.blocks as Record<string, string[]>;
+      const needsDiamond = (blockTags['minecraft:needs_diamond_tool'] ?? []).includes(id);
+      const needsIron = (blockTags['minecraft:needs_iron_tool'] ?? []).includes(id) || id === 'minecraft:diamond_ore';
+      const needsStone = (blockTags['minecraft:needs_stone_tool'] ?? []).includes(id);
+      const isPickBlock = (blockTags['minecraft:mineable/pickaxe'] ?? []).includes(id) || id === 'minecraft:stone' || id.endsWith('_ore');
+      const isLog = id.endsWith('_log') || id.endsWith('_wood');
+      const req = needsDiamond || needsIron || needsStone || isPickBlock;
+      const tools: Array<{ invSlot: number | null; correctForDrops: boolean; baseDestroySpeed: number }> = this.inventory.value.map((s) => {
+        const isPick = s.item.endsWith('_pickaxe');
+        const isAxe = s.item.endsWith('_axe');
+        const tier = tierOf(s.item);
+        const minTier = needsDiamond ? 5 : needsIron ? 4 : needsStone ? 3 : 0;
+        const correct = req ? isPick && tier >= minTier : true;
+        const speed = (isPick && isPickBlock) || (isAxe && isLog) ? 2 + tier : 1;
+        return { invSlot: s.invSlot, correctForDrops: correct, baseDestroySpeed: speed };
+      });
+      tools.push({ invSlot: null, correctForDrops: !req, baseDestroySpeed: 1 });
+      out.push({ pos, spec, requiresCorrectToolForDrops: req, tools });
+    }
+    return {
+      value: { cursor: { epoch: this.streamEpoch, seq: this.eventSeq }, dimension: 'minecraft:overworld', serverTick: this.serverTick, inventory: this.inventory.value, targets: out, caveat: 'base_destroy_speed_only' as const },
+      source: 'authoritative' as const,
+      observedTick: this.serverTick,
+      coverage: { loaded: true, truncated: false },
+    };
   }
   isFresh(): boolean { return true; }
   blockAt(pos: Vec3): MaybeFact<BlockSpec> {
@@ -90,7 +130,16 @@ class FakeKernel {
   inventory(): ActionResult { return actionOk('obs.inventory', this.store.inventory.value); }
   inspect(): ActionResult { return actionOk('obs.inspect'); }
   raycast(): Promise<ActionResult> { return Promise.resolve(actionOk('obs.raycast')); }
-  recipes(): Promise<ActionResult> { return Promise.resolve(actionOk('obs.recipes')); }
+  recipes(): Promise<ActionResult> {
+    return Promise.resolve(actionOk('obs.recipes', {
+      recipes: [
+        { id: 'minecraft:iron_ingot_from_smelting_raw_iron', kind: 'smelting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 200 },
+        { id: 'minecraft:iron_ingot_from_blasting_raw_iron', kind: 'blasting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 100 },
+        { id: 'minecraft:cooked_beef_from_smoking', kind: 'smoking', result: { item: 'minecraft:cooked_beef', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 100 },
+      ],
+      fuelTicks: {},
+    }));
+  }
   walk(): Promise<ActionResult> { return Promise.resolve(actionOk('body.motion.walk')); }
   mine(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.mine')); }
   useBlock(): Promise<ActionResult> {
@@ -1145,7 +1194,22 @@ describe('S15 L2 craft and farm target regressions', () => {
       return actionOk('body.hand.select');
     }
     override async useBlock(pos: Vec3): Promise<ActionResult> {
-      this.farmStore.blocks.set(`${pos[0]},${pos[1] + 1},${pos[2]}`, { id: 'minecraft:wheat' });
+      const cropPos: Vec3 = [pos[0], pos[1] + 1, pos[2]];
+      this.farmStore.blocks.set(cropPos.join(','), { id: 'minecraft:wheat' });
+      this.farmStore.blockChanges.push({
+        seq: ++this.farmStore.eventSeq,
+        tick: ++this.farmStore.serverTick,
+        dimension: 'minecraft:overworld',
+        pos: cropPos,
+        before: { id: 'minecraft:air' },
+        after: { id: 'minecraft:wheat' },
+        actor: 'Agent',
+      });
+      const seeds = this.farmStore.inventory.value.find((s) => s.item === 'minecraft:wheat_seeds');
+      if (seeds) {
+        seeds.count -= 1;
+        if (seeds.count <= 0) this.farmStore.inventory.value = this.farmStore.inventory.value.filter((s) => s !== seeds);
+      }
       return actionOk('body.hand.use_block');
     }
   }
@@ -1257,7 +1321,7 @@ describe('S15 L2 craft and farm target regressions', () => {
   it('checks the crop cell above the farmland target', async () => {
     const store = new FarmStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 1 }]);
     store.blocks.set('0,64,0', { id: 'minecraft:farmland' });
-    const stdlib = new StdlibActions(new FarmKernel(store) as never, store as unknown as WorldStore);
+    const stdlib = new StdlibActions(new FarmKernel(store) as never, store as unknown as WorldStore, undefined, 'Agent');
     const result = await stdlib.invoke('act.farm.plant', { target: { kind: 'cell', pos: [0, 64, 0] }, seed: 'minecraft:wheat_seeds' });
     expect(result.effectStatus).toBe('pass');
     expect(result.data).toMatchObject({ crop: 'minecraft:wheat', cropPos: [0, 65, 0] });
@@ -1492,15 +1556,16 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect(kernel.selected).toEqual([0]);
   });
 
-  it('re-equips a fresh same-id tool when the held stack is damaged', async () => {
+  it('selects explicit invSlot even when another same-id stack is in hand', async () => {
     const store = new FakeStore([
       { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 1560, maxDamage: 1561 } },
       { invSlot: 1, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 0, maxDamage: 1561 } },
     ]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stone' });
     store.self.value.mainHand = { item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 1560, maxDamage: 1561 } };
     const kernel = new ToolKernel(store);
     const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
-    const result = await stdlib.invoke('act.inv.equip', { item: 'minecraft:iron_pickaxe', bestForBlock: 'minecraft:stone' });
+    const result = await stdlib.invoke('act.inv.equip', { item: 'minecraft:iron_pickaxe', invSlot: 1, bestFor: { kind: 'cell', pos: [0, 64, 0] } });
     expect(result.effectStatus).toBe('pass');
     expect(kernel.selected).toEqual([1]);
     expect(store.self.value.mainHand?.meta?.damage).toBe(0);
@@ -1583,7 +1648,7 @@ describe('S15 batch4 path budgets', () => {
     constructor(private readonly navStore: FakeStore, private readonly firstFails = true) { super(navStore); }
     override async walk(target: Target): Promise<ActionResult> {
       if (target.kind === 'cell') this.walked.push(target.pos);
-      if (this.firstFails && this.walked.length === 1) return actionFail('body.motion.walk', 'pure walk blocked');
+      if (this.firstFails && this.walked.length === 1) return { ...actionFail('body.motion.walk', 'pure walk blocked'), reason: 'no_path' };
       return actionOk('body.motion.walk');
     }
   }
@@ -1989,7 +2054,7 @@ describe('S15 batch4 built-in flows', () => {
     const kernel = new (class extends FakeKernel {
       override async walk(): Promise<ActionResult> {
         calls += 1;
-        return calls === 1 ? actionFail('body.motion.walk', 'pure walk blocked') : actionOk('body.motion.walk');
+        return calls === 1 ? { ...actionFail('body.motion.walk', 'pure walk blocked'), reason: 'no_path' } : actionOk('body.motion.walk');
       }
     })(store);
     const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
