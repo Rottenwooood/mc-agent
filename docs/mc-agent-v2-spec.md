@@ -17,7 +17,7 @@
 7. **零模块级全局可变状态**：所有游标、句柄缓存、Watcher、Guard 栈、规则锁存与已见观测版本全部挂在 `ResidentRuntime` 实例上，天然支持多实例与测试隔离。
 8. **共享规则底座，三种语义**：Session 规则、Scoped guard 与普通 watch 共用同一份事件订阅、Expr 求值与注册生命周期底座，但语义独立：Session 规则 `true` = 危险触发，Scoped guard `true` = 安全，普通 watch `true` = 通知/抢占条件。不得把三者压成同一个布尔极性。
 9. **安全策略不按动作名分类**：不允许用动作名白名单、`defense`/`offense` 名单或“不可放宽的动作集合”替代规则求值。默认生存规则可由配置按稳定 ID 关闭；关闭一条策略只删除该策略，不影响用户急停、停机 barrier、观测新鲜度、取消回执、窗口身份、LOS/碰撞校验与观测非作弊。
-10. **权威能力单一来源**：方块掉落资格、基础挖掘速度与实际背包槽位只从服务端主线程对已观测目标/玩家实际槽位的 `/tool_eval` 读取；规划、装备、挖掘、投影与 Expr 查询共用同一能力，缺失返回 Unknown，不得按材质名、工具 ID 表或测试回退猜测。
+10. **权威能力单一来源**：方块掉落资格与基础挖掘速度只从服务端主线程对已观测目标/玩家实际槽位的 `/tool_eval` 读取；背包事实仍统一由 `WorldStore.inventory` 维护。规划、装备、挖掘和投影共用能力结果，缺失返回 Unknown，不得按材质名、工具 ID 表或测试回退猜测。
 11. **固定 MCP 面**：对外只暴露 15 个固定工具名；内部点号名与七根职责仍保留，但不逐个暴露 `lib.*`，也不在版本生命周期变化时增删工具或发工具变更通知。桥只做路由翻译，不复制业务校验或动作实现。
 
 ### 1.2 分层与依赖方向（强制单向）
@@ -32,7 +32,7 @@
 ┌─────────────────────────────────────────────┴─────────────────────────────────────────────┐
 │                                  apps/agent (ResidentRuntime)                             │
 │                                                                                           │
-│  @mc-agent/mcp         固定 15 路由、参数校验、ReportMode 裁剪；无动态工具面变更          │
+│  @mc-agent/interfaces-mcp  固定 15 路由；共享操作契约，无动态工具面变更                  │
 │       │                                                                                   │
 │       ├──▶ @mc-agent/flow       L3 声明式 Flow IR 解释器、静态校验器、L3 模范蓝图库       │
 │       ├──▶ @mc-agent/knowledge  ActionLibrary (版本/在线门禁/回退) + SkillLibrary (文本)  │
@@ -75,11 +75,11 @@ mc-agent/
 │   ├── schema/                                  # 零依赖契约层
 │   ├── foundation/                              # HTTP / SSE / Socket / Errors / Config
 │   ├── world/                                   # WorldStore / SurfaceShell / Diff / Projector
-│   ├── kernel/                                  # BodyLease / Guard / IdleReflex / Watchdog / Watcher / L1
+│   ├── kernel/                                  # BodyLease / RuleRuntime / Session / Guard / Reflex / L1
 │   ├── stdlib/                                  # L2 白盒标准库 + GlassBoxRunner + ReportFormatter
 │   ├── flow/                                    # L3 Flow IR 解释器、校验器、内置模范蓝图
 │   ├── knowledge/                               # ActionLibrary + SkillLibrary
-│   ├── mcp/                                     # MCP 固定 15 路由与工具面适配
+│   ├── interfaces/mcp/                          # MCP 固定 15 路由与工具面适配
 │   └── adapters/
 │       ├── observer/                            # WorldPort 实现 (连服务端 Mod)
 │       ├── mineflayer/                          # BodyPort 实现 (精简魔改 Mineflayer)
@@ -101,7 +101,7 @@ mc-agent/
 ### 2.1 核心升级与缺陷修复
 
 1. **消除 `MAX_ITEMS_CAP = 8192` 失效截断**：`/snapshot` 按请求参数 `max_items` 上限提升至 `65536`（仅在 `exposed_only=true` 或带 `block_ids` 时允许高上限），若确实触发截断必须在 `coverage.truncated` 显式置 `true`。属性由独立开关 `include_props` 控制（默认 `false`，只在 `exposed_only=true` 的壳扫描或 voxel 扫描时开启），避免 6 万方块带属性的 JSON 体积。
-2. **完整 `BlockState` 属性暴露**：所有方块均附带精简后的 `props`（只序列化非空属性，如 `{ "facing": "north", "half": "top", "lit": "true", "age": "7", "level": "3", "waterlogged": "false" }`）。流体格额外输出权威 `fluid: { amount: 1..8, falling: boolean, source: boolean }`（取自 Mojang `FluidState`：8=源或下落，7..1=流动）。`props.level` 仍作为方块状态的一部分出现，但**流向判定只允许用 `fluid.amount` 梯度**，禁止混用两套刻度。
+2. **完整 `BlockState` 属性暴露**：所有方块均附带精简后的 `props`（只序列化非空属性，如 `{ "facing": "north", "half": "top", "lit": "true", "age": "7", "level": "3", "waterlogged": "false" }`）。流体格额外输出权威 `fluid: { kind: 'water'|'lava'|'other', amount: 1..8, falling: boolean, source: boolean }`（取自 Mojang `FluidState`：8=源或下落，7..1=流动）。`props.level` 仍作为方块状态的一部分出现，但**流向判定只允许用 `fluid.amount` 梯度**，禁止混用两套刻度。fluid.kind 由服务端 FluidState 对官方水/岩浆标签的匹配给出，其他流体为 other；涉水权限不能按方块 ID 子串猜测。
 3. **物品栈与实体元数据**：
 * 物品：`{ slot, item, count, damage?, max_damage?, max_stack?, enchants?: Record<string, number>, custom_name?, potion? }`。
 * 实体：`{ id, type, pos, vel, yaw, pitch, hp?, max_hp?, hostile, projectile, on_ground, item_drop?: { item, count }, extra?: { baby?, sheared?, profession? } }`。
@@ -110,9 +110,9 @@ mc-agent/
 4. **合法窗口观测（严守非作弊）**：服务端读取 `player.containerMenu`——仅返回玩家**当前已打开窗口**（`containerId == 0` 为玩家背包；`> 0` 为箱子/工作台/熔炉/附魔台/铁砧/村民交易），包含每个槽位的 `menu_slot`、`section`、`inv_index`、光标物品 `carried`，以及窗口可见属性（熔炉 `lit_time`, `lit_duration`, `cooking_progress`, `cooking_total_time`；附魔台 `costs[3], clues[3], levels[3]`；村民 `offers[]`）。未打开的方块容器**绝不提供读取接口**。熔炉那四个原始值在私有 `ContainerData` 里，公开的 `getBurnProgress()` / `getLitProgress()` / `isLit()` 给不出 tick，需一个 `@Accessor("data")` 的只读 mixin 读 `0..3`。
 5. **全量块变更捕获与 Mixin 并发修复**：
 * 删除 `BlockItemPlaceMixin` 中有重入隐患的实例字段 `mcagent$before`，改用 `ThreadLocal<ArrayDeque<BlockState>>` 栈记录玩家放置归因。
-* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），全部写入 `EventLog` 并实时推送 SSE！归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同维度同坐标的多次变更合并为一条（保留本 tick **首次** `before` 与**最终** `after`；`before == after` 直接丢弃），防止爆炸/水流冲爆 4096 环形缓冲。
+* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），先在服务端捕获变化，再经快照/事件共用的 Surface 暴露裁决投影；仅可观测状态进入带规格事件，埋藏状态不得通过 before/after 泄露。暴露邻域失效发 surface_dirty 恢复边界，并由壳维护合并补采。归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同维度同坐标的多次变更合并为一条（保留本 tick **首次** `before` 与**最终** `after`；`before == after` 直接丢弃），防止爆炸/水流冲爆 4096 环形缓冲。
 6. **背包与窗口事件的产出**：服务端每 tick 对每个在线玩家的 `Inventory` 与 `player.containerMenu.slots` 做缓存快照对比，槽位或 `carried` 变化即产出 `inventory_changed` / `window_changed` 帧（含 `windowId`、`type`、变化的 `menuSlot` 与前后物品）。这是 `body.window.*` 的权威确认来源，不依赖 S2C 回包。
-7. **权威方块/工具能力**：`/tool_eval` 只在服务端主线程对**已经观测到的目标**读取真实 `BlockState`，对**玩家实际背包槽位**读取物品与 `maxStack`，返回该目标状态的 `correctForDrops`、基础 `destroySpeed`、`dimension`、`serverTick`、目标版本与库存版本。不得加载区块、不得泄露埋藏方块、不得自动替调用方选择工具。`block_id` 形式若保留，只能代表明确声明的注册表默认状态，并标 `source: 'registry_default'`，不等价于任何隐藏坐标事实。`getDestroySpeed` 只是基础值，不是附魔、效果、水下、工具耐久等因素综合后的最终耗时；规范不声称所有 Mod 无条件兼容。
+7. **权威方块/工具能力**：`/tool_eval` 在服务端主线程对已加载、可观测且与请求期望状态一致的一批坐标，评估玩家实际背包候选及空手。返回基础破坏速度与掉落资格，绑定服务端 epoch、当前状态和同次读取的库存。不得加载区块、泄露埋藏块或自动选择工具；完整接口和有效性条件见 §3.7。
 
 
 
@@ -127,7 +127,7 @@ mc-agent/
 | `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：`self_tick` 每 tick（20Hz）推送，`block_changed` / `entity_delta` / `inventory_changed` / `window_changed` 有变更即推；变更帧带 `dimension` 与 `(epoch, seq)`（`inventory_changed` / `window_changed` 不含 `dimension`）。独立写线程 + 每连接有界队列，慢连接丢帧并置 `reset_required`，不得占用 `HttpApi` 的请求线程池；支撑 TS 侧实时 `SurfaceShell` 与 `≤150ms`（3 tick）Guard 抢占 |
 | `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；方块命中后把射线终点截到 `BlockHitResult`，再调 `ProjectileUtil.getEntityHitResult(player, from, clippedTo, aabb, filter, distSqr)` 取视线内最近实体（`level.clip` 本身只返回方块）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
 | `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean, by_ingredient?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表；每条烧炼配方的 `cookingTicks` 由服务端给出 |
-| `/tool_eval` | `POST` | **新增只读能力查询**：入参 `ToolCapabilityRequest`（已观测目标坐标/状态或明确的 `block_id`、玩家实际槽位、目标/库存版本）；返回 `correctForDrops`、基础 `destroySpeed`、`dimension`、`serverTick`、目标版本与库存版本。只在主线程读取已观测目标，不加载区块、不返回隐藏坐标、不自动选工具。`block_id` 只能声明注册表默认状态；缺失或版本不匹配返回 Unknown |
+| `/tool_eval` | `POST` | 入参 `{player, dimension, targets:[{pos, expected}]}`（线协议 snake_case）；一次主线程任务核验暴露与状态并评估实际槽位/空手，返回 `ToolCapabilityFact`；epoch、目标或库存无法确认时为 Unknown。无 `block_id` 旁路 |
 
 ---
 
@@ -151,7 +151,7 @@ export interface Box { min: Vec3; max: Vec3; }
 export interface BlockSpec {
   id: string;                       // 完整注册名，如 "minecraft:oak_stairs"
   props?: Record<string, string>;   // 可选状态属性，如 { facing: "north", type: "bottom" }
-  fluid?: { amount: number; falling: boolean; source: boolean }; // 仅流体格（含含水方块）；流向只看它
+  fluid?: { kind: 'water' | 'lava' | 'other'; amount: number; falling: boolean; source: boolean }; // 仅流体格（含含水方块）；流向只看它
 }
 
 export interface ItemMeta {
@@ -224,7 +224,7 @@ export interface WindowState {
 
 ### 3.3 L0 身体驱动端口 (`BodyPort`) 与观测端口 (`WorldPort`)
 
-`BodyLease`、L1 工具名与 `BodyPort` 的四个通道严格同构，从接口到工具名不需要任何映射。
+内部 body 动作沿 BodyPort 四个通道组织，BodyLease 只负责控制权；外部 MCP 采用 §9 的固定分组路由，不把三者混为同一接口。
 
 ```ts
 // packages/schema/src/ports.ts
@@ -244,6 +244,25 @@ export interface WalkProfile {
   allowSprint?: boolean;   // 默认 true
   maxDrop?: number;        // 默认 3 格
   allowWater?: boolean;    // 默认 false；true 时只放行水，不包含岩浆
+}
+
+/** 非正数/非有限值拒绝；显式值覆盖默认值，随后受各自硬上限截断。 */
+export interface ActionBudget {
+  stallTicks?: number;    // 默认 60；仅用于有可观测中间进度的动作
+  maxTicks?: number;      // 默认 1200；持续有进展也不能超出
+}
+
+export interface WalkOptions {
+  range: number;
+  maxNodes?: number;        // 默认 20000；不是路径段数
+  thinkTimeoutMs?: number; // 默认 300ms；同步算路时 serverTick 不会推进
+  profile?: WalkProfile;
+  signal?: AbortSignal;
+}
+
+export interface WindowOpOpts {
+  expectedWindowId?: number;
+  signal?: AbortSignal;
 }
 
 export interface Receipt {
@@ -270,7 +289,7 @@ export interface BodyPort {
     aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<Receipt>;
     steer(controls: ControlFlags, maxTicks: number, opts?: { signal?: AbortSignal }): Promise<Receipt>;
     /** 固定 canDig=false/canPlace=false/allowParkour=false/canOpenDoors=false；寻路前必须快速预检，无解立刻返回 no_path */
-    walk(pos: Vec3, opts: { range: number; maxNodes?: number; thinkTimeoutMs?: number; profile?: WalkProfile; signal?: AbortSignal }): Promise<Receipt>;
+    walk(pos: Vec3, opts: WalkOptions): Promise<Receipt>;
     /** 在后端 20Hz tick 循环中持续把视角锁在目标实体中心，maxTicks 到、目标消失或 signal/stop() 即返回 */
     track(entityId: number, maxTicks: number, opts?: { signal?: AbortSignal }): Promise<Receipt>;
     /** 最高优先级 1-tick 硬急停：清按键、停步行、停挖掘、松物品使用、取消挂起任务 */
@@ -288,12 +307,12 @@ export interface BodyPort {
   // 1:1 原版容器协议；普通槽位发包后最多等 1 tick，结果槽等更新或超时，
   // 权威确认由服务端 window_changed / inventory_changed 给出（见 §2.1-6）
   readonly window: {
-    click(menuSlot: number, mode: ClickMode, hotbar?: number, opts?: { expectedWindowId?: number }): Promise<Receipt>;
-    button(buttonId: number, opts?: { expectedWindowId?: number }): Promise<Receipt>;
-    rename(text: string, opts?: { expectedWindowId?: number }): Promise<Receipt>;
-    trade(index: number, opts?: { expectedWindowId?: number }): Promise<Receipt>;
+    click(menuSlot: number, mode: ClickMode, hotbar?: number, opts?: WindowOpOpts): Promise<Receipt>;
+    button(buttonId: number, opts?: WindowOpOpts): Promise<Receipt>;
+    rename(text: string, opts?: WindowOpOpts): Promise<Receipt>;
+    trade(index: number, opts?: WindowOpOpts): Promise<Receipt>;
     /** 只发关窗包，零策略；光标处理上收到 L1 body.window.close */
-    close(opts?: { expectedWindowId?: number }): Promise<Receipt>;
+    close(opts?: WindowOpOpts): Promise<Receipt>;
   };
   readonly session: {
     state(): Promise<BodyState>;
@@ -321,6 +340,7 @@ export interface ObservationVersion {
   epoch: number;
   seq: number;
   serverTick: number;
+  intervention: number; // 本实例的安全干预计数；不与 SSE epoch/seq 比大小
 }
 
 export interface StepTraceEntry {
@@ -438,15 +458,13 @@ export type Expr =
   | { op: 'grid2d_expand'; origin: Expr; facing: Expr; pattern: Expr; order?: 'numeric' | 'row_major' }
   | { query: QuerySpec };                   // 纯只读世界查询，支持三值逻辑
 
-对象字面量有两种等价写法：显式 `{ object: { ... } }`，或在**不含保留键** `var` / `op` / `query` / `array` / `object` 时直接写裸对象。JSON/YAML 允许裸对象；`Expr` 的类型只描述**规范化后**的形状——求值器与静态校验在进入 `Expr` 前把裸对象改写为 `{ object: ... }`（逐键递归），代码里手工构造 IR 时仍写显式形式。§8.2 的示例用裸对象；保留键与非保留键混用直接拒绝。
-
 // pos = 脚底精确浮点坐标；feet_cell = 整数格；air_ticks / air_pct 对应 SelfState；time_of_day 是 dayTime 的 'day'/'night' 派生串
 export type SelfField =
   | 'pos' | 'feet_cell' | 'hp' | 'food' | 'air_ticks' | 'air_pct' | 'on_ground' | 'attack_cooldown'
   | 'window_id' | 'held_item' | 'held_durability_left'
   | 'tick' | 'yaw' | 'pitch' | 'facing'
   | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
-  | 'dimension' | 'weather' | 'time_of_day';
+  | 'dimension' | 'weather' | 'time_of_day' | 'effects' | 'sneaking' | 'game_mode';
 
 export type QuerySpec =
   | { kind: 'self'; field: SelfField }
@@ -510,6 +528,8 @@ export interface Cell {
 
 ```
 
+对象字面量有两种等价写法：显式 `{ object: { ... } }`，或在**不含保留键** `var` / `op` / `query` / `array` / `object` 时直接写裸对象。JSON/YAML 允许裸对象；`Expr` 的类型只描述**规范化后**的形状——求值器与静态校验在进入 `Expr` 前把裸对象改写为 `{ object: ... }`（逐键递归），代码里手工构造 IR 时仍写显式形式。§8.2 的示例用裸对象；保留键与非保留键混用直接拒绝。
+
 ### 3.6 冻结契约附录（B1–B11）
 
 以下类型是全系统唯一版本；`@mc-agent/schema` 之外的模块不得自行增补字段。
@@ -541,7 +561,7 @@ export interface WorldSnapshot {
   serverTick: number;
   dimension: string;
   self?: SelfState;
-  blocks?: Array<{ pos: Vec3; spec: BlockSpec; exposed?: boolean }>;
+  blocks?: Array<{ pos: Vec3; spec: BlockSpec; exposed?: boolean; solid?: boolean }>;
   entities?: EntityFact[];
   inventory?: InvItemStack[];
   window?: WindowState;
@@ -555,6 +575,7 @@ export interface RaycastResult {
 }
 
 export interface RecipeEntry {
+  id: string;               // 服务端 RecipeManager 的稳定注册 ID；recipes 按该 ID 排序
   kind: 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
   result: { item: string; count: number };
   requiresTable: boolean;
@@ -575,27 +596,27 @@ export interface RecipeQuery {
   byIngredient?: boolean;
 }
 
+/** 一次查询一批已观测目标；不提供绕过观测的 block_id 分支。 */
 export interface ToolCapabilityRequest {
-  kind: 'observed_block' | 'block_id';
-  dimension?: string;
-  pos?: Vec3;                                  // observed_block 必填
-  expected?: BlockSpec;                        // 可绑定请求方所见的方块状态
-  blockId?: string;                            // block_id 形式；只代表注册表默认状态
-  tool?: { invSlot: number; expected?: ItemStackData };
-  inventoryVersion?: number;
-  serverTick?: number;
+  dimension: string;
+  targets: Array<{ pos: Vec3; expected: BlockSpec }>;
 }
 
 export interface ToolCapabilityFact {
-  source: 'observed_block' | 'registry_default';
+  cursor: EventCursor;             // 绑定服务端重启 epoch 与本次事件高水位
   dimension: string;
   serverTick: number;
-  targetVersion?: { pos: Vec3; state: string; eventSeq: number };
-  inventoryVersion?: { invSlot: number; version: number; item: ItemStackData | null };
-  block?: { pos?: Vec3; spec: BlockSpec };
-  correctForDrops?: boolean;
-  baseDestroySpeed?: number;                   // 仅基础值，不含附魔/效果/水下等综合因素
-  tool?: { invSlot: number; item: ItemStackData | null; eligible?: boolean };
+  inventory: InvItemStack[];        // 与评估在同一主线程任务内读取的实际非空槽位
+  targets: Array<{
+    pos: Vec3;
+    spec: BlockSpec;
+    requiresCorrectToolForDrops: boolean;
+    tools: Array<{
+      invSlot: number | null;       // 0..40 为实际物品；null 为显式空手候选
+      correctForDrops: boolean;
+      baseDestroySpeed: number;
+    }>;
+  }>;
   caveat: 'base_destroy_speed_only';
 }
 
@@ -656,6 +677,8 @@ export interface SelfState {
   onGround: boolean;
   inLava: boolean;
   inWater: boolean;
+  sneaking: boolean;      // 服务端实际姿态，供风险策略读取
+  gameMode: 'survival' | 'creative' | 'adventure' | 'spectator';
   attackCooldown: number; // 0..1
   windowId: number;
   windowType: string;
@@ -707,34 +730,56 @@ export interface LookParams {
 
 /** 显示偏好；不得改变稳定句柄、对象集合或能力事实。 */
 export interface ProjectionConfig {
-  background?: TagSelector;
+  background?: TagSelector; // 仅折叠高频且非显式关注的对象，不凭 ID 推断人为/天然
+  categories?: Record<string, TagSelector>; // 展示分类，不是新的权威方块注册表
   focusWeights?: Record<string, number>;
   hudRadius?: number;        // 默认 12
   hudDropRadius?: number;    // 默认 8
   hudMaxChars?: number;      // 默认 600
-  hudFocus?: Array<'threats' | 'drops' | 'self' | 'window'>;
+  hudEntityIds?: number[];  // 额外关注的已观测实体；仍受 hudRadius 与字符预算约束
 }
 
-export interface RearmSpec {
-  /** 以 previous / current 两帧新鲜观测为根；true 时清除锁存。无 rearm 时只能显式 watch.rearm。 */
-  when: Expr;
+/** 只在 self_tick 推进一次；previous 不跨 epoch、维度或失鲜边界。 */
+export interface RuleSample {
+  self: SelfState;
+  serverTick: number;
+}
+
+export type SessionResponse =
+  | { kind: 'notify' }
+  | { kind: 'preempt' }
+  | { kind: 'reflex'; flow: string; params?: Record<string, Expr>; whenBusy: 'notify' | 'preempt' };
+
+/** 在同一 P0 scope 内由装配层回调 Flow；不引入另一套计划 AST。 */
+export interface ReflexRequest {
+  flow: string;
+  params: Record<string, unknown>; // 触发时已绑定/求值，不能混入尚未绑定的词法变量
+  budget: FlowBudget;
+}
+export type ReflexExecutor = (request: ReflexRequest, signal: AbortSignal) => Promise<ActionResult>;
+
+export interface SessionWatchSpec {
+  kind: 'session';
+  when: Expr;              // true = 触发，普通 QuerySpec 读取当前 WorldStore
+  rearm: Expr;             // 明确重武装条件；可引用 previous/current RuleSample；false 表示不自动重武装
+  response: SessionResponse;
 }
 
 export interface SurvivalRuleConfig {
   id: string;
-  when: Expr;              // true = 危险；与 Scoped guard 的 true = 安全相反
-  rearm?: RearmSpec;
-  enabled?: boolean;
+  enabled?: boolean;       // 默认 true；spec 直接复用 watch.add 的契约
+  spec: SessionWatchSpec;
 }
 
-export type WatchSpec =
+export type OrdinaryWatchSpec =
   | { kind: 'predicate'; predicate: Expr }
   | { kind: 'timer'; afterTicks: number | Expr }
   | { kind: 'at_tick'; serverTick: number | Expr }
-  | { kind: 'any_of'; branches: WatchSpec[] }
-  | { kind: 'session'; when: Expr; rearm?: RearmSpec };  // true = 危险触发；锁存语义见 §6.1
+  | { kind: 'any_of'; branches: OrdinaryWatchSpec[] };
 
-/** L3 参数的闭合 Schema：静态校验、运行时入参校验、MCP inputSchema 三者共用。 */
+export type WatchSpec = OrdinaryWatchSpec | SessionWatchSpec;
+
+/** L3 参数的闭合 Schema：静态校验、运行时入参校验、inspect 文档共用。 */
 export type ParamSchema =
   | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean; nullable?: boolean }
   | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean; nullable?: boolean }
@@ -751,24 +796,27 @@ export type FailureReason =
   | 'budget_exceeded' | 'cancelled' | 'backend_error';
 ```
 
-四条语义冻结：
+以下语义冻结：
 
 1. **`basis(facing: CardinalDir)`** 只接受四向正交罗盘，静态校验拒绝斜向输入；表见 §5.2。
 2. **`match_block(actual, expect)`**：规范化 `minecraft:` 前缀后 `actual.id === expect.id`；`expect.props` 缺省或为空对象时匹配任意状态；非空时做**严格字符串子集匹配**（`Object.entries(expect.props).every(([k, v]) => actual.props?.[k] === String(v))`），不作隐式数值转换。
 3. **`act.block.mine` 与 `act.block.place` 的参数统一为 `target: Target`**；`place` 自行把 `target` 解析成具体 `Vec3`，因此 `{ kind: 'cell', pos: { var: cell.pos } }` 两处通用。`cell` 的 `pos` 允许浮点，解析时统一 `floor` 成整数格，并在回报的 `data.resolvedPos` 里给出实际格。
 4. **`QuerySpec` 的未知传播**：所有查询返回 `T | Unknown`。`WorldStore` 未就绪、连续 >10 tick 无 `self_tick`、坐标未加载或超出当前维度壳、`handle` 过期，任一成立即 `Unknown`；`Expr` 算子遇 `Unknown` 一律传播，仅 Kleene `and`/`or` 短路与 `coalesce` 例外。
-5. **参数 Schema 的单一展开器**：`packages/mcp` 的纯函数 `paramSchemaToJsonSchema(p): JsonSchema` 是唯一展开器（`vec3 → {type:'array',items:{type:'number'},minItems:3,maxItems:3}`、`cardinal_dir → {type:'string',enum:[north,south,east,west]}`、`block_spec → {type:'object',properties:{id:String,props:Object}}`、`target`/`guard_spec` 同理展开，`nullable: true` 展开为 `{ anyOf: [inner, { type: 'null' }] }`），静态校验、运行时入参校验、MCP `inputSchema` 三处都调它，不得各写一套。
+5. **参数 Schema 单一来源**：`@mc-agent/schema` 的 `paramSchemaToJsonSchema`、`validateParamValue` 与 `validateFlowParams` 共同实现 ParamSchema 契约。四向 cardinal_dir、完整 block_spec（含字符串 props 与 fluid）、递归 nullable、闭合对象/required/default 的语义必须一致；Flow 静态检查、运行时和按需文档复用它们，不在 MCP 层重写展开器。紧凑 MCP Schema 只描述路由封装，不再逐项展开 Flow params。
 6. **回执码到失败原因的映射**：`Receipt.code` 是驱动回执，`FailureReason` 是回报原因，映射固定为 `blocked_by → blocked_by_obstacle`、`busy → precondition_failed`、`invalid_window → precondition_failed`、`error → backend_error`，其余同名直通。
 
 ### 3.7 权威方块/工具能力与版本绑定
 
-* **唯一出口**：`/tool_eval` 经 `WorldPort.toolEval` → Observer adapter → `WorldStore.toolCapability` 使用；L2 与投影不得直接访问 HTTP，也不得各自维护工具表。`obs.look`、`act.inv.equip`、`act.block.mine`、`act.work.*`、`act.farm.till`、`act.farm.plant` 与 `act.work.strip` 共用同一能力结果。
-* **服务端边界**：只对已经进入表面壳/当前已观测窗口的目标读取真实 `BlockState`；只对玩家实际背包槽位读取物品；只返回 `correctForDrops`、基础 `destroySpeed`、`dimension`、`serverTick`、目标版本和库存版本。不加载区块、不泄露埋藏块、不自动选工具、不把 `block_id` 的注册表默认状态冒充某坐标事实。
-* **版本绑定**：目标版本由 `{ dimension, pos, state, eventSeq }` 组成；库存版本由 `{ invSlot, item, count, meta, version }` 组成。动作在副作用前记录版本，确认时版本不匹配即重新读取或返回 Unknown，不能把旧能力结果写给新目标。
-* **批量化**：同一 `BlockState` 指纹与同一库存版本的结果在 `WorldStore` 内复用；投影和 Expr 查询只读内存缓存，不逐格发 HTTP。缓存未命中返回 Unknown 并异步补取，不阻塞事件循环。
-* **删除猜测**：不保留 `TOOL_IDS`、材质名等级表、投影 `toolFor` 或测试回退；`needTool`/`haveTool`/`eligible` 只能来自本条能力。耕地/剥皮使用服务端当前实际存在的 `minecraft:hoes`/`minecraft:axes` 标签，标签缺失即 Unknown，不编造名单。`getDestroySpeed` 不是最终耗时，规范不承诺所有 Mod 无条件兼容，也不声称 30 行即可完成。
+* **唯一出口**：`/tool_eval` 经 `WorldPort.toolEval` → Observer adapter → `WorldStore.toolCapability` 使用；L2 与投影不得直接访问 HTTP。请求显式携带当前维度和一批已知坐标/完整期望状态，服务端一次评估实际背包候选及空手。玩家名沿用 Observer 适配器配置，在 HTTP 层补入 player，调用方的 L2/投影不能切换玩家。
+* **服务端边界**：在同一个主线程任务内，用与 `/snapshot` 相同的已加载、距离与暴露判定检查每个坐标，核对 `expected`，然后读取真实 `BlockState` 和玩家实际库存。不信任客户端声称“已观测”，不加载区块、不泄露埋藏块、不自动选工具；任一目标不可确认时该请求返回 Unknown。批量数有服务端配置上限，超限拒绝，不静默截断。
+* **评估含义**：每个候选来自实际槽位的 `ItemStack`，空手用 `ItemStack.EMPTY`；`correctForDrops = !state.requiresCorrectToolForDrops() || stack.isCorrectToolForDrops(state)`，`baseDestroySpeed = stack.getDestroySpeed(state)`。资格与速度分开，前者不等于“最快”，后者不是含全部附魔/效果/水下条件的最终耗时。该端点不推导耕地、剥皮或右键交互能力，不承诺所有 Mod 无条件兼容。
+* **版本与副作用边界**：结果绑定 `{cursor.epoch, dimension, pos, spec, inventory}`。不另造未进入观测协议的 targetVersion/inventoryVersion 计数器。使用前核对当前新鲜事实、目标完整状态和实际工具物品/元数据；换槽后按真实槽位重绑定。epoch、维度、目标或相关库存变化使旧结果失效。动作产生的正常破块/消耗不是“能力版本错误”，仍由既有 checkpoint/diff 确认效果。
+* **缓存与补取**：`WorldStore` 按 epoch、完整 BlockState 指纹及库存候选指纹复用基础能力，批量合并相同请求；重同步、相关事实变化时失效。纯 Expr、HUD 和默认内存壳投影只读缓存，缺失显示 Unknown，不在读路径隐式发 HTTP。显式异步能力调用及 WorldStore 事件处理负责有界补取，缺失不引入逐格 HTTP 循环。
+* **共用与删除**：`act.block.mine`、目标相关的自动装备和投影共用结果，删除 `TOOL_IDS`、材质名等级表、投影 `toolFor` 与测试回退。`needTool` 表示是否要求正确工具，`haveTool` 表示库存是否存在合格候选，二者可为 Unknown，不再用猜测的工具类别字符串。普通装备食物、方块、护甲不依赖破块能力。耕地/剥皮用服务器实际存在的 `minecraft:hoes`/`minecraft:axes` 标签，缺失返回证据不足。
 
 ---
+
+
 
 ## 4. 双后端极薄驱动规范 (`BodyPort`) 与一致性锁
 
@@ -804,8 +852,8 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 2. **铁笼化纯步行 `body.motion.walk(pos, opts)**`：
 * 双端共用 `WalkProfile`：`allowSprint` 默认 `true`、`maxDrop` 默认 `3`、`allowWater` 默认 `false`；`allowWater: true` 只放行水，不包含岩浆。固定 `canDig=false`、`canPlace=false`、`allowParkour=false`、`canOpenDoors=false`，开门动作只在 L2 执行。
-* `bridgeBlocks` 由显式选择器或单一会话默认给出；规划阶段检查库存与放置支撑，水/风险约束在规划与执行共用同一判定。
-* 先同步调用 `bot.pathfinder.getPathTo(moves, goal, opts.thinkTimeoutMs ?? 300)` 做 **Fail-Fast 预检**：若 `res.status !== 'success'` 立刻返回 `{ accepted: false, code: 'no_path' }`，绝不盲走。
+* 驱动只接收 WalkProfile，不接收 bridgeBlocks 或破坏/放置授权；选材与地形改造由 L2 的 goto 负责。
+* 先同步调用 `bot.pathfinder.getPathTo(moves, goal, resolved.thinkTimeoutMs)` 做 **Fail-Fast 预检**：若 `res.status !== 'success'` 立刻返回 `{ accepted: false, code: 'no_path' }`，绝不盲走。profile/搜索/执行预算从 schema 共享默认解析入口取得，结合会话配置后下传；两端不得另设一组默认值。
 * 行进中监听 `body.motion.stop()` 信号，触发立即 `bot.pathfinder.stop(); bot.clearControlStates()`。
 
 3. **协议级 `body.window.click`（仅 7 种原生模式）**：
@@ -836,20 +884,20 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 ### 5.1 核心类设计
 
-1. **`EventBus` 与共享 `RuleRuntime`**（进程内类型化发布/订阅总线）：
+1. **`EventBus`**（world 所有的进程内类型化发布/订阅总线）：
 * 订阅 `WorldPort.stream()`（SSE 长连接，断线自动用 `(epoch, seq)` 重连补帧，若 `reset_required` 则触发全量重同步）。命名映射固定：线协议 `reset_required` ↔ TS 字段 `resetRequired` ↔ EventBus 事件名 `'stream_reset'`，不再新增别名。
 * 广播事件：`self_tick`、`block_changed`、`inventory_changed`、`window_changed`、`entity_delta`、`stream_reset`。
-* `RuleRuntime` 是 Session 规则、Scoped guard、普通 watch 共用的唯一底座：负责事件订阅、Expr 求值、注册/注销、稳定 ID 与新鲜样本；它不决定安全极性，由三个上层组件分别解释。
-* 不设独立 20Hz 安全轮询；规则只在新鲜事件批次上求值。相同事件批次内同一规则至多产生一个响应。
+* kernel 的 `RuleRuntime` 是 Session 规则、Scoped guard、普通 watch 共用的唯一底座：负责事件订阅、Expr 求值、注册/注销、稳定 ID 与新鲜样本；它不决定安全极性，由三个上层组件分别解释。
+* 不设独立 20Hz 安全轮询；规则只在新鲜事件批次上求值，失鲜停机使用已有 WorldStore 截止通知。相同事件批次内同一规则至多产生一个响应。
 
 2. **`WorldStore`**（唯一内存状态源，挂在 `ResidentRuntime` 实例上）：
 * 持有：`self: Fact<SelfState>`、`inventory: Fact<InvItemStack[]>`、`window: Fact<WindowState>`、`entities: Map<number, EntityFact>`、`tags: TagTable`、`shells: Map<string, SurfaceShell>`（按维度隔离，活跃壳 = `shells.get(self.value.dimension)`）、`discoveries: Map<string, DiscoveryGraph>`、`toolCapabilities: ToolCapabilityCache`。
-* 只读能力出口统一为 `raycast()`、`recipes()`、`scanExtended()`、`toolCapability()` 四条；四者都封装 `WorldPort`，L2 **不得**直接访问 `WorldPort` 或 HTTP。
-* **`SurfaceShell` 真正投入使用**：每个维度一个壳，维护以玩家为中心 `r=24`（水平）、`h=±16` 的暴露表面壳（`Map<string, ExposedCell>`，含 `BlockSpec` 与暴露面法向 `Face[]`）。由 `EventBus` 的 `block_changed` 就地更新 3×3×3 邻域，跨区块边界自动平移补前沿。**读取边界固定**：半径 ≤ 24 的 `obs.look` / `TerrainPlanner` / `GuardEngine` 只读内存壳（零 HTTP）；半径 > 24（如显式 `radius: 32`）必须经 `WorldStore.scanExtended()` 发一次 `exposed_only=true` 的 `/snapshot`，并在结果里标 `extended: true`。
+* 只读能力出口统一为 `raycast()`、`recipes()`、`scanExtended()`、`toolCapability()` 四条；bootstrap/resync/壳补采属于已有状态维护生命周期，不是供调用方绕行的新 API。四者都封装 `WorldPort`，L2 **不得**直接访问 `WorldPort` 或 HTTP。
+* **`SurfaceShell` 真正投入使用**：每个维度一个壳，维护以玩家为中心 `r=24`（水平）、`h=±16` 的暴露表面壳（`Map<string, ExposedCell>`，含 `BlockSpec` 与暴露面法向 `Face[]`）。由 block_changed 更新已知目标，并合并小窗口暴露补采以更新 3×3×3 邻域；补采沿 WorldStore 的壳维护入口进行，不从未知邻格推断占用。跨区块边界平移补前沿，动作等待相关壳补采确认后才消费新地板等事实。**读取边界固定**：半径 ≤ 24 的 `obs.look` / `TerrainPlanner` / `GuardEngine` 只读内存壳（零 HTTP）；半径 > 24（如显式 `radius: 32`）必须经 `WorldStore.scanExtended()` 发一次 `exposed_only=true` 的 `/snapshot`，并在结果里标 `extended: true`。
 
 3. **`HazardRegistry`**（全系统唯一危险判定与危险源登记）：
-* 基于服务端官方 Tag（`minecraft:fire`, `minecraft:campfires`, `minecraft:wither_immune` 排除等）+ 明确流体/伤害块集合（`lava`, `flowing_lava`, `magma_block`, `cactus`, `powder_snow`, `sweet_berry_bush`），统一提供 `isHazard(spec)`、`isFluid(spec)`、`fluidFlowDir(shell, pos)` 与 `sourcesAt(shell, pos)`。`fluidFlowDir` 只按服务端 `fluid.amount` 的梯度算，不读 `props.level`。
-* 本类是危险判定的唯一实现：`QuerySpec` 的 `block_prop: 'is_hazard'` 直接调用它。风险接受不是硬删除危险，而是由效果/装备等观测与显式策略裁决；策略只能改变响应，不能改写危险源事实。
+* 基于服务端官方 Tag（`minecraft:fire`, `minecraft:campfires`, 伤害源相关标签等）+ 明确流体/伤害块集合（`lava`, `flowing_lava`, `magma_block`, `cactus`, `powder_snow`, `sweet_berry_bush`），统一提供 `isHazard(spec)`、`isFluid(spec)`、`fluidFlowDir(shell, pos)` 与 `sourcesAt(shell, pos)`。`fluidFlowDir` 只按服务端 `fluid.amount` 的梯度算，不读 `props.level`。
+* 本类是危险判定的唯一实现：`QuerySpec` 的 `block_prop: 'is_hazard'` 直接调用它。危险源的激活状态读取实际 props/流体事实（如 campfire.lit），wither_immune 不能当作通用无危险标签。风险接受不是硬删除危险，而是由效果/装备等观测与显式策略裁决；策略只能改变响应，不能改写危险源事实。
 
 4. **`StateDiffEngine`**：
 * 提供 `checkpoint(): StateCheckpoint`（从 `WorldStore` 读当前 `eventSeq`，不另存游标；捕获背包、窗口、实体血量、自身状态与 8 格内掉落物的快照）。
@@ -858,7 +906,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 5. **`ObservationProjector`（观测中间抽象层）**：
 * 负责将 `WorldStore` 的原始表面壳投影为三档 LOD 视图 + 伴随式 HUD：
-* **`buildHud(alerts)`**：每次工具返回强制附带，严格控制在 `ProjectionConfig.hudMaxChars`（默认 600）内；`threats` 仅限 12 格内敌对/投射物/紧邻危险块，`dropsNear` 仅限 8 格内；超出按该优先级裁剪输出副本并标 `omitted`。内部短 `alert.data` 保留，不能因输出裁剪丢失安全事实。
+* **`buildHud(alerts, intervention)`**：每次工具返回强制附带，严格控制在 `ProjectionConfig.hudMaxChars`（默认 600）内；`threats` 按配置的 hudRadius（默认 12）过滤敌对/投射物与额外关注实体，`dropsNear` 按 hudDropRadius（默认 8）过滤；超出按该优先级裁剪输出副本并标 `omitted`。内部短 `alert.data` 保留，不能因输出裁剪丢失安全事实。intervention 从装配层只读传入，world 不导入 kernel；观测版本的前三项仍只由 WorldStore 提供。
 * **`projectLook(params: LookParams)`**：
 * `detail = 'brief'`（默认半径见 §3.6；与壳对齐，零参调用零 HTTP）：按 8 罗盘扇区 + `up/down` 聚合地貌高度差、主地表方块、流体/洞口、重要资源（矿/树/功能块/生物）计数，`maxChars` 缺省 1200（见 §3.6）。
 * `detail = 'standard'`（**默认档位**，半径见 §3.6）：
@@ -866,7 +914,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 * **语义对象聚合**：对其余暴露块做连通分量聚合，按偏好权重排序；每个句柄保留维度、暴露格组成/ID 指纹，不能退化成只有 `anchor + id`。`anchor` 是该对象最近的暴露格，`bbox` 是精确包围盒，二者可直接作几何施工锚点。
 * 每个对象附带便宜 Affordance：`{ handle, label, anchor, size, dir, edgeDist, bbox, touchable, losHint, needTool, haveTool, stateSummary?, hazardsAdjacent? }`。`needTool`/`haveTool` 只来自 `WorldStore.toolCapability()`，缺失为 Unknown；禁止按材质名或工具表猜测。
 * 受 `maxChars` 硬预算控制（默认值唯一定义在 §3.6 `LookParams`），超出自动截断低显著性尾部并标 `omittedCount`。
-* `detail = 'voxel'`（默认半径/高度见 §3.6）：裁剪 3D 字符层切片（`.` 空气、`#` 埋藏实心、`@` 自己、字母按 `legend` 映射、水/岩浆标出流向或 `level`），另附一张**稀疏 `stateOverrides` 表**（只列具有非默认属性的关键格，如楼梯朝向、半砖上下、门开关、作物 `age`）；流体格标 `fluid.amount` 与由它算出的流向。
+* `detail = 'voxel'`（默认半径/高度见 §3.6）：裁剪 3D 字符层切片（`.` 已观测空气、`#` 未观测/埋藏未知、`@` 自己、字母按 `legend` 映射、水/岩浆标出流向或 `level`），另附一张**稀疏 `stateOverrides` 表**（只列具有非默认属性的关键格，如楼梯朝向、半砖上下、门开关、作物 `age`）；流体格标 `fluid.amount` 与由它算出的流向。
 * **`projectInventory(detail: 'summary' | 'slots')`**：默认 `summary`（物品总数 + 快捷栏 0–8 + 装备 + 带耐久/附魔工具）；`slots` 返回 `InvItemStack[]`，`invSlot` 覆盖 0..40。
 
 ### 5.2 精确锚点坐标的获取
@@ -900,46 +948,35 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 ### 6.1 核心运行时组件（类设计）
 
-抢占仲裁表（唯一）：**P0** 用户 `body.motion.stop` 与受控空窗反射执行，无条件抢占 P1–P3；**P1** Flow 作用域 `guard` 与默认生存 Session 规则的中断请求，抢占 P2/P3、不抢 P0；**P2** `watch`（`policy:'preempt'`），抢占 P3；**P3** 正常 L1/L2/L3 动作与自身 `ProgressWatchdog`，同级互斥（返回 `busy`）。
+抢占仲裁表（唯一）：**P0** 用户 `body.motion.stop`、观测失鲜强制停机与受控空窗反射执行，无条件抢占 P1–P3；**P1** Flow 作用域 `guard` 与默认生存 Session 规则的中断请求，抢占 P2/P3、不抢 P0；**P2** `watch`（`policy:'preempt'`），抢占 P3；**P3** 正常 L1/L2/L3 动作与自身 `ProgressWatchdog`，同级互斥（返回 `busy`）。
 
 1. **`BodyLease`（可抢占独占身体锁）**：
-```ts
-export interface PreemptReceipt {
-  confirmed: boolean;
-  controlStatus: ControlStatus;
-  reason?: FailureReason;
-  detail?: string;
-}
 
-export class BodyLease {
-  private current: { id: string; priority: number; controller: AbortController; done: Promise<void> } | null = null;
-  /**
-   * 获取身体控制权。P0 急停/受控反射 > P1 Scoped guard/Session 中断 > P2 watch.preempt > P3 普通动作。
-   * 抢占时先触发 current.controller.abort(reason)，并调用 body.motion.stop() 等待其干净退出。
-   */
-  async acquire<T>(
-    priority: 0 | 1 | 2 | 3,
-    label: string,
-    fn: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T>;
-  /** 全系统唯一抢占入口：Guard/Session/Reflex/Watcher 一律走它，禁止各自调 bodyPort.motion.stop() */
-  preempt(priority: 0 | 1 | 2 | 3, reason: FailureReason, detail?: string): Promise<PreemptReceipt>;
-}
+继续复用已实现的 `acquire`、`runScoped`、`runStep`、`runCleanup`、`preempt` 和 `stop`，不因引入规则引擎再造一套停机回执或租约。`preempt(priority, reason, detail): Promise<void>` 成功返回表示底层已停机、旧执行已退出；失败拒绝 Promise，被中断动作保留原 guard/budget/cancel 原因并附停机失败证据；用户 stop 自身失败返回 backend_error，不误报 stopped。
 
-```
-* `preempt` 返回前必须收到 `body.motion.stop()` 的终态回执与无活动按键/挖掘确认；超时或失败时返回 `confirmed:false`、保留当前 lease、`controlStatus:'blocked'` 和 `backend_error`/`stalled`，不得当作成功释放，也不得放行新的 P3。
-* 只有 `BodyLease` 持有 `BodyPort.motion.stop`；上层不得绕过它直接发包。
+* `BodyLease` 是全系统唯一物理停止入口。所有规则、看门狗、用户急停和运行时关闭均经它执行；只有它可以调用 `BodyPort.motion.stop()`。
+* 所有中断共用同一次在途 stop 与确认 barrier；拒绝/超时必须保留未确认 barrier，旧作用域可结束，但新作用域、清理副作用、反射不得在未确认时发包。后续申请或显式 stop 可以重试实际停机，确认后才放行，不永久保留已结束 holder。
+* `runStep` 派生子信号。单步 `until` 或看门狗只经 `step.cancel` 结束该步并等实际停机，不反向 abort 整条 L2/L3；外层 guard、预算、用户取消向下传播。跨 barrier 后、首个驱动副作用前再检查父/子信号。
+* `runCleanup` 等待同一次 stop 确认，重新读取当前窗号及光标后执行有限归位/关窗；不以普通 click 绕过作用域，也不覆盖原有 guard/budget/cancel 原因。双端窗口驱动在预测/实际发包前再次检查 `WindowOpOpts.signal` 与绑定窗号。
 
 2. **`RuleRuntime` 与 `SessionRuleEngine`（危险事件边沿锁存）**：
-* Session 规则、Scoped guard 与普通 watch 共用 `RuleRuntime` 的事件订阅、Expr 求值、注册生命周期与稳定 ID；三者分别由 `SessionRuleEngine`、`GuardEngine`、`WatcherManager` 解释，禁止复制订阅或求值逻辑。
-* Session 规则的 `when` 极性是 **`true` = 危险触发**。启动时从 `ResidentConfig.survivalRules` 预装可配置默认生存规则，例如 `survival.low_hp`、`survival.lava`、`survival.air`、`survival.hostile`；默认值只有这一处配置源。规则以稳定 ID 经 `watch.add` / `watch.remove` / `watch.list` / `watch.rearm` 管理。
-* **边沿锁存**：规则从未锁存进入 `true` 时触发一次并置锁存；锁存后即使继续 `true`、从忙碌转空闲、每 20 tick 重采样，也不再触发第二次。只有显式 `watch.rearm(id)` 或可选 `rearm.when` 为 `true` 才清除锁存。`false` 不自动清除锁存。
-* **初始已危险**：服务启动后第一次新鲜求值为 `true` 即触发一次，不要求先看到 `false`。
-* **Unknown→恢复**：`unknown` 既不当作危险也不当作安全，不触发、不清除锁存；下一次新鲜 `true` 在未锁存时触发一次。观测新鲜度由独立不变量负责，不由 Session 规则状态机代替。
-* **低血再次下降**：不写 `sys.low_hp` 专用分支；规则可选 `rearm.when` 使用通用 `previous`/`current` 两帧新鲜样本。例如 `rearm.when = current.self.hp < previous.self.hp`，清除锁存后若 `when` 仍为 `true`，作为新危险边沿再触发一次。没有 `previous` 时 `rearm.when` 为 `false`。
-* **关闭与重装**：`watch.remove(id)` 删除注册与锁存；同一 ID 重新 `watch.add` 从“未锁存”开始。配置重载按 ID 差异替换：定义未变化的 ID 保留锁存；`when` 或 `rearm` 变化则清除锁存并重新预装。
-* **并发触发**：同一评估批次内多条规则为 `true` 时，各规则独立锁存，只产生一次 P1 中断/一次受控反射，合并原因；不得按规则数量重复抢占或重复执行反射。
-* **禁用边界**：关闭任一默认生存规则只删除该条策略。用户急停、`BodyLease` 停机 barrier、观测新鲜度、取消/窗口身份、LOS/碰撞与观测非作弊仍生效。
+
+* `RuleRuntime` 位于 kernel，依赖 world 的 `EventBus/WorldStore`；world 不反向依赖 kernel。Session、Scoped guard、普通 watch 共享事件订阅、Expr 求值和注册生命周期，分别解释结果，不复制事件循环。
+* 启动时从唯一 `ResidentConfig.survivalRules` 预装 `SurvivalRuleConfig[]`，不按 ID 在内核中写规则。默认启用项如下；数值及响应是可编辑预设数据，不能再次出现在 Guard/L1/Reflex 实现中。
+
+| ID | 触发 `when` | 重武装 `rearm` | 默认响应 |
+| --- | --- | --- | --- |
+| `sys.low_hp` | `self.hp <= 4` | `self.hp > 4` 或新鲜当前 hp 小于前次 hp | 空闲执行生存微反射，忙碌 P1 中断 |
+| `sys.lava` | `self.in_lava` | `!self.in_lava` | 同上；可显式关闭或用效果条件替换 |
+| `sys.low_air` | `self.air_pct <= 20` | `self.air_pct > 20` | 同上 |
+| `sys.creeper` | 已观测苦力怕距离 ≤4.5 | 同一查询不再有命中 | 同上 |
+
+* 上表为可读公式，存档使用既有 Expr AST。`when` 使用当前 WorldStore 查询；`rearm` 额外绑定 `previous/current: RuleSample`，只在新鲜且 tick 推进的 `self_tick` 批次处理一次；其他事件可更新 `when`，不重复消费同一对样本。previous 不跨 epoch、维度和失鲜边界；无 previous 时引用它的条件为 Unknown。角色效果、装备等策略均经现有观测求值，不从动作名推断。
+* **响应契约**：`notify` 仅入邮箱；`preempt` 在忙碌时 P1 中断，空闲时仅通知；`reflex` 引用已激活、有明确步数/tick/墙钟预算的 FlowProgram。规则在空闲时请求有界反射，在忙碌时只执行显式 `whenBusy`，同一危险事件不能先中断旧任务、再在空闲时补执行一次反射。默认 flow 引用 lib.std.reflex_survival；计划参数沿已有 Expr 绑定规则捕获，不在内核手写动作。
+* **边沿锁存**：第一次新鲜 `when=true` 即锁存并响应，不要求先看到 false。锁存后持续危险、忙闲切换不再触发；`rearm=true` 才清锁，若该批次仍危险则视为一个新事件。`false` 不隐式清锁，默认预设必须显式包含脱险重武装；Unknown 不触发、不清锁。持续失鲜由独立停机机制处理。
+* **管理**：复用 `watch.add/remove/list`，不新增 `watch.rearm` 或另一套启停 API。删除再添加为显式重置；重复 ID 的 add 拒绝。配置重载比较完整 spec（含响应/参数），不变者保留锁存，改变者重新注册；显式禁用不会被后台启动逻辑立即补回。
+* **并发与竞态**：每批多个规则独立锁存，合并通知并只发一次身体响应；忙碌时合并 P1 中断。空闲时按预设顺序选择一个反射，其他命中仍记录；在 lease 内原子确认 idle 后才可取得 P0，若被普通动作抢先占用则执行 `whenBusy`，不得以 P0 抢占新动作来补做“空闲”反射。
+* **不变量保留**：关闭生存策略不关闭急停、停机 barrier、观测新鲜度、取消/窗口身份、LOS/碰撞或非透视。新鲜度使用 WorldStore 既有单次截止通知；无事件时也必须中断在途具身作用域（包括反射）及独立 `watch.await`，恢复后再次失鲜仍有效，不能依赖下一帧才停。
 
 3. **`GuardEngine`（Scoped 连续安全约束）**：
 * 维护 `GuardScope[]` 栈；Scoped guard 的 `when` 极性是 **`true` = 安全**，与 Session 规则相反。Flow 的 `guard` 只能收紧当前作用域，不能用动作名白名单或全局动作分类放宽。
@@ -948,78 +985,67 @@ export class BodyLease {
 * `onTrip` 先关闭**自身作用域**，再在独立短预算中执行应急步骤；其他作用域、观测链路与物理约束保持不动。`onTrip` 不得把自身 guard 重新压栈后继续长任务。
 
 4. **`IdleReflex`（受控空窗反射执行）**：
-* 反射检测由 Session 规则统一提供，`IdleReflex` 不另建一套危险判定。规则触发后，`ResidentRuntime` 注入的有界 `ReflexExecutor` 复用 L1 动作与 `BodyLease` 执行微反射；kernel 不反向依赖 flow。
-* `ReflexExecutor` 只在释放当前 P3 后获取一次 P0，不得持有 P0 再申请 P3 造成自锁；计划和执行都有明确步数/tick 上限，只允许 L1 级、可回执的短动作（撤退、举盾、倒水等）。
-* **同一危险最多一次反射**：由 Session 规则锁存保证；忙碌转空闲不重新消费，也不每 20 tick 反射。新伤害只有在通用 `rearm.when` 清除锁存并重新出现危险边沿时才产生新反射。
-* **起止与采样**：反射开始于 P0 获得且旧任务 stop barrier 完成，结束于计划完成/超时/新 P0 抢占；开始时递增 `reflexEpoch`，记录 `reflexStartedAt` 与触发规则 ID，结束时记录结果。响应采样点是新鲜 `self_tick` 与相关变更帧，不用固定毫秒定时器。
-* **失败不放行**：stop barrier 失败时不得开始反射外的普通动作；保留 lease、向 HUD 报 `blocked`/`backend_error`，等待恢复或用户急停，不能误报反射成功。
+
+* 检测与锁存全部由 Session 规则提供。`ResidentRuntime` 在 Flow 装配完成后注入 `ReflexExecutor` 回调；kernel 只认识执行请求和结果，不导入 flow/stdlib，不增加第二种 IR。
+* 默认生存微反射是预设携带的有界 FlowProgram：只尝试已经证实有支撑、无阻挡且风险允许的短撤退；没有可证安全退路时可持已有盾，否则零移动返回。位置选择、手部选择和动作长度均在预设中表达，不在执行器硬编码苦力怕/岩浆分支；缺乏事实不盲目前进。它们通过 `flow.inspect` 可查看，不增加 MCP 工具名。
+* 执行器复用同一 `BodyLease` 的 P0 scoped 上下文与 L1 `runStep`；Flow/L1 继承该作用域，不再另抢 P3，也不因自身版本变化触发 stale_intent。普通外部动作没有这份内部执行上下文，不能冒充反射绕过校验。
+* 计划既受 Flow 总预算，也受会话反射硬上限约束；完成、拒绝、超时、用户 P0 或失鲜后均通过同一 barrier 确认停机，失败不得报成功或发下一条副作用。
+* 同一危险事件只消费一次。取得 P0、旧 barrier 已确认且首个副作用即将执行时记录干预版本，终态后以新鲜事实采样结束版本；即使只部分移动或计划失败，也记录结果。告警返回实际完成部分，不能把一次反射拆成每 tick 的新事件。
 
 5. **`ProgressWatchdog`（统一进度驱动看门狗）**：
-```ts
-export class ProgressWatchdog {
-  constructor(
-    private readonly store: WorldStore,
-    private readonly opts: { stallTicks: number; maxTicks: number; mode: 'motion' | 'mine' | 'window' | 'generic' },
-  ) {}
-  /**
-   * 绑定到 AbortController。订阅 EventBus：
-   * - motion: 距离上次锚点位移 >= 0.45 格即刷新 lastProgressTick
-   * - mine:   目标块消失或持续挖掘进度变化即刷新
-   * - window: 窗口槽位或 carried 变化即刷新
-   * 连续 (curTick - lastProgressTick) > stallTicks -> bodyLease.preempt(3, 'stalled')
-   * 总耗时 > maxTicks -> bodyLease.preempt(3, 'budget_exceeded')
-   * 只由 EventBus 驱动，不设独立定时器；只能中止自身 lease
-   */
-  attach(controller: AbortController): () => void;
-}
 
-```
+* 复用现有事件驱动看门狗，由 L1 为每个 `runStep` 安装并在 finally 解除。motion 用实际位移，window 用同窗槽位/光标变化判断进展；generic 只使用有意义的可观测进度。
+* 通过本步 `expire → step.cancel` 停机，不直接 preempt 外层作用域。没有可观测中间进度的 mine 不使用停滞计时误杀慢挖掘，仍受 `maxTicks`、Flow 总预算、取消与失鲜约束。
+* `ActionBudget` 的单次值覆盖会话默认，再受硬上限截断；不能延长父 Flow 已剩余的预算。所有订阅退出时解除，不增加独立轮询循环。
 
 6. **`WatcherManager`（普通后台世界监视器）**：
 * 管理 `watch.add(id, spec, policy)` 注册的普通监视器；Session 规则使用同一注册底座但由 `SessionRuleEngine` 解释。
 * `predicate` 监视（如 `block(furnacePos).props.lit == "false"`、`block(cropPos).props.age == "7"`、`self.time_of_day == "day"`）；
 * `timer` 监视（精确按 `serverTick >= targetTick` 触发，如烧 4 个铁 = `startTick + 800`；`afterTicks` 可为 `number | Expr`）；
 * `at_tick` 可为 `number | Expr`；`any_of` 组合监视（如 `timer(800) OR furnace.lit == false`，谁先到触发谁并自动撤除该一次性 Watcher）。
-* `predicate` 只有求值为 `true` 才触发；`unknown` 不触发、等下一次事件重算（普通监视器不是安全守卫）。
+* 普通 predicate/any_of 注册时保存当前确定基线，随后 false→true 触发；Unknown 不覆盖上次确定状态。timer/at_tick 独立按到期触发，timer(0) 可立即触发。once=true 命中即移除；once=false 在确定 false 后重新武装，初始 true 不制造一条假边沿。它们不使用 Session 的响应或重武装状态机。
 * `policy: 'notify'` 写入 `alerts` 邮箱随下次工具返回带给 LLM；`policy: 'preempt'` 走 `bodyLease.preempt(2, 'watch_preempted')` 打断当前动作并交还控制权。默认 `policy = 'notify'`、`once = true`。
 * 同一时钟也驱动 `motion.steer` / `hand.hold` 的 `until` 判定：每收到 `self_tick` 或相关变更帧求值一次，命中即在 P3 内自行停止；`until` 是继续条件而非安全条件，未知时继续直到 `ticks` 到期。
 
 7. **`stale_intent` 与已见观测版本**：
-* 每个工具结果通过 `hud.observationVersion` 返回 `{ epoch, seq, serverTick }`；运行时记录最后交付版本。处理下一条具身指令时，以该已见版本为 `intentVersion`。
-* 若 `reflexEpoch` 在该版本之后前进，或反射/安全中断发生在该版本之后，普通驱动动作返回 `controlStatus:'blocked'`、`reason:'stale_intent'`，附当前 HUD 与 `alerts`，并把已见版本更新到当前。下一次调用允许发出恢复动作；不静态封死后续吃东西、倒水或移动。
-* 只读 `obs.*`、`watch`、`body.motion.stop`、`body.session.respawn` 以及 `join`/`leave`/`chat`/`command` 等元操作永远不受旧意图拦截。拦截只针对会驱动身体的普通动作。
-* `'reflex_triggered'` 只用于 `bodyLease.preempt` 与 HUD 告警，不作为普通动作的 `ActionResult.reason`；执行中保命走 `'guard_tripped'` 或 Session 中断的准确原因。
+
+* `hud.observationVersion` 为 `{epoch, seq, serverTick, intervention}`。前三者是世界观测，intervention 是本 Resident 实例的单调干预计数；与 SSE epoch 或 tick 不直接比较。Session 中断或反射可能改变身体时推进一次，反射终态再推进一次，记录起止；不能仅凭“同一 tick/seq”认定没有发生干预。
+* 外部工具调用在进入时捕获最后交付的 `intervention`；结果交付前以实际采用的新鲜事实和当前干预计数组成一个票据。只因世界自然经过若干 tick 不判陈旧。存在调用方未见的安全干预时，最外层调用第一次进入具身执行前返回一次 `blocked/stale_intent` 和当前 HUD，更新已交付票据；L2/Flow 的内部子步不重复执行这份外部准入，纯只读 Flow 不因未消费的具身意图被拦。
+* 反射尚在执行时，外部普通动作返回 busy，不将中间观察当作已经确认的反射终态；用户 stop 同时撤销已排队及在途反射，迟到回调不能重取 P0；只有新的危险事件才可再请求。反射完成后的新票据仍需交付一次。读到终态新 HUD 或收到一次 stale 拒绝后，同一危险不再反复拦截恢复动作。事件锁存、已见票据和物理停机 barrier 各司其职。
+* 只读 `obs.*`、watch 管理与等待、用户 stop、respawn 不因旧意图阻断；session.state/join/leave/chat/command 属元操作，同样不走这份意图门禁。它们仍遵守自己的取消、生命周期与权限契约。此处是接口类别约束，不重建“防御动作”名单。
+* 普通动作的执行前检查保留：当前观测可读、Scoped 条件、未撤销信号、停机已确认、窗口身份和物理合法性；Session 已锁存的危险不再作为静态准入门禁。内部反射/清理同样受这些物理约束。
+* `reflex_triggered` 仅用于干预记录和告警；Session 生存中断使用 `guard_tripped`，普通 watch 使用 `watch_preempted`，失鲜使用 `insufficient_evidence`，预算和用户取消保留各自原因。
 
 ### 6.2 L1 原子动作全表（命名空间 `obs.* / body.motion.* / body.hand.* / body.window.* / body.session.* / watch.*`）
 
 | 动作名 | 核心参数 | 语义与断言规则 |
 | --- | --- | --- |
-| `obs.look` | `{ detail?: 'brief'|'standard'|'voxel', radius?, height?, focus?, filter?, maxChars? }` | 默认值见 §3.6 `LookParams`；不占身体锁 |
-| `obs.inventory` | `{ detail?: 'summary'|'slots' }` | 默认 `detail='summary'` |
+| `obs.look` | `{ detail?: 'brief'\|'standard'\|'voxel', radius?, height?, focus?, filter?, maxChars? }` | 默认值见 §3.6 `LookParams`；不占身体锁 |
+| `obs.inventory` | `{ detail?: 'summary'\|'slots' }` | 默认 `detail='summary'` |
 | `obs.inspect` | `{ target: InspectTarget }` | 查看单目标全量状态/6面LOS/当前打开窗口所有槽位与属性 |
 | `obs.raycast` | `{ maxDistance?: number }` | 准星所指方块的精确 `{ pos, face, block }` 与实体；几何施工的唯一"我指着哪"入口 |
 | `obs.recipes` | `{ item, includeSmelting?: boolean, recipeIndex?, preferIngredients? }` | 返回权威配方并自动对照背包计算 `missing`；与 `act.work.craft` 共用选中配方身份 |
 | `obs.memory` | `{ query?, kind?, radius?, includeStale? }` | 读取 `DiscoveryGraph`（明确标 `source: 'memory'`） |
-| `body.motion.aim` | `{ target: Vec3 | { yaw, pitch } | Target }` | `controlOnly: true` |
-| `body.motion.steer` | `{ controls: ControlFlags, ticks?: number, until?: Expr }` | `ticks` 默认 100（5 秒）防无限运行；底层 20Hz 输入驱动；`until` 由内核监听 `EventBus` 命中即 `stop()` |
-| `body.motion.walk` | `{ target: Target, range?: number, profile?: WalkProfile }` | 纯步行（调 `BodyPort.motion.walk`，严禁改地形）+ `ProgressWatchdog`；双端共用 `WalkProfile` |
-| `body.motion.track` | `{ entityId: number, ticks?: number, until?: Expr }` | `ticks` 默认 100；20Hz 闭环锁头跟踪实体；受 `GuardEngine` 与 `AbortSignal` 实时抢占 |
-| `body.motion.stop` | `{}` | 立即调用 `BodyPort.motion.stop()`；P0，失败不得放行新动作 |
+| `body.motion.aim` | `{ target: Vec3 \| { yaw, pitch } \| Target }` | `controlOnly: true` |
+| `body.motion.steer` | `{ controls: ControlFlags, ticks?: number, until?: Expr, budget?: ActionBudget }` | `ticks` 默认 100（5 秒）防无限运行；底层 20Hz 输入驱动；`until` 由内核监听 `EventBus` 命中即 `stop()` |
+| `body.motion.walk` | `{ target: Target, range?: number, profile?: WalkProfile, maxNodes?, thinkTimeoutMs?, budget?: ActionBudget }` | 纯步行（调 `BodyPort.motion.walk`，严禁改地形）+ `ProgressWatchdog`；双端共用 `WalkProfile` |
+| `body.motion.track` | `{ entityId: number, ticks?: number, until?: Expr, budget?: ActionBudget }` | `ticks` 默认 100；20Hz 闭环锁头跟踪实体；受 `GuardEngine` 与 `AbortSignal` 实时抢占 |
+| `body.motion.stop` | `{}` | 经 BodyLease.stop 确认 P0 停机；失败不得放行新动作 |
 | `body.hand.select` | `{ slot: 0..8 }` | 切换快捷栏 |
-| `body.hand.mine` | `{ pos: Vec3, face?: Face }` | 内核先调 `WorldStore.raycast()` 确认合法 LOS 与最佳暴露面，再调 `BodyPort.hand.mine`；**禁穿墙、禁自动挖挡路块**；权威校验 `block@pos == air`；能力只来自 `toolCapability` |
+| `body.hand.mine` | `{ pos: Vec3, face?: Face, budget?: ActionBudget }` | 内核先调 `WorldStore.raycast()` 确认合法 LOS 与最佳暴露面，再调 `BodyPort.hand.mine`；**禁穿墙、禁自动挖挡路块**；权威校验 `block@pos == air`；能力只来自 `toolCapability` |
 | `body.hand.use_block` | `{ pos: Vec3, face?: Face, hitUv?: [number, number], hand?: Hand, sneak?: boolean }` | 精细右键方块（半砖上下、楼梯朝向、潜行贴箱放块、开窗、去皮、锄地、骨粉、倒水） |
 | `body.hand.use_entity` | `{ entityId: number, hand?: Hand, sneak?: boolean }` | 右键实体（喂食、剪毛、挤奶、骑乘、开交易） |
 | `body.hand.attack` | `{ entityId: number }` | 单次挥击（先 `aim` 到实体中心） |
-| `body.hand.hold` | `{ hand?: Hand, ticks?: number, until?: Expr }` | `ticks` 默认 100；按住使用（吃/喝/拉弓/举盾），`until` 满足或 `ticks` 到即松手 |
+| `body.hand.hold` | `{ hand?: Hand, ticks?: number, until?: Expr, budget?: ActionBudget }` | `ticks` 默认 100；按住使用（吃/喝/拉弓/举盾），`until` 满足或 `ticks` 到即松手 |
 | `body.window.click` | `{ menuSlot: number, mode: ClickMode, hotbar?: number, expectedWindowId?: number }` | 原版协议单次槽位点击（7 种原生模式）；普通槽位等 1 tick，结果槽等更新或超时；权威校验读服务端窗口事件，`expectedWindowId` 绑定本动作窗口 |
 | `body.window.button` | `{ buttonId: number, expectedWindowId?: number }` | 点击窗口按钮（附魔/切石/织布） |
 | `body.window.rename` | `{ text: string, expectedWindowId?: number }` | 铁砧重命名 |
 | `body.window.trade` | `{ index: number, expectedWindowId?: number }` | 选择村民交易项 |
 | `body.window.close` | `{ onCursorFull?: 'abort' \| 'drop', expectedWindowId?: number }` | 光标非空时先尝试内部有限 `return_cursor` 归位；无空位则按 `onCursorFull`（默认 `'abort'`）放弃或丢弃，再调 `BodyPort.window.close()`。`return_cursor` 只是内部清理原语，不暴露普通调用 |
-| `watch.add` | `{ id: string, spec: WatchSpec, policy?: 'notify'|'preempt', once?: boolean }` | 注册普通监视器或 `kind:'session'` 生存规则；Session 规则的 `true` = 危险 |
-| `watch.remove` / `watch.list` / `watch.rearm` | `{ id? }` | 管理注册与锁存；`watch.rearm(id)` 只清除该规则锁存 |
+| `watch.add` | `{ id: string, spec: WatchSpec, policy?: 'notify'\|'preempt', once?: boolean }` | 注册普通监视器或 `kind:'session'` 生存规则；Session 规则的 `true` = 危险 |
+| `watch.remove` / `watch.list` | `{ id? }` | 管理注册；remove 后 add 可显式重置 Session 锁存 |
 | `watch.await` | `{ ids?: string[], until?: Expr, maxTicks: number, guards?: GuardSpec[] }` | 受 Scoped 安全监视保护的主动等待 |
-| `body.session.chat` / `body.session.command` / `body.session.respawn` / `body.session.join` / `body.session.leave` | 同原生命周期 | 连接与元操作；不因旧意图被拦截 |
+| `body.session.state` / `body.session.chat` / `body.session.command` / `body.session.respawn` / `body.session.join` / `body.session.leave` | state 无参；chat `{message}`、command `{command}`、join 连接参数，其他无参 | 连接与元操作；不因旧意图被拦截 |
 
 ---
 
@@ -1085,17 +1111,19 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 ```
 
-### 7.2 L2 标准动作清单与精确实现规约（全部带 `report?: 'detail' | 'compact'`，默认 `'detail'`）
+### 7.2 L2 标准动作清单与精确实现规约
 
-1. **`act.nav.goto`** `{ target: Target, range = 1.5, allowMine = false, allowBridge = false, bridgeBlocks?: TagSelector | string[], maxSteps = 64, searchBudgetTicks?, stallTicks?, maxTicks?, report = 'detail' }`（`maxSteps` 是宏观路径段数上限，不是格数）
-* **Phase 1 (`pure_walk`)**：优先尝试 `body.motion.walk(pos, range, { profile })`（零破坏）。成功直接返回。
-* **Phase 2 (`terrain_nav`)**：仅当 Phase 1 返回 `no_path` 且 `allowMine || allowBridge` 为真时，才启用 `@mc-agent/stdlib` 里唯一的 `TerrainPlanner`（在当前维度 `SurfaceShell` 上跑有界 3D A*，上限 4000 节点，避开 `HazardRegistry` 危险块与流体；单次下落 ≤ `WalkProfile.maxDrop`、上台阶 ≤ 1 格）。它把路径切成"纯步行段 + 挖块 + 垫块"三类，逐段调 `body.motion.walk` / `body.hand.mine` / `act.block.place`；`TerrainPlanner` 无解即最终 `no_path` 并附 `blocker`（含 `fluidFlowDir`），绝不空转。
+所有动作共用 `report?: 'detail' | 'compact'`（默认 detail）与 `budget?: ActionBudget`，下列签名不逐行重复。L2 总时限在同一作用域内累计，子步只使用剩余预算，不每步重新获得一份完整时限；ProgressWatchdog 仍只观察对应 L1 子步。显式预算、会话默认与硬上限的解析只做一份，不能为每种动作再写超时机制。
+
+1. **`act.nav.goto`** `{ target: Target, range = 1.5, allowMine = false, allowBridge = false, bridgeBlocks?: TagSelector, profile?: WalkProfile, maxSteps = 64, maxNodes?, thinkTimeoutMs?, budget?: ActionBudget, report = 'detail' }`（`maxSteps` 是宏观路径段数上限，不是格数）
+* **Phase 1 (`pure_walk`)**：优先尝试 `body.motion.walk({target, range, profile, maxNodes, thinkTimeoutMs, budget})`（零破坏）。成功直接返回。
+* **Phase 2 (`terrain_nav`)**：仅当 Phase 1 返回 `no_path` 且 `allowMine || allowBridge` 为真时，才启用 `@mc-agent/stdlib` 里唯一的 `TerrainPlanner`（在当前维度 `SurfaceShell` 上跑有界 3D A*，上限 4000 节点，以统一风险策略和 profile 判定危险源；allowWater=false 时拒绝水，true 时只允许有可证支撑的涉水节点，不扩大为游泳。纯步行段遵守 maxDrop；涉及逐格改造的段仍只上下一级，不凭放宽落差规划够不到的挖掘）。它把路径切成"纯步行段 + 挖块 + 垫块"三类，逐段调 `body.motion.walk` / `body.hand.mine` / `act.block.place`；`TerrainPlanner` 无解即最终 `no_path` 并附 `blocker`（含 `fluidFlowDir`），绝不空转。
 * **`bridgeBlocks`**：显式选择器优先，否则使用单一会话默认；规划阶段检查库存与支撑，水/风险约束与执行阶段共用同一判定。无可用垫块或水/岩浆风险不允许时返回 `no_path`，不得边规划边猜。
-* **预算**：`searchBudgetTicks` 限制规划搜索，`stallTicks` 交给 `ProgressWatchdog`，`maxTicks` 限制总时限；三者不可相互替代。预算计算见 §8.1。
-* **极端地形边界（Fail-Fast）**：若规划阶段被流体（如逆向水流）、悬崖或预算耗尽阻断，**绝不空转**，立刻返回 `controlStatus: 'blocked'` + `blocker: { pos, block, fluidFlowDir? }`，交还 LLM 用 `obs.look(detail='voxel')` + `body.motion.steer` 或填水策略处理。
+* **预算**：maxNodes 限制搜索节点（地形规划硬上限 4000），thinkTimeoutMs 限制算路墙钟耗时；budget.stallTicks / budget.maxTicks 分别限制执行停滞与单次动作总时限，不用 serverTick 给同步搜索计时。每项单次配置先覆盖会话默认，再受本项后端硬上限约束；不能延长父 Flow 的剩余预算。
+* **失败边界**：不可通行、未知地形或搜索无解返回 blocked/no_path（证据未知则 insufficient_evidence），附已知 blocker/fluidFlowDir；执行预算耗尽返回 interrupted/budget_exceeded，保留已完成部分。不可把搜索时限、执行预算和地形阻挡一律压成 blocked，更不能空转。
 
-2. **`act.inv.equip`** `{ item: string | TagSelector, dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet', bestForBlock?: string, prefer?: string[], report = 'detail' }`
-* 读 `WorldStore.inventory` 与 `toolCapability` 判断资格；**资格与偏好分离**：资格来自实际工具标签/能力与耐久等观测，`prefer` 只在其上排序，不能把不合资格的物品选进来。
+2. **`act.inv.equip`** `{ item: string | TagSelector, dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet', invSlot?: number, bestFor?: Target, prefer?: string[], report = 'detail' }`
+* `item` 精确匹配或选择器确定候选；invSlot 可绑定实际槽位，此时必须执行该槽选择，不偷偷替换为另一把同 ID 工具。仅 bestFor 存在时解析已观测目标并使用 toolCapability 判断采掘资格。普通食物/方块/护甲装备不依赖目标方块能力；缺省按稳定槽位顺序选择，prefer 仅在合格候选内排序，明确请求不被隐含“省耐久”策略覆盖。
 * 若在快捷栏 `0..8` 且 `dest === 'hand'`，直接 `body.hand.select(slot)`；否则通过 `body.window.click(..., 'swap_hotbar')` / `'shift_left'` 完成。`dest === 'offhand'` 在窗口 0 用标准三步左键：拿起源格 → 点 `menuSlot=45` → 若光标仍有换下的旧物就点回源格。权威断言按 `dest` 分流：`hand` → `self.value.mainHand`，`offhand` → `self.value.offHand`，`head/chest/legs/feet` → `WorldStore.inventory.value` 的 `invSlot 39/38/37/36`。
 * 不保留 `TOOL_IDS`、材质等级猜测或测试回退；能力缺失返回 `insufficient_evidence` 或 Unknown，不猜“差不多能用”的工具。
 
@@ -1106,9 +1134,9 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 * `return_cursor` 只是清理原语，不暴露普通 MCP 调用；点击预算以 64 块石头为例，最坏 1 次拿起 + 64 次右键 = 65 次点击。
 
 4. **`act.block.mine`** `{ target: Target, autoApproach = true, allowModifyApproach = false, breakThrough = false, equipBest = true, report = 'detail' }`
-* 解析目标并权威确认非空气 → 若距离 > 4.5 且 `autoApproach` 则调 `act.nav.goto(range: 3.5)` → `act.inv.equip({ bestForBlock })`（能力来自 `toolCapability`）→ 调 `WorldStore.raycast()` 检查 LOS（权威，见 §3.6）：
+* 解析目标并权威确认非空气 → 若距离 > 4.5 且 `autoApproach` 则调 `act.nav.goto(range: 3.5)` → `act.inv.equip({ item: 候选选择器, bestFor: target })`（能力来自 `toolCapability`）→ 调 `WorldStore.raycast()` 检查 LOS（权威，见 §3.6）：
 * 直接可见 → `body.hand.mine(pos, bestFace)`。
-* 被遮挡且 `breakThrough = true` → 先循环挖掉挡路块（最多 4 块且拒绝挖危险/流体相邻块），再挖目标。
+* 被遮挡且 `breakThrough = true` → 先循环挖掉挡路块（最多 4 块，每次重读目标及邻格，按统一风险策略拒绝不允许的危险/流体暴露），再挖目标。
 * 被遮挡且 `breakThrough = false` → 立刻返回 `blocked_by_obstacle`。
 * 权威验证 `block@pos == air`，结果中显式附带附近新生成的掉落物列表。`correctForDrops`/基础 `destroySpeed` 只作能力与耗时参考，不是最终掉落实证；最终仍以目标变化与事件归因为准。
 
@@ -1119,49 +1147,52 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 * 计算合法参考邻块、放置面 `face`、`hitUv`（半砖看 `block.props.type`，楼梯/活板门看 `block.props.half`；`bottom` 取 `0.2`、`top` 取 `0.8`；根据 `block.props.facing` 自动调整站位或朝向）。`sneak` 默认 `true`，双端都发的潜行状态必须与协议校验一致；**不按容器名猜测**是否潜行，也不维护容器名称表。
 * `act.inv.equip` → `body.hand.use_block` → 权威断言 `match_block(pos, block)`，并校验几何/碰撞与双端潜行协议。
 
-6. **`act.nav.pillar_up`** `{ height: number, block?: BlockSpec, target?: Target, report = 'detail' }`
-* 独立的跳跃垫高高层动作：逐层检查脚下/头部碰撞与可放置支撑，使用 `body.hand.use_block` + `body.motion.steer(jump)` 完成；每层通过单格碰撞与目标格差分确认。
-* 不绕过单格碰撞、不把 `canPlace`/`canDig` 下放给 L0，也不允许用任意瞬时方块覆盖玩家。
+**自身垫高的边界**：跳跃垫高通过有界 L3 Flow 编排 `body.motion.steer` 与单格放置，在每层权威确认后继续；可使用 `lib.agent.pillar_up` 一类命名动作。本轮不新增 `act.nav.pillar_up` 或专用 MCP op，不放宽普通 place 的碰撞检查。
 
-7. **`act.work.craft`** `{ item: string, count = 1, table?: Target, autoPlaceTable = false, recipeIndex?: number, preferIngredients?: string[], report = 'detail' }`
-* 阶段 1 (`plan_recipe`)：调 `WorldStore.recipes()` 取权威配方，交给 `@mc-agent/world` 的唯一纯函数 `planRecipe(recipes, inventory, item, count, { recipeIndex, preferIngredients })` 选配方并算迭代次数 `times = ceil(count / yield)` 与是否需要 3×3；返回值包含**选中配方身份** `recipeIndex`。`obs.recipes` 与 `act.work.craft` 共用这一个函数，不得各算一遍。
+6. **`act.work.craft`** `{ item: string, count = 1, table?: Target, autoPlaceTable = false, recipeIndex?: number, preferIngredients?: string[], report = 'detail' }`
+* 阶段 1 (`plan_recipe`)：调 `WorldStore.recipes()` 取权威配方，交给 `@mc-agent/world` 的唯一纯函数 `planRecipe(recipes, inventory, item, count, { recipeIndex, preferIngredients })` 选配方并算迭代次数 `times = ceil(count / yield)` 与是否需要 3×3；返回值包含选中的 recipeIndex、recipe.id 与完整 RecipeEntry；索引相对于本次权威响应中固定排序的完整 recipes 数组，不能在候选过滤后重编号。`obs.recipes` 与 `act.work.craft` 共用这一个函数，不得各算一遍。recipeIndex 显式指定时只验证该条，不静默换配方；索引只标识该次调用读取的列表，不承诺数据包重载后仍指同一配方；实际执行和结果始终绑定计划选定的 recipe.id/内容。preferIngredients 按给定顺序选择可用替代原料，不覆盖数量/共享库存扣减约束。
 * 阶段 2 (`acquire_table`)：若需 3×3，优先找 `table` 参数或 6 格内可见 `crafting_table` 并 `act.nav.goto(range: 3.5)`；若无且 `autoPlaceTable = true` 且背包有工作台，自动在身旁空地调 `act.block.place`。
 * 阶段 3 (`open_and_craft`)：若用工作台则 `body.hand.use_block` 开窗并等 `windowId > 0`。在 `try/finally` 内：逐次用 `body.window.click` 精确摆料（**不调 Mineflayer `bot.craft**`，完全由 TS 按槽位协议点击；普通槽位 1 tick 后继续，结果槽等 `WorldStore.window` 更新，支持大批量一次放多组再 `shift_left` 取输出槽 0）→ `finally` 用内部有限 `return_cursor` 归位并 `body.window.close`。
 * 阶段 4 (`verify`)：权威背包增量校验，部分合成报 `ambiguous` 绝不报 `pass`；结果带选中配方身份。
 
-8. **`act.work.smelt_load` & `act.work.smelt_take`**（**彻底异步化，绝不阻塞死等**）
-* **`act.work.smelt_load`** `{ target: Target, input?: { item, count }, fuel?: { item, count }, watchId?: string, mode?: 'add' | 'ensure_at_least', report = 'detail' }`：
+7. **`act.work.smelt_load` & `act.work.smelt_take`**（**彻底异步化，绝不阻塞死等**）
+* **`act.work.smelt_load`** `{ target: Target, input?: { item, count }, fuel?: { item, count }, watch?: false | { id?: string, policy?: 'notify' | 'preempt' }, mode?: 'add' | 'ensure_at_least', report = 'detail' }`：
 * `act.nav.goto(range: 3.5)` → `body.hand.use_block` 开炉 → 读权威 `obs.inspect({ target: { kind: 'open_window' } })` **看清炉内现状**（已有原料/燃料/成品及 `litTime`）。三种已存在的炉型 `minecraft:furnace`、`minecraft:blast_furnace`、`minecraft:smoker` 都支持；类型由实际打开窗口决定。
 * **智能处理存量与冲突**：若炉内已有不同原料且未空，拒绝盲放并返回现状；若已有同种原料，按显式 `mode`（`add` 追加，`ensure_at_least` 保证至少）只补缺口。
 * 用 `body.window.click` 放入精确数量的 `input`（`section='input'`）与 `fuel`（`section='fuel'`）→ `try/finally` 关窗。
-* 若传入 `watchId`（或策略要求监控）：按服务端 `RecipeEntry.cookingTicks` 与待烧数量 `N` 算理论完成 tick（`now + N * cookingTicks`），通过 `watch.add` 注册**复合异步监视器**。不得把普通炉写死为 200 tick，也不得把高炉/烟熏炉写死为 100；所有耗时以权威配方为准。
+* watch 缺省使用会话 smeltWatch 默认值（默认 notify）；false 禁止注册，指定对象可覆盖 ID 与通知/抢占策略。仅需要监控时：按服务端 `RecipeEntry.cookingTicks` 与待烧数量 `N` 算理论完成 tick（`now + N * cookingTicks`），通过 `watch.add` 注册 timer 或炉火熄灭的复合监视器。predicate 按初始确定状态武装，初始 dark 不触发，lit→Unknown→dark 保留边沿，timer 独立到期；监控成功注册才返回 watch ID，注册失败必须报告，已完成装料仍附在结果中。不得把普通炉写死为 200 tick，也不得把高炉/烟熏炉写死为 100；所有耗时以权威配方为准。
 * **立即返回并释放身体**！若燃料只够烧 1.5 个却放了 4 个铁，`LevelChunkSetBlockMixin` 推送 `lit: true -> false`，Watcher 按该窗口/目标的事件触发通知 `"furnace went dark early (fuel exhausted)"`。监控是可选响应，不改变动作完成边界。
 * **`act.work.smelt_take`** `{ target: Target, takeOutput = true, takeInput = false, takeFuel = false, report = 'detail' }`：接近 → 开炉 → `body.window.click(outputSlot, 'shift_left')` → 关窗 → 返回精确取出的物品与炉内剩余状态。
 
-9. **`act.inv.transfer`** `{ target: Target, items: Array<{ item, count?, metaFilter? }>, direction: 'deposit' | 'withdraw', report }`（支持按耐久/附魔过滤，如"只取满耐久钻镐"）；每次确认后重算目的槽并保留已确认部分，超时视为未知，返回 `ambiguous` 与已确认部分。
+8. **`act.inv.transfer`** `{ target: Target, items: Array<{ item, count?, metaFilter? }>, direction: 'deposit' | 'withdraw', report }`（支持按耐久/附魔过滤，如"只取满耐久钻镐"）；每次确认后重算目的槽并保留已确认部分，超时视为未知，返回 `ambiguous` 与已确认部分。
 
-10. **`act.work.strip`** `{ target: Target, autoApproach?: boolean, allowModifyApproach?: boolean }`：用当前服务器实际 `minecraft:axes` 标签换工具，严格 LOS，要求同一 checkpoint 内目标格精确事件、actor 归因与本机确认同时成立。可达性归 `act__work`，不另开工具。
+9. **`act.work.strip`** `{ target: Target, autoApproach?: boolean, allowModifyApproach?: boolean }`：用当前服务器实际 `minecraft:axes` 标签换工具，严格 LOS，要求同一 checkpoint 内目标格精确事件、actor 归因与本机确认同时成立。可达性归 `act__work`，不另开工具。
 
-11. **`act.farm.till`** `{ target: Target }` / **`act.farm.harvest`** `{ target: Target }`：接近 → 使用服务端当前实际存在的 `minecraft:hoes` 标签换锄头（标签缺失即 Unknown，不编造名单）→ `body.hand.use_block` → 断言 `farmland` / 作物 `age`。
+10. **`act.farm.till`** `{ target: Target }`：接近 → 按实际 hoes 标签装备 → use_block → 权威确认目标变为 farmland；已是 farmland 返回 no_op。**`act.farm.harvest`** `{ target: Target }`：确认目标可收割/成熟后复用 act.block.mine，破坏与拾取分离；不照搬锄地的 use_block 路径。
 
-12. **`act.farm.plant`** `{ target: Target, seed: string, face?: Face, expectBlock?: BlockSpec, report = 'detail' }`
-* `target` 是支撑格（耕地/土壤等）；`face` 默认 `up`，作物目标格 = `target + face`。校验目标格空气、支撑几何与可支持面；`expectBlock` 可选绑定支撑格当前状态，避免把别的方块当作耕地。
-* 使用同一 `StateDiffEngine` checkpoint：必须同时满足作物目标格的完整、新鲜、本机归因目标变化，种子库存减少与消耗量一致，且窗口/版本未变；任意外因造成的“非空气 + 库存减少”不得报 pass。
-* 生存模式种子消耗与创造模式语义分别声明：创造模式不要求库存减少，但必须有目标格变化；生存模式两者都要。规范不承诺所有植物或 Mod 一概适用，未知返回 Unknown。
+11. **`act.farm.plant`** `{ target: Target, seed: string, face?: Face, expectBlock?: BlockSpec, report = 'detail' }`
+* target 是已观测支撑格，face 默认 up；作物目标格为 pos + faceDelta(face)。expectBlock 匹配的是种下后的作物目标格，不是支撑格。副作用前确认目标格空气、支撑事实与可用种子，交互后以本次权威结果确认；不宣称只靠破块能力可以预测所有种植规则。
+* 使用同一 `StateDiffEngine` checkpoint：必须同时满足作物目标格的完整、新鲜、本机归因目标变化，按所观测游戏模式检查消耗，且没有失鲜/epoch/维度证据缺口；正常的播种消耗本身不算版本失效；任意外因造成的“非空气 + 库存减少”不得报 pass。
+* 消耗规则读取 SelfState.gameMode，不能从未消耗倒推创造模式。生存模式确认一次播种的种子消耗与本机目标变化，创造模式不要求消耗但仍需同一 checkpoint 的完整、新鲜、本机归因和期望状态证据；adventure/spectator 或特殊交互无法确认时返回证据不足，不自报 pass。expectBlock 缺省时，目标当前状态仍必须与本次精确的本机 air→目标事件一致，并满足对应消费证据，不能只见某个非空气格就成功。
 
-13. **`act.inv.collect`** `{ radius = 8, filter?, maxPickups = 16, report }`：从 `WorldStore.entities` 过滤掉落物（含物品名与数量）；对每个掉落物先做短预算 `body.motion.walk`（近处 ≤2.5 格允许轻量 `body.motion.steer` 靠近）；**不可达的掉落物立刻跳过并列入 `data.unreachableDrops**`，绝不卡死。
+12. **`act.inv.collect`** `{ radius = 8, filter?, maxPickups = 16, report }`：从 `WorldStore.entities` 过滤掉落物（含物品名与数量）；对每个掉落物先做短预算 `body.motion.walk`（近处 ≤2.5 格允许轻量 `body.motion.steer` 靠近）；**不可达的掉落物立刻跳过并列入 `data.unreachableDrops**`，绝不卡死。
 
-14. **`act.work.enchant`** / **`act.work.anvil`** / **`act.work.trade`**：全部用 `body.hand.use_block/use_entity` + `body.window.click/button/rename/trade` + `body.window.close` 组合；因为服务端 Mod 已暴露附魔/耐久/改名元数据，**全部升级为真正可权威验证的 `state_effect` 动作**。`act.work.trade` 的实体来源必须是 `target: { kind: 'entity', ... }` 或真实存在的 `entityId`，`index` 必填；不得无中生有实体 ID，也不得省略动作定义中已有的 `mode` 等字段。
+13. **`act.work.enchant`** / **`act.work.anvil`** / **`act.work.trade`**：全部用 `body.hand.use_block/use_entity` + `body.window.click/button/rename/trade` + `body.window.close` 组合；因为服务端 Mod 已暴露附魔/耐久/改名元数据，**全部升级为真正可权威验证的 `state_effect` 动作**。正式签名分别为：
+  * enchant `{target: Target, item?: string, lapis?: string, option?: number, report?}`。
+  * anvil `{target: Target, item?: string, material?: string, name?: string, count?: number, report?}`。
+  * trade `{target?: Target, entityId?: number, index: number, report?}`，target 与 entityId 必须二选一，解析为已观测实体后接近。不是新增别名；统一校验须保留当前真实参数。
+  * 同一窗口中等待本操作对应的附魔/命名/交易成本与产物证据，按实际库存变化确认；任何中断与清理继续经同一 lease/barrier，不能为新参数重造一套点击流程。
 
-15. **危险与风险**：`HazardRegistry` 只登记危险源；是否接受风险由效果/装备等观测与显式策略裁决。任何动作都不得用“动作名属于安全类”绕过 LOS、碰撞、窗口身份或事件归因。
+14. **危险与风险**：`HazardRegistry` 只登记危险源；是否接受风险由效果/装备等观测与显式策略裁决。任何动作都不得用“动作名属于安全类”绕过 LOS、碰撞、窗口身份或事件归因。
 
 ---
+
 
 ## 8. L3 声明式组合引擎与知识库 (`@mc-agent/flow` & `@mc-agent/knowledge`)
 
 ### 8.1 `FlowEvaluator` 与 `StaticValidator`
 
-* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3、`params` 必须是 `ParamSchema` 闭集且能被 `paramSchemaToJsonSchema` 无损展开、`extraInvariants` 求值结果必须是 `GuardSpec[]`；`session` 规则的 `rearm.when` 只能引用 `previous`/`current` 根及其派生字段，未绑定变量静态拒绝。
+* **静态校验（零执行）**：在 `flow.validate` 与 `flow.define` 时检查：所有 `action` 是否存在于 L1/L2/已激活 L3、所有 `loop` 是否声明 `maxIters`、变量引用作用域合法性、禁止无界递归（最大嵌套深度 8）、`basis` 只接受四向、声明 `onFail:'recover'` 时必须给 `recover`、`for_each.maxRetries` ≤ 3、`params` 必须是 `ParamSchema` 闭集且能被 `paramSchemaToJsonSchema` 无损展开、`extraInvariants` 求值结果必须是 `GuardSpec[]`；`session` 规则的 `rearm` 可额外引用 previous/current RuleSample；注册时按原 Expr 规则绑定其他词法变量，未绑定变量静态拒绝。Session 响应引用的 Flow 必须 active 且有界；注册、预设加载及相关动作库变更通过装配层同一依赖校验，失效时拒绝操作或报告不可执行，不在 kernel 回退到硬编码动作。
 * **变量与三值求值**：`ExprEvaluator(expr, vars, store)` 全面支持 `$var.nested.field` 动态绑定到世界查询参数中（修复旧版 `evalPredicate` 无法读取循环变量 `vars` 的硬伤）。
 * **抢占与清理保证**：
 * `guard` 语句进入时先求值 `extraInvariants`（若有），与静态 `invariants` 合并后一起 `GuardEngine.pushScope(...)` 压栈，`finally` 中出栈；若运行中被该 scope 触发抢占，捕获 `GuardTrippedError`，自动切换到一个独立短预算上下文执行可选的 `onTrip` 应急步骤（如后退/倒水），然后返回 `controlStatus: 'interrupted'` 及已完成的子步统计。
@@ -1184,9 +1215,13 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 不存在“单次值 > 默认值 > 硬上限”的越界顺序；任何单次参数都不能超过后端硬上限。默认值见 §3.5，`ResidentConfig.flowHardLimit` 默认 `10000` 步 / `24000` tick / `600000` ms。移动动作另行区分搜索预算、停滞预算与总时限，三者都走同一 `min` 收口。
 
+* **中断边界**：for_each 的 continue/retry 与 try.catch 只能处理普通单项失败，guard/budget/watch/stale/cancel 及失鲜等任务中断必须向外传播；finally/onTrip 保留原原因，按已有独立清理 signal 与预算执行。
+
 * **Report 折叠**：`flow.run` 同样接受 `report?: 'detail' | 'compact'`。`compact` 模式下，大循环（如放 64 个方块）成功的迭代折叠为统计摘要，失败的那一次迭代自动展开完整 `detail` 轨迹。
 
 ### 8.2 预置模范 L3 动作库（声明式 JSON/YAML，同时作为项目内置标准范例）
+
+以下八条是任务范例。会话预设另外提供 lib.std.reflex_survival 这一可替换微反射 Flow：按 §6.1 只尝试已知安全退路、已有盾或零移动返回，明确绑定反射预算；不另写一种动作计划格式。它与其他内置 Flow 一起在安装 Session 规则前进入 ActionLibrary/FlowEvaluator，引用校验失败则不开放具身请求；不会增加 MCP 工具名。
 
 以下全部以 `FlowProgram` 声明式资产存放在 `packages/flow/stdlib-flows/` 中，覆盖要求的所有玩家高阶领域。内置模范库固定占 `lib.std.*`，Agent 自建动作只能落 `lib.agent.*`：
 
@@ -1239,7 +1274,7 @@ steps:
 2. **`lib.std.mine_cluster`**：`guard(无相邻岩浆 & 无近身敌对 & 血量>=8)` + `for_each(object_cells(handle))` → `act.block.mine(breakThrough: true)` → `act.inv.collect`。
 3. **`lib.std.staircase_down`**：见下例，下行 1×3 楼梯隧道。
 4. **`lib.std.farm_cycle`**：遍历耕地区域 → 成熟作物（`age == 7`）收割 + 拾取 → 补耕地（`act.farm.till`）+ 补种（`act.farm.plant`）。
-5. **`lib.std.wood_strip`**：`for_each(object_cells(logHandle))` → `act.inv.equip({ kind: 'tag', tag: 'minecraft:axes' })` → `body.hand.use_block` → 断言变为 `stripped_*`；标签缺失时返回 Unknown，不编造工具名单。
+5. **`lib.std.wood_strip`**：`for_each(object_cells(logHandle))` → `act.work.strip(target)`；复用其标签选斧、接近、LOS 与 checkpoint 后置确认，不在 Flow 再实现一遍去皮。
 6. **`lib.std.smelt_pipeline`**：对多台熔炉列表均匀分摊原料与燃料，依次调 `act.work.smelt_load` 并按权威 `cookingTicks` 挂异步 Watcher；支持普通炉、高炉、烟熏炉，不写死单一炉型耗时。
 7. **`lib.std.parkour_jump`**：`body.motion.aim` → `body.motion.steer({ forward: true, sprint: true }, until: edge)` → `body.motion.steer({ forward: true, sprint: true, jump: true }, until: on_ground)` → 断言落点。
 8. **`lib.std.combat_melee`**：`guard(hp >= 6)` + `loop(until: !entity_alive)` → `body.motion.walk(range: 2.8)` → 等待 `attack_cooldown >= 0.92` → 可选跳劈（`body.motion.steer(jump)`）→ `body.hand.attack`。
@@ -1403,7 +1438,7 @@ steps:
 
 ---
 
-## 9. 常驻进程、MCP 桥接与工具面 (`apps/agent` & `@mc-agent/mcp`)
+## 9. 常驻进程、MCP 桥接与工具面 (`apps/agent` & `@mc-agent/interfaces-mcp`)
 
 ### 9.1 固定 15 工具与内部七根
 
@@ -1413,118 +1448,81 @@ steps:
 | --- | --- | --- |
 | `obs__look` | `obs.look` | 直接 `LookParams` |
 | `obs__query` | `obs.inventory` / `obs.inspect` / `obs.raycast` / `obs.recipes` / `obs.memory` | `{ op, args, report? }` |
-| `act__nav` | 单动作 `act.nav.goto` | 直接 `GotoParams` |
-| `act__block` | `act.block.mine` / `act.block.place` / `act.nav.pillar_up` | `{ op, args, report? }` |
+| `act__nav` | 单动作 `act.nav.goto` | 直接使用 act.nav.goto 参数 |
+| `act__block` | `act.block.mine` / `act.block.place` | `{ op, args, report? }` |
 | `act__inv` | `act.inv.equip` / `act.inv.distribute` / `act.inv.collect` / `act.inv.transfer` | `{ op, args, report? }` |
 | `act__work` | `act.work.craft` / `smelt_load` / `smelt_take` / `enchant` / `anvil` / `trade` / `strip` | `{ op, args, report? }` |
 | `act__farm` | `act.farm.till` / `plant` / `harvest` | `{ op, args, report? }` |
 | `body__motion` | `body.motion.aim` / `steer` / `walk` / `track` / `stop` | `{ op, args, report? }` |
 | `body__hand` | `body.hand.select` / `mine` / `use_block` / `use_entity` / `attack` / `hold` | `{ op, args, report? }` |
 | `body__window` | `body.window.click` / `button` / `rename` / `trade` / `close` | `{ op, args, report? }` |
-| `body__session` | `body.session.join` / `leave` / `respawn` / `chat` / `command` | `{ op, args, report? }` |
-| `watch` | `watch.add` / `remove` / `list` / `rearm` / `await` | `{ op, args, report? }` |
+| `body__session` | `body.session.state` / `join` / `leave` / `respawn` / `chat` / `command` | `{ op, args, report? }` |
+| `watch` | `watch.add` / `remove` / `list` / `await` | `{ op, args, report? }` |
 | `flow__run` | 命名或内联 Flow 执行 | `{ name? , program?, params?, report?, budget? }` |
 | `flow__lib` | `flow.define` / `validate` / `list` / `inspect` / `test` / `promote` / `rollback` / `retire` | `{ op, args, report? }` |
 | `skill` | `skill.write` / `list` / `read`，以及内置只读 `flow-ir-spec` | `{ op, args, report? }` |
 
 * 内部代码、Flow IR、日志继续使用点号与七根职责；MCP 桥只按上表固定路由翻译，不再把任意内部点号自动映射为公开工具，也不保留旧 68 个别名。
-* `act.work.strip` 的可达性归入 `act__work`；`act.nav.pillar_up` 归入 `act__block` 的 `pillar_up` op。`return_cursor` 只是内部有限清理原语，不暴露普通调用入口。
+* op 是表中内部操作的最后一段（如 mine、use_block），由固定映射解析，不接受任意 method 字符串拼接。`act.work.strip` 的可达性归入 `act__work`；跳跃垫高走命名 Flow，不增加专用 op。`return_cursor` 只是内部有限清理原语，不暴露普通调用入口。
 * `flow__lib` 的 `promote` / `rollback` / `retire` 只改变可执行集合与 `inspect` 结果，不改变 MCP 工具列表、Schema、排序，也不发 `tools/list_changed`。
 * 不新增 `compact|full` 兼容开关；现有 `report: 'detail' | 'compact'` 只是结果折叠字段，不是 MCP 工具面模式。
 
 ### 9.2 Flow 生命周期与执行记账
 
 * `flow__run` 的 `name` 与 `program` 互斥：命名执行只使用存档版本；内联执行只执行本次提交的 IR，不写入版本证据。
-* 命名 `flow__run`、`flow.test` 与动态 `lib.*` 调用都经 `ResidentRuntime.runRecorded → ActionLibrary.record` 记账；每次执行一次计数，准确落在被执行版本上。
+* 外部命名 flow__run 与 flow.test 经同一 runRecorded 记账；每次外部执行一次计数，准确落在实际版本上。内部 Flow 调用命名子流不另造公开 lib 工具，也不把同一次执行重复计数。inline Flow 不因带有 name 或引用动作库就污染存档证据。
 * `flow.test` 只接受存档的 `name`/`version`，不混入 inline program；测试结果可作为晋升证据。
-* 晋升、回滚、退役沿用现有状态机与门禁；`draft` 不可执行，`active` 版本才进入可执行集合。生命周期只改变 `flow__lib` 的结果与 `inspect` 内容，不改变 15 个工具名称。
+* 晋升、回滚、退役沿用现有状态机与门禁；`draft` 只能经 flow.test 测试，不可作为普通命名调用或依赖；只有 active 进入普通可执行集合。生命周期只改变 `flow__lib` 的结果与 `inspect` 内容，不改变 15 个工具名称。
 * 动作库历史只保留 `define` / `activate` / `rollback` / `retire` 等版本生命周期事件；逐次执行证据由既有 `stats` 与有界 `recent` 维护，不另建日志、存储或轮转层。
 
 ### 9.3 `ResidentRuntime` 实例装配（零全局变量）
 
+`ResidentRuntime` 继续作为唯一装配入口，复用现有 `KernelRuntime`，不另建一套 BodyLease、Guard、Reflex 或 ActionLibrary。EventBus/WorldStore 在 world，RuleRuntime 在 kernel，Flow 执行器从装配层注入 kernel；禁止反向依赖。
+
 ```ts
-// apps/agent/src/runtime.ts
-export class ResidentRuntime {
-  readonly eventBus: EventBus;
-  readonly worldStore: WorldStore;
-  readonly diffEngine: StateDiffEngine;
-  readonly projector: ObservationProjector;
-  readonly bodyLease: BodyLease;
-  readonly ruleRuntime: RuleRuntime;
-  readonly sessionRules: SessionRuleEngine;
-  readonly guardEngine: GuardEngine;
-  readonly reflexExecutor: ReflexExecutor;     // 运行时注入，kernel 不依赖 flow
-  readonly idleReflex: IdleReflex;
-  readonly watcherManager: WatcherManager;
-  readonly kernel: Kernel;
-  readonly flowEvaluator: FlowEvaluator;
-  readonly actionLibrary: ActionLibrary;
-  readonly skillLibrary: SkillLibrary;
-  readonly registry: ToolRegistry;             // 固定 15 个 MCP 路由
-
-  constructor(
-    readonly worldPort: WorldPort,
-    readonly bodyPort: BodyPort,
-    readonly config: ResidentConfig,
-  ) {
-    this.eventBus = new EventBus(worldPort);
-    this.worldStore = new WorldStore(worldPort, this.eventBus);
-    this.diffEngine = new StateDiffEngine(this.worldStore, this.eventBus);
-    this.projector = new ObservationProjector(this.worldStore, config.projection);
-    this.bodyLease = new BodyLease(bodyPort);
-    this.ruleRuntime = new RuleRuntime(this.worldStore, this.eventBus);
-    this.sessionRules = new SessionRuleEngine(this.ruleRuntime, this.bodyLease);
-    this.guardEngine = new GuardEngine(this.ruleRuntime, this.bodyLease);
-    this.kernel = new Kernel(this);
-    this.reflexExecutor = new BoundedReflexExecutor(this.kernel, this.bodyLease, config.reflex);
-    this.watcherManager = new WatcherManager(this.ruleRuntime, this.bodyLease);
-    this.idleReflex = new IdleReflex(this.sessionRules, this.reflexExecutor, this.bodyLease);
-    this.actionLibrary = ActionLibrary.load(config.actionsPath);
-    this.skillLibrary = SkillLibrary.load(config.skillsPath);
-    this.flowEvaluator = new FlowEvaluator(this);
-    this.registry = buildFixedToolRegistry(this);
-  }
-
-  async start(): Promise<void> {
-    // 调用方已先监听 MCP socket；bootstrap 与连接都在后台，慢启动不得拖住 socket。
-    this.sessionRules.installDefaults(this.config.survivalRules);
-    await this.worldStore.bootstrap();   // 拉取 /tags 与初始快照
-    this.eventBus.start();               // 建立 SSE 流
-    this.sessionRules.start();
-    this.guardEngine.start();
-    this.watcherManager.start();
-    this.idleReflex.start();
-  }
-
-  async stop(): Promise<void> {
-    this.idleReflex.stop();
-    this.watcherManager.stop();
-    this.guardEngine.stop();
-    this.sessionRules.stop();
-    this.eventBus.stop();
-    await this.bodyPort.motion.stop().catch(() => {});
-    await this.bodyPort.session.leave?.().catch(() => {});
-  }
+export interface ResidentConfig {
+  username: string;
+  actionsPath: string;
+  skillsPath: string;
+  autoJoin?: boolean;                 // Mineflayer 默认接管入服；ClientMod 为 false
+  shellRadius?: number;
+  shellHalfHeight?: number;
+  freshnessMs?: number;
+  survivalRules: SurvivalRuleConfig[]; // 配置加载时注入完整默认预设，显式 [] 表示不预装
+  projection?: ProjectionConfig;
+  walk?: WalkProfile;
+  actionBudget?: ActionBudget;
+  thinkTimeoutMs?: number;
+  maxNodes?: number;
+  bridgeBlocks?: TagSelector;
+  smeltWatch?: false | { policy: 'notify' | 'preempt' }; // 缺省 notify
+  flowDefaultBudget?: FlowBudget;
+  flowHardLimit?: FlowBudget;
+  reflexHardLimit?: FlowBudget;       // 缺省 maxSteps=8/maxTicks=20/maxWallMs=1500；本节唯一定义
 }
-
 ```
+
+* **装配**：建立 WorldPort/BodyPort、EventBus、WorldStore、一个 KernelRuntime、统一操作目录/调用入口、FlowEvaluator、ActionLibrary/SkillLibrary，最后注入 ReflexExecutor 并生成固定 MCP 路由。所有调用点共享这些实例，复用既有差分与持久化机制；参数契约在 schema，handler 在所属层，桥只传输/翻译，不负责 ReportFormatter。
+* **启动**：固定工具表可先服务 list；具身调用在就绪前返回 insufficient_evidence。Mineflayer 先按 session.state 决定是否 join，再 bootstrap；ClientMod 不自动入服。默认 Session 规则与共享订阅在开放具身动作前完成安装，对首次新鲜快照先求值，再接续实时流；初始危险不因“规则安装晚于第一帧”遗漏。后续 bootstrap/resync、缓冲交接和再次失鲜继续沿已有 WorldStore 生命周期处理。
+* **默认来源**：配置加载层把 schema 中的移动/预算默认值和一份可编辑会话预设交给上述实例；内核、L2、驱动不各自复制一份默认名单。FlowProgram 自带预算是该程序的声明默认值，调用显式值按字段覆盖，再受会话硬上限约束。会话策略重载复用同一注册表，不重建世界状态或 MCP 列表。
+* **停止**：先禁止新的普通请求并停用规则响应，再经 KernelRuntime 的同一个 BodyLease.stop 确认身体停止；无 holder 时也要向驱动停机。随后释放 EventBus、WorldStore、规则订阅/等待者及会话。停止失败如实报告，不吞异常假装成功，不在装配层直接调用 BodyPort.motion.stop，不把永久禁用规则带入下一次独立实例。
 
 ### 9.4 MCP 参数、校验与验收门
 
-* **唯一请求封装**：多路工具使用 `{ op, args, report? }`；`obs__look` 与单动作 `act__nav` 直接使用其参数；`flow__run` 使用 `{ name?, program?, params?, report?, budget? }`，`name` 与 `program` 必须二选一。`obs__look` 与 `act__nav` 的 `report`（如有）也在请求顶层，不混入业务字段。`report` 不得与业务字段互相覆盖。
-* **Schema 与校验单一来源**：操作定义/类型契约是静态校验、运行时精确参数校验、MCP 紧凑签名与内部调用的共同来源。外部 MCP `inputSchema` 可以轻量，但不等于取消校验；当前 `runtime.call` 直接调用 handler，不能假定上游已有完整 L1/L2 校验。无效 `op`、漏字段、额外字段、错类型都必须在任何驱动副作用之前返回带 HUD 的原生回执，并给出仅该 `op` 的准确签名。
-* **动态 Flow 参数**：仍通过既有 `ParamSchema` 入口展开与校验，不得另建一套 JSON Schema。
-* **长文档**：完整 IR/Expr/Target 说明只放在一个内置只读 `flow-ir-spec` 技能中，按需读取；不维护 Skill 与 MCP Resource 两份重复正文。普通 `skill.write` 不得覆盖内置规范。
-* **短描述**：每个工具 description ≤320 字符，按实际定义裁写；示例必须核对真实字段。`act__work` 的 trade 示例只能是：
+* **唯一请求封装**：多路工具使用 `{ op, args, report? }`；`obs__look` 与单动作 `act__nav` 直接使用其参数；`flow__run` 使用 `{ name?, program?, params?, report?, budget? }`，`name` 与 `program` 必须二选一。`obs__look` 与 `act__nav` 的 `report`（如有）也在请求顶层，不混入业务字段。report 由外层单独解析，args.report 一律拒绝；只对 L2/Flow 有折叠意义，L1/观测仍返回原生 ActionResult，不在桥重新裁剪。op 必填；无参操作的 args 可省略，按空对象校验。
+* **Schema 与校验单一来源**：操作定义/类型契约是静态校验、运行时精确参数校验、MCP 紧凑签名与内部调用的共同来源。外部 MCP `inputSchema` 可以轻量，但不等于取消校验；操作目录引用 schema 契约并绑定现有 handler；外部路由和内部调用通过同一运行时校验，不把桥和 L1/L2 各写成一份校验器。无效 `op`、漏字段、额外字段、错类型都必须在任何驱动副作用之前返回带 HUD 的原生回执，并给出仅该 `op` 的准确签名。
+* **动态 Flow 参数**：仍通过 schema 的既有 ParamSchema 入口展开与校验，结果供 inspect 与运行时使用，不展开为新的公开工具 Schema。
+* **长文档**：由本规范冻结契约维护的一份完整 IR/Expr/Target 文档，通过内置只读 `flow-ir-spec` 技能提供，按需读取；不维护 Skill 与 MCP Resource 两份重复正文。普通 `skill.write` 不得覆盖内置规范。
+* **短描述**：每个工具 description ≤320 字符，按实际定义裁写；示例必须核对真实字段。`act__work` 的 trade 示例为：
 ```json
 { "op": "trade", "args": { "target": { "kind": "entity", "id": 42 }, "index": 0 } }
 ```
-或使用真实存在的 `entityId` 替代 `target`，不得无中生有；`act__work` 的 smelt_load 若动作定义含 `mode: "add" | "ensure_at_least"`，示例必须同时给出该字段。
+trade 保留既有 target / entityId 两种输入，必须二选一并绑定已观测实体；index 必填，不能只传 index 后自动猜一个村民。完整签名必须包含 smelt_load 的 mode/watch 等字段；短示例可省略可选项，不得把示例误当完整参数表。
 * **验收门**：
-1. `tools/list` 恰好包含上表 15 个名称与固定路由；使用 `Buffer.byteLength(JSON.stringify(list), 'utf8')` 测得 UTF-8 序列化字节数 ≤12000，不是 JS 字符串长度或 token 估计；每条 description ≤320 字符。
+1. `tools/list` 恰好包含上表 15 个名称与固定路由；使用 `Buffer.byteLength(JSON.stringify({tools}), 'utf8')` 对完整 tools/list 结果（包含名称、title、描述、Schema 和其他公开元数据） 测得 UTF-8 序列化字节数 ≤12000，不是 JS 字符串长度或 token 估计；每条 description ≤320 字符。
 2. `flow__lib` 的 define/test/promote/rollback/retire 前后以及 MCP 重连前后，工具名称、Schema、排序、描述内容保持一致；生命周期变化不发工具变更通知。
 3. 无效 `op`、漏字段、额外字段、错类型均零驱动调用、零副作用，返回带 HUD 的精确提示与仅该 op 的签名；正确调用走同一内部 handler/L1/L2 链。
-4. 内联 `flow__run` 不污染版本证据；命名 `flow__run`、`flow.test`、动态 `lib.*` 每次执行一次计数，落在准确版本。
+4. 内联 `flow__run` 不污染版本证据；外部命名 `flow__run`、`flow.test` 每次执行一次计数，落在准确版本。
 5. 本规范只声称降低上下文、搜索与客户端缓存变更风险；不保证 15 个工具永不被 Tool Search 选中、不保证固定 3–5 秒延迟、不保证 0ms 校验，也不保证所有客户端缓存完全不受影响。
 6. 静态工具文档可列短常用签名；完整参数由单一契约与 `flow-ir-spec` 按需提供。
 
@@ -1534,20 +1532,20 @@ export class ResidentRuntime {
 
 ### 10.1 落地阶段
 
-按依赖严格自底向上重做，每个阶段都有硬验收，绝不留死代码和临时胶水。当前 267 项离线测试通过只证明旧实现的离线事实，不构成本修订已完成的证据。
+按依赖严格自底向上重做，每个阶段都有硬验收，绝不留死代码和临时胶水。当前 267 项离线测试通过只证明旧实现的离线事实，不构成本修订已完成的证据。Phase 1–3 描述依赖层及既有验收，不要求将已完成的 S8–S14 从头重做；本轮修订只按 Phase 4A→4B→4C 迁移受影响调用链，每批替换并删除失去调用方的旧实现。
 
-1. **Phase 1 — 契约与服务端 Mod 升级**
+1. **Phase 1 — 契约与服务端 Mod 升级（依赖层说明）**
 * 实现 `@mc-agent/schema` 与 `@mc-agent/foundation`，含补齐后的 `Expr` 算子（`%`、`basis`、`vec_scale`、`grid2d_expand`）与 `QuerySpec` 查询（`crosshair`、`entities`、`block_prop` 及扩充的 `self` 字段），并按 §3.6 冻结全部契约类型（`WorldPort`/`WorldSnapshot`/`Target`/`WatchSpec`/`LookParams`/`FailureReason`/`ToolCapabilityFact`）。
 * 升级 `mods/mcagent/src/main`：补齐 `BlockState`、物品/实体/已开窗口元数据、`/raycast`、`/recipes`、`/tool_eval`、`LevelChunkSetBlockMixin` + `/stream` SSE，修复 `BlockItemPlaceMixin` 并发隐患；`EventLog` 加 `dimension` 与同 tick 合并；每 tick 对比 `inventory`/`containerMenu` 产出 `inventory_changed`/`window_changed`；熔炉 `ContainerData` accessor；`/raycast` 用 `ClipContext`。
 * 同步迁移存量资产：`.mc-agent/actions.json`、`prompts/mc-agent-system.md` 与契约测试。旧工具名与旧数据格式不加兼容层。
 * 验收：单测验证 SSE 实时推送熔炉 `lit: true -> false`、半砖 `BlockState`，以及 `/tool_eval` 对已观测目标/玩家实际槽位的版本绑定与 Unknown。
 
-2. **Phase 2 — 世界引擎、内核与双薄驱动**
+2. **Phase 2 — 世界引擎、内核与双薄驱动（依赖层说明）**
 * 实现 `@mc-agent/world`（活 `SurfaceShell`、`StateDiffEngine`、`ObservationProjector`、`ToolCapabilityCache`）与 `@mc-agent/kernel`（`BodyLease`、`RuleRuntime`、`SessionRuleEngine`、`GuardEngine`、`IdleReflex`、`ReflexExecutor` 注入点、`ProgressWatchdog`、`WatcherManager`、L1 原语）。
 * 重写精简 `MineflayerBodyAdapter` 与 `mods/mcagent/src/client`（TCP JSON-Lines + 删光 `ProductionTasks`/`ClientReads`）；双端共用 `WalkProfile`。
 * 验收：运行 `tests/conformance/` 全部一致性用例，**双后端全绿**（禁穿墙、1-tick 抢占、精准半砖、精准槽位点击、`allowWater` 仅放行水、`maxDrop`/`allowSprint` 一致）。
 
-3. **Phase 3 — L2 白盒标准库与 L3 Flow IR**
+3. **Phase 3 — L2 白盒标准库与 L3 Flow IR（依赖层说明）**
 * 实现 `@mc-agent/stdlib`（含 `GlassBoxRunner` + `detail/compact` 自动升级）与 `@mc-agent/flow` + 预置 8 个模范 L3 动作。
 * 验收四大专项测试：
 1. **`act.inv.distribute`**：64 个石头精准分解到 36 格任意非均匀组合，服务端背包 100% 匹配且光标为空。
@@ -1556,16 +1554,16 @@ export class ResidentRuntime {
 4. **`report: compact` 升级**：`act.work.craft` 成功时返回极简结果，人为挡住工作台时自动升级返回完整 `detail` 轨迹与 `failedPhase`。
 
 4. **Phase 4A — 安全模型与 HUD（代码批次，开工前由审查方交齐验收）**
-* 完成 `RuleRuntime`、默认生存 Session 规则、`watch.add/remove/list/rearm`、边沿锁存与 `previous/current` 通用重武装、P0/P1/P2/P3 仲裁、`ReflexExecutor` 注入、`stale_intent` 与已见观测版本、HUD `observationVersion`/短 `alert.data`。
-* 验收：§10.2 的场景 1–5、7、8、9；不要求实机。
+* 完成 self 的 gameMode/sneaking 权威字段及 effects 等查询读取、`RuleRuntime`、默认生存 Session 规则、`watch.add/remove/list`、边沿锁存与 `previous/current` 通用重武装、P0/P1/P2/P3 仲裁、`ReflexExecutor` 注入、`stale_intent` 与已见观测版本、HUD `observationVersion`/短 `alert.data`。
+* 验收：§10.2 的场景 1–6、11、12、14；不要求实机。
 
 5. **Phase 4B — 权威能力与动作（代码批次，开工前由审查方交齐验收）**
-* 完成 `/tool_eval`、`ToolCapabilityCache`、`act.block.mine`/`act.inv.equip`/投影共用能力、`act.block.place` 新参数、`act.nav.pillar_up`、`act.farm.plant` 语义、三种炉型与权威耗时、`bridgeBlocks`/`WalkProfile`/预算收口、`planRecipe` 配方身份。
-* 验收：§10.2 的场景 3、7–9；不要求实机。
+* 完成 `/tool_eval`、`ToolCapabilityCache`、`act.block.mine`/`act.inv.equip`/投影共用能力、`act.block.place` 新参数、`act.farm.plant` 语义、三种炉型与权威耗时、`bridgeBlocks`/`WalkProfile`/预算收口、`planRecipe` 配方身份。
+* 验收：§10.2 的场景 7–9、13、15；不要求实机。
 
 6. **Phase 4C — MCP 迁移（代码批次，开工前由审查方交齐验收）**
 * 完成固定 15 工具、`flow__run`/`flow__lib` 路由、内联/命名记账、精确参数校验、`flow-ir-spec` 单一说明源、字节与描述门禁、旧 68 别名删除；评测、提示词与真实调用方在实现切换时同步迁移到 15 工具，不保留旧别名。
-* 验收：§10.2 的场景 10；不要求实机。
+* 验收：§9.4 全部验收门与 §10.2 的场景 10；不要求实机。
 
 7. **Phase 5 — 端到端实机复测**
 * 接入 `apps/agent` 与正式 MCP，复跑 S1「从零到钻石」全链路与 benchmark 套件；在无死锁、无空转、无穿墙作弊条件下验收。实机、真实 Agent、T1/T3 与从零到钻石必须等待用户明确同意，Step 4 不自动恢复。
@@ -1574,15 +1572,20 @@ export class ResidentRuntime {
 
 | # | 场景 | 预期回执 | 后续驱动 |
 | --- | --- | --- | --- |
-| 1 | 初始即低血/身处岩浆 | Session 规则首次新鲜 `true` 触发一次 P1 中断；空闲时由受控 P0 反射自救；不得因无先前 `false` 而漏触发 | 反射完成后 HUD 带新版本；允许下一条恢复动作，但仍受规则与物理约束 |
-| 2 | 同一危险持续存在、忙碌转空闲 | 规则锁存不重复消费；不每 20 tick 反射；只有一次 P0/P1 响应 | 不因空闲重新触发；显式 `watch.rearm` 或通用 `rearm.when` 后才可有新边沿 |
-| 3 | 低血后又受新伤害 | `current.self.hp < previous.self.hp` 通用重武装清除锁存，再次触发一次；无 `sys.low_hp` 专用分支 | 新反射回执后可继续；不得把每 tick 状态当作新事件 |
+| 1 | 初始即低血/身处岩浆 | Session 规则首次新鲜 true 消费一次；忙碌按响应中断，空闲按响应执行受控 P0 反射；不得因无先前 `false` 而漏触发 | 反射完成后 HUD 带新版本；允许下一条恢复动作，但仍受规则与物理约束 |
+| 2 | 同一危险持续存在、忙碌转空闲 | 规则锁存不重复消费；不每 20 tick 反射；只有一次 P0/P1 响应 | 不因空闲重新触发；显式 remove/add 或通用 rearm 后才可有新边沿 |
+| 3 | 低血后又受新伤害 | `rearm` 由两份新鲜 RuleSample 比较 hp，只在该 self_tick 批次触发一次；无 `sys.low_hp` 专用分支 | 新反射回执后可继续；不得把每 tick 状态当作新事件 |
 | 4 | 观测流失效后恢复、再次失效 | 新鲜度不变量先阻断普通动作；`stream_reset` 全量重同步；恢复前不得用旧版本发包 | 重同步并更新已见版本后允许；再次失效仍阻断 |
 | 5 | Scoped guard 触发与 `onTrip` | 先关闭自身 scope，再执行有界应急；其他 scope、观测与物理约束保持；回执 `interrupted/guard_tripped` | `onTrip` 完成后按状态机恢复；不得持有自身 guard 继续长任务 |
-| 6 | P0 停机 stop barrier 失败 | `controlStatus:'blocked'` + `backend_error`/`stalled`，附 HUD；不得误报成功释放 | 不放行新 P3；等待恢复、用户急停或重新建立 lease |
-| 7 | `/tool_eval` 目标或库存版本失效 | Unknown/`insufficient_evidence`，不自动选工具、不把旧能力写给新目标 | 重新读取并绑定版本后才允许挖掘/装备/种植 |
+| 6 | P0 停机 stop barrier 失败 | 停机 Promise 拒绝，上层回执保留原中断及停机失败证据，附 HUD；不得误报成功释放 | 不放行新 P3；等待同一 barrier 的重试停机确认，不另建 lease 绕过 |
+| 7 | `/tool_eval` 目标或库存版本失效 | Unknown/`insufficient_evidence`，不自动选工具、不把旧能力写给新目标 | 重新读取并核验候选后才允许自动选工具；普通食物/护甲装备不受破块能力门禁影响 |
 | 8 | 种植时外因使目标格变非空气且库存减少 | 不得 `pass`；必须有同一 checkpoint 的完整、新鲜、本机归因目标变化与消耗证据，否则 `ambiguous`/`unobservable` | 允许重新读取并重试；不得把外因算作成功 |
-| 9 | 双端移动约束/预算越界 | 双端均拒绝挖穿、放置、跑酷、开门；`allowWater` 只放行水；预算按 `effective=min(...)` 截断并报 `budget_exceeded` | 可重规划；不得越过后端硬上限 |
+| 9 | 双端移动约束/预算越界 | 双端均拒绝挖穿、放置、跑酷、开门；`allowWater` 只放行水；预算先按 effective 截断，实际达到有效时限才报 budget_exceeded；参数超上限本身不代表动作已耗尽预算 | 可重规划；不得越过后端硬上限 |
 | 10 | 15 工具列表与字节门禁 | 15 个固定名称、路由、排序、描述在生命周期与重连前后稳定；UTF-8 字节 ≤12000、每条描述 ≤320；无 `tools/list_changed` | 无需重新发现工具；版本变化只影响 `flow__lib` 结果与可执行集合 |
+| 11 | 规则事件重武装与竞态 | 脱险再进入可再触发；Unknown/失鲜不构造新伤害；同一批次多规则仅一个身体响应；原子 idle 申请失败走 whenBusy | 不以 P0 抢占新动作来补做反射；普通规则变更不影响物理不变量 |
+| 12 | 启动、退出与动作边界 | Mineflayer 先 join 后 snapshot；初始规则先求值再开放具身请求；until/watchdog 只停本步；退出也经 lease 确认停机 | 正常 until 后下一步可执行；外层被撤销、stop 拒绝时零后续副作用 |
+| 13 | 工具和配方选择 | 能力批量取得含空手，缓存不在 Expr/HUD 逐格拉取；食物装备无破块查询；显式配方索引不因过滤重排，偏好不超用库存 | 过期能力/无效配方拒绝，实际选中与确认结果一致 |
+| 14 | HUD 数据与预算 | 短 alert.data 在预算内保留，超预算仅裁输出副本且标省略；源记录不变，半径配置与干预票据生效 | 不丢失原记录，也不借扩半径读取未知事实 |
+| 15 | 放置/种植语义 | 默认潜行不按容器名分支；expectBlock 匹配种下后的目标；游戏模式来自权威 self | 碰撞、窗号、LOS、归因失败不误报成功；不会把正常消费本身当版本失效 |
 
-**交付边界**：本轮只修订规范正文与必要阶段记录，不修改运行代码/测试，不启动实机、真实 Agent、T1/T3 或从零到钻石。后续三个代码批次分别按 Phase 4A/4B/4C 开工前交齐验收；本轮通过审查前不得开始任何代码批次。
+**交付边界**：本轮仅由 Codex 直接修订规范正文与必要阶段记录，不修改运行代码/测试，不启动实机、真实 Agent、T1/T3 或从零到钻石。后续三个代码批次分别按 Phase 4A/4B/4C 开工前交齐验收；规范完成核对并归档后，再单独交齐 Phase 4A 的实现验收；没有开工清单不得自行开始代码批次。
