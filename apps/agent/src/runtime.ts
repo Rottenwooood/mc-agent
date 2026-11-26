@@ -22,6 +22,8 @@ export interface ResidentConfig {
   username: string;
   actionsPath: string;
   skillsPath: string;
+  /** Mineflayer owns its join; client-mod must never auto-join. */
+  autoJoin?: boolean;
   shellRadius?: number;
   shellHalfHeight?: number;
   freshnessMs?: number;
@@ -96,14 +98,17 @@ export class ResidentRuntime {
   async start(): Promise<void> {
     if (this.started || this.stopped) return;
     this.started = true;
+    // Mineflayer owns the session join; it must precede the first observable bootstrap
+    // and stream start. Client-mod only attaches to an existing client and never joins.
+    if (this.config.autoJoin !== false) {
+      const state = await this.bodyPort.session.state().catch(() => undefined);
+      if (state?.backend === 'mineflayer') {
+        await this.bodyPort.session.join().catch((e: unknown) => console.error('[resident] body join failed:', String((e as Error)?.message ?? e)));
+      }
+    }
     await this.worldStore.bootstrap().catch((e: unknown) => console.error('[resident] bootstrap failed:', String((e as Error)?.message ?? e)));
     this.eventBus.start();
     this.kernel.start();
-    // Mineflayer owns the session join; client-mod attaches on first socket call.
-    const state = await this.bodyPort.session.state().catch(() => undefined);
-    if (state?.backend === 'mineflayer') {
-      await this.bodyPort.session.join().catch((e: unknown) => console.error('[resident] body join failed:', String((e as Error)?.message ?? e)));
-    }
   }
 
   async stop(): Promise<void> {
@@ -533,5 +538,6 @@ export function residentConfigFromEnv(): ResidentConfig {
     username: process.env.MC_USER ?? 'Bot',
     actionsPath: process.env.MCAGENT_ACTIONS ?? `${process.cwd()}/.mc-agent/actions.json`,
     skillsPath: process.env.MCAGENT_SKILLS ?? `${process.cwd()}/.mc-agent/skills.json`,
+    autoJoin: (process.env.MCAGENT_CONTROL ?? 'mineflayer') !== 'client-mod',
   };
 }
