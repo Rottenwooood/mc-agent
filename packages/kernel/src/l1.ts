@@ -279,7 +279,7 @@ export class L1Kernel {
           const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
           if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
         } else if (onCursorFull === 'drop') {
-          const dropped = await this.deps.body.window.click(-999, 'drop_stack');
+          const dropped = await this.deps.body.window.click(-999, 'left');
           if (!dropped.accepted) return dropped;
           const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
           if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };

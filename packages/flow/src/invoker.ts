@@ -1,5 +1,5 @@
-import type { ActionResult, CompoundActionResult, Expr, GuardSpec, Target, WatchSpec } from '@mc-agent/schema';
-import { L1Kernel, resolveTarget } from '@mc-agent/kernel';
+import type { ActionResult, CompoundActionResult, Expr, GuardSpec, Target, Vec3, WatchSpec } from '@mc-agent/schema';
+import { L1Kernel } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { L2_ACTIONS, StdlibActions } from '@mc-agent/stdlib';
 
@@ -48,14 +48,12 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'body.motion.stop': return k.stop();
       case 'body.hand.select': return k.select(Number(args.slot));
       case 'body.hand.mine': {
-        const pos = resolveTarget(this.world, args.target as Target);
-        if (!pos) return this.blocked('body.hand.mine', 'precondition_failed');
-        return k.mine(pos, args.face as never);
+        if (!isVec3(args.pos)) return this.blocked('body.hand.mine', 'precondition_failed');
+        return k.mine(args.pos, args.face as never);
       }
       case 'body.hand.use_block': {
-        const pos = resolveTarget(this.world, args.target as Target);
-        if (!pos) return this.blocked('body.hand.use_block', 'precondition_failed');
-        return k.useBlock(pos, args.face as never, args as never);
+        if (!isVec3(args.pos)) return this.blocked('body.hand.use_block', 'precondition_failed');
+        return k.useBlock(args.pos, args.face as never, args as never);
       }
       case 'body.hand.use_entity': return k.useEntity(Number(args.entityId), args as never);
       case 'body.hand.attack': return k.attack(Number(args.entityId));
@@ -82,6 +80,10 @@ export class KernelActionInvoker implements FlowActionInvoker {
     const hud = (await this.kernel.look({ detail: 'brief' })).hud;
     return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: 'target did not resolve', hud };
   }
+}
+
+function isVec3(value: unknown): value is Vec3 {
+  return Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number' && Number.isFinite(n));
 }
 
 const L1_NAMES = new Set([

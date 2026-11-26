@@ -17,6 +17,7 @@ const ok: Receipt = { accepted: true, code: 'ok' };
 
 export class FakeBodyPort implements BodyPort {
   readonly calls: string[] = [];
+  readonly steerControls: ControlFlags[] = [];
   stopCalls = 0;
   stopGate: Promise<void> | null = null;
   stopError: Error | null = null;
@@ -44,7 +45,10 @@ export class FakeBodyPort implements BodyPort {
 
   readonly motion: BodyPort['motion'] = {
     aim: async (target) => this.done(undefined, 'aim'),
-    steer: async (controls: ControlFlags, maxTicks: number, opts?: AbortOpts) => this.done(opts, 'steer'),
+    steer: async (controls: ControlFlags, maxTicks: number, opts?: AbortOpts) => {
+      this.steerControls.push({ ...controls });
+      return this.done(opts, 'steer');
+    },
     walk: async (pos: Vec3, opts) => this.done(opts, 'walk'),
     track: async (entityId: number, maxTicks: number, opts?: AbortOpts) => this.done(opts, 'track'),
     stop: async () => {

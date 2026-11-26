@@ -114,7 +114,7 @@ export const WOOD_STRIP: FlowProgram = {
   steps: [
     { op: 'call', action: 'act.inv.equip', args: { item: { object: { kind: 'any_of', ids: { array: ['minecraft:iron_axe', 'minecraft:diamond_axe', 'minecraft:stone_axe', 'minecraft:wooden_axe'] } } } }, report: 'compact' },
     { op: 'for_each', source: { query: { kind: 'object_cells', handle: { var: 'handle' } } }, as: 'cell', onItemFail: 'continue',
-      body: [{ op: 'call', action: 'body.hand.use_block', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } } }, report: 'compact' }] },
+      body: [{ op: 'call', action: 'body.hand.use_block', args: { pos: { var: 'cell.pos' } }, report: 'compact' }] },
   ],
 };
 

@@ -138,7 +138,7 @@ export class IdleReflex {
         if (reason === 'lava' || reason === 'hazard_block') {
           await this.body.motion.steer({ jump: true, forward: true }, 10, { signal });
         } else if (nearest) {
-          const away = awayControls(self.pos, nearest);
+          const away = awayControls(self.pos, nearest, self.yaw);
           await this.body.motion.steer(away, 12, { signal });
         } else {
           await this.body.motion.steer({ jump: true }, 6, { signal });
@@ -168,9 +168,13 @@ function nearestHostile(entities: readonly EntityFact[], from: Vec3): EntityFact
   return best;
 }
 
-function awayControls(from: Vec3, threat: EntityFact): { forward?: boolean; back?: boolean; left?: boolean; right?: boolean } {
+function awayControls(from: Vec3, threat: EntityFact, yaw: number): { forward?: boolean; back?: boolean; left?: boolean; right?: boolean } {
   const dx = from[0] - threat.pos[0];
   const dz = from[2] - threat.pos[2];
-  if (Math.abs(dx) >= Math.abs(dz)) return dx >= 0 ? { right: true } : { left: true };
-  return dz >= 0 ? { forward: true } : { back: true };
+  // SelfState.yaw is in degrees; Minecraft yaw 0 looks +Z, with local right +X.
+  const rad = yaw * Math.PI / 180;
+  const forward = -Math.sin(rad) * dx + Math.cos(rad) * dz;
+  const right = Math.cos(rad) * dx + Math.sin(rad) * dz;
+  if (Math.abs(forward) >= Math.abs(right)) return forward >= 0 ? { forward: true } : { back: true };
+  return right >= 0 ? { right: true } : { left: true };
 }

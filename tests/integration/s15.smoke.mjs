@@ -108,7 +108,10 @@ const look = await runtime.call('obs.look', { detail: 'brief' });
 if (look.effectStatus !== 'pass') throw new Error(`obs.look ${JSON.stringify(look)}`);
 const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
+const mineSchema = runtime.registry.get('body.hand.mine')?.inputSchema;
+if (mineSchema?.properties?.pos?.minItems !== 3 || mineSchema?.properties?.target || mineSchema?.required?.includes('target')) throw new Error('body.hand.mine does not expose pos:Vec3');
 const useBlockSchema = runtime.registry.get('body.hand.use_block')?.inputSchema;
+if (useBlockSchema?.properties?.pos?.minItems !== 3 || useBlockSchema?.properties?.target) throw new Error('body.hand.use_block does not expose pos:Vec3');
 if (useBlockSchema?.properties?.hitUv?.minItems !== 2 || useBlockSchema?.properties?.hitUv?.maxItems !== 2) throw new Error('hitUv is not 2D');
 await resetHand();
 const flow = await runtime.call('flow.run', {

@@ -166,6 +166,20 @@ describe('IdleReflex', () => {
     onGround: true,
   };
 
+  it('projects the away direction through the player yaw', async () => {
+    const { port, bus, store, body, lease } = await boot();
+    const reflex = new IdleReflex(store, lease, body, new AlertMailbox());
+    reflex.start();
+    port.frames.push({ kind: 'self_tick', tick: 99, dimension: 'minecraft:overworld', self: selfState({ yaw: 90 }) });
+    await sleep(20);
+    port.frames.push({ kind: 'entity_delta', seq: 1, tick: 101, dimension: 'minecraft:overworld', spawned: [creeper], updated: [], removed: [] });
+    await sleep(50);
+    expect(body.steerControls.at(-1)).toMatchObject({ forward: true });
+    reflex.stop();
+    bus.stop();
+    store.stop();
+  });
+
   it('only triggers while idle and records alert plus reflex epoch', async () => {
     const { port, bus, store, body, lease } = await boot();
     const alerts = new AlertMailbox();
