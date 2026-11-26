@@ -90,13 +90,14 @@ export class FlowEvaluator {
     return this.flows.delete(name);
   }
 
-  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>): Promise<CompoundActionResult> {
+  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>, initialHud?: AmbientHud): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;
     this.runQueue = new Promise<void>((resolve) => { release = resolve; });
     await prev.catch(() => {});
     try {
       this.budgetOverride = budget;
+      if (initialHud) this.hud = initialHud;
       return await this.runNow(program, params, report);
     } finally {
       this.budgetOverride = undefined;
@@ -204,13 +205,15 @@ export class FlowEvaluator {
           trace: this.trace,
         }, report) as CompoundActionResult;
       }
-      return formatReport(this.raw(prog.name ?? 'flow.run', 'pass', 'completed', outcome.result?.data), report) as CompoundActionResult;
+      const effect = this.trace.some((t) => t.status === 'pass') ? 'pass' : 'no_op';
+      return formatReport(this.raw(prog.name ?? 'flow.run', effect, 'completed', outcome.result?.data), report) as CompoundActionResult;
     } catch (e) {
       return this.failResult(prog.name ?? 'flow.run', 'backend_error', String((e as Error)?.message ?? e));
     }
   }
 
   private async execSteps(stmts: Stmt[], vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
+    let lastResult: FlowActionResult | undefined;
     for (const stmt of stmts) {
       if (this.cancelled) return { failed: true, reason: 'cancelled' };
       this.steps += 1;
@@ -219,9 +222,12 @@ export class FlowEvaluator {
       if (Date.now() - this.startWall > this.budget.maxWallMs) return { failed: true, reason: 'budget_exceeded' };
       const out = await this.execStmt(stmt, vars, tool);
       if (out.failed || (out.result && !actionSucceeded(out.result))) return out;
-      if (out.result) this.mergeHud(out.result);
+      if (out.result) {
+        lastResult = out.result;
+        this.mergeHud(out.result);
+      }
     }
-    return {};
+    return lastResult ? { result: lastResult } : {};
   }
 
   private async execStmt(stmt: Stmt, vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
@@ -417,7 +423,7 @@ export class FlowEvaluator {
     return this.failResult(tool, reason as never, reason);
   }
 
-  private raw(tool: string, effect: 'pass' | 'fail' | 'unobservable', control: 'completed' | 'blocked' | 'interrupted', data?: unknown, reason?: ActionResult['reason']): RawExecutionResult {
+  private raw(tool: string, effect: 'pass' | 'no_op' | 'fail' | 'unobservable' | 'ambiguous', control: 'completed' | 'blocked' | 'interrupted', data?: unknown, reason?: ActionResult['reason']): RawExecutionResult {
     return {
       tool, effectStatus: effect, controlStatus: control, data,
       ...(reason ? { reason } : {}),

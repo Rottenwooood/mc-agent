@@ -60,6 +60,8 @@ const look = await runtime.call('obs.look', { detail: 'brief' });
 if (look.effectStatus !== 'pass') throw new Error(`obs.look ${JSON.stringify(look)}`);
 const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
+const useBlockSchema = runtime.registry.get('body.hand.use_block')?.inputSchema;
+if (useBlockSchema?.properties?.hitUv?.minItems !== 2 || useBlockSchema?.properties?.hitUv?.maxItems !== 2) throw new Error('hitUv is not 2D');
 const flow = await runtime.call('flow.run', {
   program: {
     name: 'lib.agent.smoke',
@@ -68,11 +70,13 @@ const flow = await runtime.call('flow.run', {
   },
 });
 if (flow.effectStatus !== 'pass') throw new Error(`flow.run ${JSON.stringify(flow)}`);
+if (flow.hud?.tick !== 100 || !flow.hud?.self) throw new Error(`flow HUD is stale ${JSON.stringify(flow.hud)}`);
 
 // Drafts are invisible until the online gate promotes them; a same-name version update must
 // republish the exact active schema.
 const draft = { name: 'lib.agent.lifecycle', params: { foo: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] };
 const defined = await runtime.call('flow.define', { program: draft });
+if (defined.hud?.tick !== 100) throw new Error('runtime receipt lacks current HUD');
 if (defined.data?.status !== 'draft') throw new Error(`draft ${JSON.stringify(defined)}`);
 if (runtime.registry.has('lib.agent.lifecycle')) throw new Error('draft was published');
 for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'x' } });
@@ -124,6 +128,15 @@ const aUses = runtime.library.version('lib.agent.binding_a', 1)?.stats.uses ?? 0
 if (aUses !== 0) throw new Error('mismatched flow.test polluted evidence');
 const badPromote = await runtime.call('flow.promote', { name: 'lib.agent.binding_a' });
 if (badPromote.effectStatus === 'pass') throw new Error('failing version was promoted');
+
+const noChange = {
+  name: 'lib.agent.no_change',
+  steps: [{ op: 'let', name: 'x', value: 1 }],
+};
+await runtime.call('flow.define', { program: noChange });
+for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.no_change' });
+const noChangePromote = await runtime.call('flow.promote', { name: 'lib.agent.no_change' });
+if (noChangePromote.effectStatus === 'pass') throw new Error('no-op-only flow was promoted without positive effect');
 
 const budgeted = await runtime.call('flow.run', {
   program: { name: 'lib.agent.budget', budget: { maxSteps: 100 }, steps: [

@@ -166,7 +166,7 @@ export class ResidentRuntime {
   async call(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
     const tool = this.registry.get(name);
     if (!tool) {
-      return { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: `unknown tool ${name}` };
+      return { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: `unknown tool ${name}`, hud: this.hud() };
     }
     try {
       return await tool.handler(args);
@@ -177,6 +177,7 @@ export class ResidentRuntime {
         controlStatus: 'blocked',
         reason: 'backend_error',
         reasonDetail: String((e as Error)?.message ?? e),
+        hud: this.hud(),
       };
     }
   }
@@ -197,7 +198,7 @@ export class ResidentRuntime {
       this.actionTool('body.motion.stop', 'Hard-stop all body motion and item use.', object()),
       this.actionTool('body.hand.select', 'Select a hotbar slot 0..8.', object({ slot: { type: 'integer', minimum: 0, maximum: 8 } }, ['slot'])),
       this.actionTool('body.hand.mine', 'Mine the target block with strict line of sight.', object({ target, face: { enum: ['north', 'east', 'south', 'west', 'up', 'down'] } }, ['target'])),
-      this.actionTool('body.hand.use_block', 'Use a block at the target.', object({ target, face: { enum: ['north', 'east', 'south', 'west', 'up', 'down'] }, hitUv: vec3, hand: { enum: ['main', 'off'] }, sneak: { type: 'boolean' } }, ['target'])),
+      this.actionTool('body.hand.use_block', 'Use a block at the target.', object({ target, face: { enum: ['north', 'east', 'south', 'west', 'up', 'down'] }, hitUv: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }, hand: { enum: ['main', 'off'] }, sneak: { type: 'boolean' } }, ['target'])),
       this.actionTool('body.hand.use_entity', 'Use/interact with an entity.', object({ entityId: { type: 'integer' }, hand: { enum: ['main', 'off'] }, sneak: { type: 'boolean' } }, ['entityId'])),
       this.actionTool('body.hand.attack', 'Attack an entity.', object({ entityId: { type: 'integer' } }, ['entityId'])),
       this.actionTool('body.hand.hold', 'Hold a hand item for bounded ticks.', object({ hand: { enum: ['main', 'off'], default: 'main' }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true } })),
@@ -246,7 +247,7 @@ export class ResidentRuntime {
       handler: async (args) => {
         if (name === 'body.session.state') {
           const state = await this.bodyPort.session.state();
-          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', data: state };
+          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', data: state, hud: this.hud() };
         }
         if (name.startsWith('act.')) return this.invoker.invoke(name, args, { report: args.report === 'compact' ? 'compact' : 'detail' });
         return this.invoker.invoke(name, args);
@@ -294,7 +295,7 @@ export class ResidentRuntime {
         const params = (args.params as Record<string, unknown> | undefined) ?? {};
         const budget = this.budgetFrom(args);
         if (args.program && typeof args.program === 'object') {
-          return this.flow.run(args.program as FlowProgram, params, args.report === 'compact' ? 'compact' : 'detail', budget);
+          return this.flow.run(args.program as FlowProgram, params, args.report === 'compact' ? 'compact' : 'detail', budget, this.hud());
         }
         if (typeof args.name !== 'string') return this.bad('flow.run', 'name or program required');
         const active = this.library.active(args.name);
@@ -452,8 +453,8 @@ export class ResidentRuntime {
     report: 'detail' | 'compact',
     budget?: Partial<FlowBudget>,
   ) {
-    const result = await this.flow.run(program, params, report, budget);
-    const outcome = result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
+    const result = await this.flow.run(program, params, report, budget, this.hud());
+    const outcome = result.effectStatus === 'pass' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
     this.library.record(name, version, { outcome });
     return result;
   }
@@ -489,15 +490,15 @@ export class ResidentRuntime {
   }
 
   private ok(tool: string, data: unknown): Record<string, unknown> {
-    return { tool, effectStatus: 'pass', controlStatus: 'completed', data };
+    return { tool, effectStatus: 'pass', controlStatus: 'completed', data, hud: this.hud() };
   }
 
   private bad(tool: string, detail: string): Record<string, unknown> {
-    return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
+    return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud: this.hud() };
   }
 
   private fail(tool: string, detail: string): Record<string, unknown> {
-    return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
+    return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud: this.hud() };
   }
 }
 
