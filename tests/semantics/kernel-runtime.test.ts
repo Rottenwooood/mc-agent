@@ -198,7 +198,7 @@ describe('ProgressWatchdog', () => {
     const running = lease.acquire(3, 'walk', async (signal, c) => {
       controller = c;
       signal.addEventListener('abort', () => { aborted = true; }, { once: true });
-      detach = new ProgressWatchdog(store, lease, { stallTicks: 3, maxTicks: 1000, mode: 'motion' }).attach(c);
+      detach = new ProgressWatchdog(store, { stallTicks: 3, maxTicks: 1000, mode: 'motion', expire: (reason, detail) => { void lease.preempt(3, reason, detail); } }).attach(c);
       await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
     });
     await sleep(5);
@@ -493,6 +493,65 @@ describe('L1Kernel', () => {
     world.store.stop();
   });
 
+  it('holds a single-step stop barrier until the driver acknowledges', async () => {
+    const world = await boot();
+    const kernel = l1(world);
+    world.body.holdOpen = true;
+    let releaseStop!: () => void;
+    world.body.stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+    const first = kernel.steer(
+      { forward: true },
+      100,
+      'generic',
+      { op: '==', args: [{ query: { kind: 'self', field: 'food' } }, 19] },
+    );
+    await sleep(20);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ food: 19 }) });
+    await sleep(30);
+    const completedEarly = await Promise.race([first.then(() => true), sleep(20).then(() => false)]);
+    expect(completedEarly).toBe(false);
+    expect(world.body.stopCalls).toBe(1);
+    const second = await kernel.steer({ forward: true }, 100, 'generic');
+    expect(second.reason).toBe('precondition_failed');
+    expect(world.body.steerControls).toHaveLength(1);
+    releaseStop();
+    const result = await first;
+    expect(result.effectStatus).toBe('pass');
+    world.body.stopGate = null;
+    world.body.holdOpen = false;
+    const next = await kernel.steer({ forward: true }, 100, 'generic');
+    expect(next.controlStatus).toBe('completed');
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('keeps a rejected stop barrier closed until a later stop succeeds', async () => {
+    const world = await boot();
+    const kernel = l1(world);
+    world.body.holdOpen = true;
+    world.body.stopError = new Error('no stop ack');
+    const first = kernel.steer(
+      { forward: true },
+      100,
+      'generic',
+      { op: '==', args: [{ query: { kind: 'self', field: 'food' } }, 19] },
+    );
+    await sleep(20);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ food: 19 }) });
+    const failed = await first;
+    expect(failed.reason).toBe('backend_error');
+    const steers = world.body.steerControls.length;
+    const blocked = await kernel.steer({ forward: true }, 100, 'generic');
+    expect(blocked.reason).toBe('backend_error');
+    expect(world.body.steerControls).toHaveLength(steers);
+    world.body.stopError = null;
+    world.body.holdOpen = false;
+    const next = await kernel.steer({ forward: true }, 100, 'generic');
+    expect(next.controlStatus).toBe('completed');
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('awaits a false guard without holding the lease and wakes on cancellation', async () => {
     const world = await boot();
     const runtime = new KernelRuntime({ store: world.store, body: world.body });
@@ -533,6 +592,28 @@ describe('L1Kernel', () => {
     world.store.stop();
   });
 
+  it('re-arms the stale stop for a second lease after a successful resync', async () => {
+    const world = await boot({ freshnessMs: 80 });
+    const guards = new GuardEngine(world.store, world.lease);
+    guards.start();
+    const first = await holdP3(world.lease);
+    await sleep(150);
+    expect(first.aborted()).toBe(true);
+    expect(world.body.stopCalls).toBe(1);
+    await first.done;
+    world.port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 50, reason: 'subscribed' });
+    await sleep(40);
+    expect(world.store.isFresh()).toBe(true);
+    const second = await holdP3(world.lease);
+    await sleep(150);
+    expect(second.aborted()).toBe(true);
+    expect(world.body.stopCalls).toBe(2);
+    guards.stop();
+    await second.done;
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('does not abort when observations resume before the freshness deadline', async () => {
     const world = await boot({ freshnessMs: 80 });
     const guards = new GuardEngine(world.store, world.lease);
@@ -552,6 +633,40 @@ describe('L1Kernel', () => {
     await world.lease.stop();
     guards.stop();
     await done;
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('ends a watch.await on a guard unknown-tick trip without a body lease', async () => {
+    const world = await boot();
+    const runtime = new KernelRuntime({ store: world.store, body: world.body });
+    runtime.start();
+    const waiting = runtime.l1.awaitWatch({
+      maxTicks: 1000,
+      until: false,
+      guards: [{ id: 'crosshair-known', when: { query: { kind: 'crosshair' } } }],
+    });
+    for (let i = 0; i < 3; i += 1) {
+      world.port.frames.push({ kind: 'self_tick', tick: 101 + i, dimension: 'minecraft:overworld', self: selfState() });
+    }
+    const result = await waiting;
+    expect(result.reason).toBe('guard_tripped');
+    expect(runtime.lease.idle).toBe(true);
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('ends a watch.await when the observation stream goes stale without a Flow signal', async () => {
+    const world = await boot({ freshnessMs: 80 });
+    const runtime = new KernelRuntime({ store: world.store, body: world.body });
+    runtime.start();
+    const started = Date.now();
+    const result = await runtime.l1.awaitWatch({ maxTicks: 1000, until: false });
+    expect(result.reason).toBe('insufficient_evidence');
+    expect(Date.now() - started).toBeLessThan(300);
+    expect(runtime.lease.idle).toBe(true);
+    runtime.stop();
     world.bus.stop();
     world.store.stop();
   });

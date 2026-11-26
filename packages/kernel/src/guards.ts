@@ -48,6 +48,7 @@ export class GuardEngine {
   private readonly unknown = new Map<string, number>();
   private readonly unknownTick = new Map<string, number>();
   private readonly tripped = new Set<string>();
+  private readonly tripSubscribers = new Set<(trip: GuardTrip) => void>();
   private readonly unsubs: Array<() => void> = [];
   private scheduled = false;
   private started = false;
@@ -78,6 +79,12 @@ export class GuardEngine {
   stop(): void {
     this.stopped = true;
     for (const unsub of this.unsubs.splice(0)) unsub();
+  }
+
+  /** Observe a guard trip without acquiring the body lease (used by watch.await). */
+  onGuardTrip(listener: (trip: GuardTrip) => void): () => void {
+    this.tripSubscribers.add(listener);
+    return () => this.tripSubscribers.delete(listener);
   }
 
   /** Push a Flow guard scope; the returned function removes the same scope id. */
@@ -118,6 +125,11 @@ export class GuardEngine {
     }
     if (baseSafe(self, this.cfg) === false) {
       return { ready: true, safe: false, reason: 'guard_tripped', detail: 'kernel safety baseline' };
+    }
+    // A guard latched by the three-unknown-tick policy must also gate a new holder and
+    // wake a watch.await that never acquired a body lease. A later true sample clears it.
+    if (this.tripped.size > 0) {
+      return { ready: true, safe: false, reason: 'guard_tripped', detail: [...this.tripped][0] };
     }
     for (const scope of this.scopes) {
       for (const guard of scope.guards) {
@@ -187,10 +199,18 @@ export class GuardEngine {
     void this.lease.preempt(priority, 'guard_tripped', detail).catch(() => {});
     if (this.tripped.has(id)) return;
     this.tripped.add(id);
+    const trip = { guardId: id, detail };
     try {
-      this.onTrip?.({ guardId: id, detail });
+      this.onTrip?.(trip);
     } catch {
       /* callbacks must not break the guard loop */
+    }
+    for (const listener of [...this.tripSubscribers]) {
+      try {
+        listener(trip);
+      } catch {
+        /* callbacks must not break the guard loop */
+      }
     }
   }
 }

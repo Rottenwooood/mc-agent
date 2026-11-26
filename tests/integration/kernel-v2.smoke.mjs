@@ -111,7 +111,7 @@ runtime.alerts.drain();
 let stalled = false;
 const walking = runtime.lease.acquire(3, 'smoke-walk', async (signal, controller) => {
   signal.addEventListener('abort', () => { stalled = true; }, { once: true });
-  new ProgressWatchdog(store, runtime.lease, { stallTicks: 2, maxTicks: 1000, mode: 'motion' }).attach(controller);
+  new ProgressWatchdog(store, { stallTicks: 2, maxTicks: 1000, mode: 'motion', expire: (reason, detail) => { void runtime.lease.preempt(3, reason, detail); } }).attach(controller);
   await new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
 });
 await sleep(10);

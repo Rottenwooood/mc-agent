@@ -1,10 +1,9 @@
 // Event-driven progress watchdog (spec §6.1-4). No timers; only WorldStore frames count.
-// It may only end the lease it was attached to.
+// It may only end the step it was attached to; the step owner owns the physical stop.
 
 import type { Vec3 } from '@mc-agent/schema';
 import { dist } from '@mc-agent/world/v2';
 import type { WorldStore } from '@mc-agent/world/v2';
-import type { BodyLease } from './lease.js';
 
 export type WatchdogMode = 'motion' | 'mine' | 'window' | 'generic';
 
@@ -14,14 +13,13 @@ export interface WatchdogOptions {
   mode: WatchdogMode;
   /** Mine anchor; block disappearance or a change at this cell counts as progress. */
   target?: Vec3;
-  /** Stop only the attached L1 step; default is the legacy lease preemption path. */
-  abort?: (reason: 'stalled' | 'budget_exceeded', detail: string) => void;
+  /** End the attached step; the owner is responsible for the physical stop and its ack. */
+  expire: (reason: 'stalled' | 'budget_exceeded', detail: string) => void;
 }
 
 export class ProgressWatchdog {
   constructor(
     private readonly store: WorldStore,
-    private readonly lease: BodyLease,
     private readonly opts: WatchdogOptions,
   ) {}
 
@@ -37,12 +35,7 @@ export class ProgressWatchdog {
     const fail = (reason: 'stalled' | 'budget_exceeded', detail: string): void => {
       if (done || controller.signal.aborted) return;
       done = true;
-      if (this.opts.abort) {
-        this.opts.abort(reason, detail);
-        return;
-      }
-      if (this.lease.currentController !== controller) return;
-      void this.lease.preempt(3, reason, detail).catch(() => {});
+      this.opts.expire(reason, detail);
     };
 
     const tick = (serverTick: number): void => {

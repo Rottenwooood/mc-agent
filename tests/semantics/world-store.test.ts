@@ -565,4 +565,24 @@ describe('WorldStore recovery epochs and failed restores', () => {
     bus.stop();
     store.stop();
   });
+
+  it('re-arms stale notifications after a successful resync handoff', async () => {
+    const { port, bus, store } = makeStore(undefined, { freshnessMs: 60 });
+    await store.bootstrap();
+    bus.start();
+    const events: boolean[] = [];
+    store.onStaleChange((stale) => events.push(stale));
+    await settle(100);
+    expect(store.isFresh()).toBe(false);
+    expect(events).toEqual([true]);
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 50, reason: 'subscribed' });
+    await settle(30);
+    expect(store.isFresh()).toBe(true);
+    expect(events).toEqual([true, false]);
+    await settle(100);
+    expect(store.isFresh()).toBe(false);
+    expect(events).toEqual([true, false, true]);
+    bus.stop();
+    store.stop();
+  });
 });

@@ -92,6 +92,7 @@ export class WatcherManager {
     const start = this.store.serverTick;
     const watched = ids ? new Set(ids) : undefined;
     const known = watched ? new Set([...watched].filter((id) => this.watches.has(id))) : undefined;
+    if (!this.store.isFresh()) return Promise.resolve({ matched: false, ticks: 0, reason: 'insufficient_evidence' });
     const interrupted = (ticks: number): AwaitResult | undefined => {
       const reason = opts.interrupted?.();
       if (reason) return { matched: false, ticks, reason };
@@ -103,13 +104,30 @@ export class WatcherManager {
     if (until === undefined && !watched) return Promise.resolve({ matched: true, ticks: 0, reason: 'matched' });
     return new Promise<AwaitResult>((resolve) => {
       let unsub: () => void = () => {};
-      const onAbort = (): void => done({ matched: false, ticks: this.store.serverTick - start, reason: 'cancelled' });
+      let unsubStale: () => void = () => {};
+      let settled = false;
+      const onAbort = (): void => {
+        const reason = opts.signal?.reason && typeof opts.signal.reason === 'object'
+          ? (opts.signal.reason as { reason?: unknown }).reason
+          : undefined;
+        done({
+          matched: false,
+          ticks: this.store.serverTick - start,
+          reason: reason === 'guard_tripped' || reason === 'insufficient_evidence' ? reason : 'cancelled',
+        });
+      };
       const done = (result: AwaitResult): void => {
+        if (settled) return;
+        settled = true;
         unsub();
+        unsubStale();
         opts.signal?.removeEventListener('abort', onAbort);
         resolve(result);
       };
       opts.signal?.addEventListener('abort', onAbort, { once: true });
+      unsubStale = this.store.onStaleChange((stale) => {
+        if (stale) done({ matched: false, ticks: this.store.serverTick - start, reason: 'insufficient_evidence' });
+      });
       unsub = this.store.eventBus.on('self_tick', (f) => {
         const ticks = f.tick - start;
         const stop = interrupted(ticks);

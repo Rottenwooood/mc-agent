@@ -382,11 +382,26 @@ export class L1Kernel {
     const pop = opts.guards?.length
       ? this.deps.guards.pushScope({ id: scopeId, guards: opts.guards })
       : undefined;
+    const waitAbort = new AbortController();
+    const abortReason = (): 'cancelled' | 'guard_tripped' | 'insufficient_evidence' => {
+      const reason = waitAbort.signal.reason && typeof waitAbort.signal.reason === 'object'
+        ? (waitAbort.signal.reason as { reason?: unknown }).reason
+        : undefined;
+      return reason === 'guard_tripped' || reason === 'insufficient_evidence' ? reason : 'cancelled';
+    };
+    const onParentAbort = (): void => waitAbort.abort({ reason: 'cancelled' });
+    if (signal?.aborted) onParentAbort();
+    else signal?.addEventListener('abort', onParentAbort, { once: true });
+    // No body lease is held here; the guard engine's trip event is the only wake-up path
+    // for an unknown-tick trip, and the store stale event covers a silent stream.
+    const unsubTrip = this.deps.guards.onGuardTrip((trip) => {
+      waitAbort.abort({ reason: 'guard_tripped', detail: trip.detail });
+    });
     try {
       const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids, {
-        ...(signal ? { signal } : {}),
+        signal: waitAbort.signal,
         interrupted: () => {
-          if (signal?.aborted) return 'cancelled';
+          if (waitAbort.signal.aborted) return abortReason();
           const check = this.deps.guards.safetyCheck();
           if (!check.safe) {
             return check.reason === 'insufficient_evidence' ? 'insufficient_evidence' : 'guard_tripped';
@@ -400,6 +415,8 @@ export class L1Kernel {
       if (!result.matched) return this.fail('watch.await', 'budget_exceeded', `${result.ticks} ticks`);
       return this.ok('watch.await', result, true);
     } finally {
+      unsubTrip();
+      signal?.removeEventListener('abort', onParentAbort);
       pop?.();
     }
   }
@@ -495,39 +512,25 @@ export class L1Kernel {
     let untilHit = false;
     let abortReason: unknown;
     try {
-      const receipt = await this.deps.lease.runStep(priority, label, async (signal, ctl) => {
+      const receipt = await this.deps.lease.runStep(priority, label, async (signal, step) => {
         const check = this.deps.guards.safetyCheck();
         if (!SAFETY_EXEMPT.has(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
-        let stepStop: Promise<void> | undefined;
-        let stepStopError: unknown;
-        const abortStep = (reason: FailureReason, detail: string): Promise<void> => {
-          if (ctl.signal.aborted) return stepStop ?? Promise.resolve();
-          ctl.abort({ reason, detail });
-          // A step-level stop must be acknowledged before the Flow can issue the next call.
-          stepStop = this.deps.body.motion.stop().then(
-            () => undefined,
-            (error: unknown) => { stepStopError = error; },
-          );
-          return stepStop;
-        };
         const detach = mode
-          ? new ProgressWatchdog(this.deps.store, this.deps.lease, {
+          ? new ProgressWatchdog(this.deps.store, {
               stallTicks: this.cfg.stallTicks,
               maxTicks: this.cfg.maxTicks,
               mode,
               ...(target ? { target } : {}),
-              abort: (reason, detail) => { void abortStep(reason, detail); },
-            }).attach(ctl)
+              expire: (reason, detail) => { void step.cancel(reason, detail); },
+            }).attach(step.controller)
           : null;
-        const detachUntil = until ? this.untilMonitor(ctl, until, () => { untilHit = true; }, () => { void abortStep('cancelled', 'until satisfied'); }) : null;
+        const detachUntil = until ? this.untilMonitor(step.controller, until, () => { untilHit = true; }, () => { void step.cancel('cancelled', 'until satisfied'); }) : null;
         try {
           return await fn(signal);
         } finally {
-          abortReason = ctl.signal.reason;
+          abortReason = step.signal.reason;
           detach?.();
           detachUntil?.();
-          if (stepStop) await stepStop;
-          if (stepStopError) throw stepStopError;
         }
       });
       await this.settle();

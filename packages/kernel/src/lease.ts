@@ -33,6 +33,16 @@ interface LeaseEntry extends LeaseInfo {
   resolveDone: () => void;
 }
 
+export interface LeaseStep {
+  readonly signal: AbortSignal;
+  readonly controller: AbortController;
+  /**
+   * Abort one step and start/reuse the single physical stop barrier. The returned promise
+   * settles after the stop attempt; a failed stop is surfaced by runStep when the step unwinds.
+   */
+  cancel(reason: FailureReason, detail?: string): Promise<void>;
+}
+
 export class BodyLease {
   private current: LeaseEntry | null = null;
   private nextId = 1;
@@ -41,7 +51,6 @@ export class BodyLease {
   private lastPreempted: PreemptRecord | null = null;
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
-  private barrierOwner: LeaseEntry | null = null;
   private stopAck: { promise: Promise<boolean>; error?: unknown } | null = null;
   private readonly scopeContext = new AsyncLocalStorage<true>();
 
@@ -57,11 +66,6 @@ export class BodyLease {
 
   get info(): LeaseInfo | null {
     return this.current ? { id: this.current.id, priority: this.current.priority, label: this.current.label } : null;
-  }
-
-  /** The controller of the currently held lease, for ProgressWatchdog attachment. */
-  get currentController(): AbortController | null {
-    return this.current?.controller ?? null;
   }
 
   get lastPreempt(): PreemptRecord | null {
@@ -99,19 +103,16 @@ export class BodyLease {
     const can = priority === 0 || priority < cur.priority || (priority === 3 && cur.priority === 3);
     if (!can) return;
     if (cur.controller.signal.aborted) {
-      if (this.barrierOwner === cur) await this.barrier;
+      // A step-level stop may already be in flight; reuse that same physical stop and
+      // still wait for the scope to unwind before returning.
+      await this.hardStop(cur);
       return;
     }
     this.lastPreempted = { priority, reason, ...(detail !== undefined ? { detail } : {}), held: this.info };
     // The signal reason is the single source of truth for L1; do not invent a second
     // arbitration path or rewrite a cancellation into a generic "cancelled".
     cur.controller.abort({ reason, ...(detail !== undefined ? { detail } : {}) });
-    if (this.barrierOwner !== cur) {
-      const barrier = this.hardStop(cur);
-      this.barrier = barrier;
-      this.barrierOwner = cur;
-    }
-    await this.barrier;
+    await this.hardStop(cur);
   }
 
   /**
@@ -122,18 +123,46 @@ export class BodyLease {
   async runStep<T>(
     priority: LeasePriority,
     label: string,
-    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+    fn: (signal: AbortSignal, step: LeaseStep) => Promise<T>,
   ): Promise<T> {
     const outer = this.current;
-    if (!outer || this.scopeContext.getStore() !== true) return this.acquire(priority, label, fn);
+    if (!outer || this.scopeContext.getStore() !== true) {
+      return this.acquire(priority, label, async () => {
+        // A standalone step still owns a lease entry; use that entry as the parent of the
+        // step signal and the physical stop barrier.
+        return this.withStep(this.current!, fn);
+      });
+    }
+    await this.crossBarrier();
+    return this.withStep(outer, fn);
+  }
+
+  private async withStep<T>(owner: LeaseEntry, fn: (signal: AbortSignal, step: LeaseStep) => Promise<T>): Promise<T> {
     const controller = new AbortController();
-    const relay = (): void => controller.abort(outer.controller.signal.reason);
-    if (outer.controller.signal.aborted) relay();
-    else outer.controller.signal.addEventListener('abort', relay, { once: true });
+    const relay = (): void => controller.abort(owner.controller.signal.reason);
+    if (owner.controller.signal.aborted) relay();
+    else owner.controller.signal.addEventListener('abort', relay, { once: true });
+    let stopRequested: Promise<void> | undefined;
+    let stopError: unknown;
+    const step: LeaseStep = {
+      signal: controller.signal,
+      controller,
+      cancel: (reason, detail) => {
+        if (controller.signal.aborted) return stopRequested ?? Promise.resolve();
+        controller.abort({ reason, ...(detail !== undefined ? { detail } : {}) });
+        const barrier = this.beginStop();
+        // The caller (watchdog/until) does not await this; preserve the error for runStep's
+        // unwind so a rejected stop still stops the enclosing Flow.
+        stopRequested = barrier.catch((error: unknown) => { stopError = error; });
+        return stopRequested;
+      },
+    };
     try {
-      return await fn(controller.signal, controller);
+      return await fn(controller.signal, step);
     } finally {
-      outer.controller.signal.removeEventListener('abort', relay);
+      owner.controller.signal.removeEventListener('abort', relay);
+      if (stopRequested) await stopRequested;
+      if (stopError) throw stopError;
     }
   }
 
@@ -206,13 +235,12 @@ export class BodyLease {
       await this.preempt(0, 'cancelled');
       return;
     }
-    const barrier = this.stopOnly();
-    this.barrier = barrier;
-    this.barrierOwner = null;
-    await barrier;
+    await this.beginStop();
   }
 
-  private async hardStop(entry: LeaseEntry): Promise<void> {
+  /** Start or reuse the single in-flight physical stop, and expose its barrier. */
+  private beginStop(): Promise<void> {
+    if (this.barrier) return this.barrier;
     const ack: { promise: Promise<boolean>; error?: unknown } = { promise: Promise.resolve(false) };
     ack.promise = this.body.motion.stop().then(
       () => true,
@@ -222,15 +250,33 @@ export class BodyLease {
       },
     );
     this.stopAck = ack;
-    const ok = await withTimeout(ack.promise, 2000, 'body stop timed out');
-    if (!ok) {
-      throw ack.error instanceof Error ? ack.error : new Error('body stop was not acknowledged');
-    }
+    const barrier = withTimeout(ack.promise, 2000, 'body stop timed out').then((ok) => {
+      if (!ok) throw ack.error instanceof Error ? ack.error : new Error('body stop was not acknowledged');
+    });
+    this.barrier = barrier;
+    return barrier;
+  }
+
+  private async hardStop(entry: LeaseEntry): Promise<void> {
+    await this.beginStop();
     await withTimeout(entry.done, 2000, 'body stop timed out');
   }
 
   private async stopOnly(): Promise<void> {
     await withTimeout(this.body.motion.stop(), 2000, 'body stop timed out');
+  }
+
+  private async crossBarrier(): Promise<void> {
+    const prior = this.barrier;
+    if (!prior) return;
+    try {
+      await prior;
+    } catch {
+      // A failed/timed-out stop is not confirmation. Retry the physical stop; only a
+      // successful stop (or a later explicit stop) clears the barrier for a new holder.
+      await this.stopOnly();
+    }
+    if (this.barrier === prior) this.barrier = null;
   }
 
   private async claim(priority: LeasePriority, label: string): Promise<LeaseEntry> {
@@ -247,20 +293,7 @@ export class BodyLease {
         }
         throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
       }
-      if (this.barrier) {
-        const prior = this.barrier;
-        try {
-          await prior;
-        } catch {
-          // A failed/timed-out stop is not confirmation. Retry the physical stop; only a
-          // successful stop (or a later explicit stop) clears the barrier for a new holder.
-          await this.stopOnly();
-        }
-        if (this.barrier === prior) {
-          this.barrier = null;
-          this.barrierOwner = null;
-        }
-      }
+      await this.crossBarrier();
       let resolveDone!: () => void;
       const done = new Promise<void>((resolve) => {
         resolveDone = resolve;

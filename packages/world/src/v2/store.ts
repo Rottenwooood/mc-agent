@@ -280,6 +280,7 @@ export class WorldStore implements ShellSource {
       this.lastObservationWall = 0;
       if (this.buffer === buffer) this.buffer = null;
       for (const frame of buffer) this.applyFrame(frame);
+      this.touchFreshness();
       this.opts.onError?.('snapshot failed');
       this.scheduleRecoveryRetry();
       return;
@@ -322,6 +323,10 @@ export class WorldStore implements ShellSource {
       if (t !== undefined && t <= cutTick) continue;
       this.applyFrame(frame);
     }
+    // Publish freshness only after the snapshot and buffer handoff is complete; while the
+    // buffer was open isFresh() was necessarily false, so an earlier touch could not clear
+    // staleNotified and would suppress the next disconnect notification.
+    this.touchFreshness();
   }
 
   private touchFreshness(): void {
@@ -356,7 +361,6 @@ export class WorldStore implements ShellSource {
     // The snapshot tick is authoritative, including after an epoch change with a lower tick.
     this.tick = snap.serverTick;
     this.lastObservationWall = Date.now();
-    this.touchFreshness();
     const coverage = snap.coverage;
     this.selfFact = { value: snap.self!, source: 'authoritative', observedTick: snap.serverTick, coverage };
     this.inventoryMap.clear();
