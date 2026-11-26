@@ -123,3 +123,64 @@ describe('SkillLibrary: text notes (not callable)', () => {
     expect(restored.get('a')?.text).toBe('note');
   });
 });
+
+
+describe('ActionLibrary: bounded evidence without per-run history', () => {
+  const unknown = { outcome: 'unknown' as const };
+
+  it('keeps exact counters, bounded recent and constant history across mixed records', () => {
+    const lib = new ActionLibrary();
+    lib.define(def('lib.agent.evidence'));
+    const initialHistory = lib.history('lib.agent.evidence').length;
+    for (let i = 0; i < 40; i++) lib.record('lib.agent.evidence', 1, pass);
+    for (let i = 0; i < 10; i++) lib.record('lib.agent.evidence', 1, fail);
+    for (let i = 0; i < 5; i++) lib.record('lib.agent.evidence', 1, unknown);
+    const stats = lib.version('lib.agent.evidence', 1)!.stats;
+    expect(stats.uses).toBe(55);
+    expect(stats.pass).toBe(40);
+    expect(stats.fail).toBe(10);
+    expect(stats.unknown).toBe(5);
+    expect(stats.recent).toHaveLength(50);
+    expect(stats.lastUsedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(lib.history('lib.agent.evidence')).toHaveLength(initialHistory);
+  });
+
+  it('does not promote on unknown/no-op evidence and preserves rollback state', () => {
+    const lib = new ActionLibrary();
+    lib.define(def('lib.agent.unknown'));
+    for (let i = 0; i < 3; i++) lib.record('lib.agent.unknown', 1, unknown);
+    expect(lib.evaluate('lib.agent.unknown', 1).activate).toBe(false);
+
+    lib.define(def('lib.agent.rollback'));
+    for (let i = 0; i < 3; i++) lib.record('lib.agent.rollback', 1, pass);
+    lib.activate('lib.agent.rollback', 1);
+    lib.record('lib.agent.rollback', 1, fail);
+    lib.record('lib.agent.rollback', 1, fail);
+    expect(lib.get('lib.agent.rollback')!.rollbackRequired?.reason).toContain('consecutive');
+    expect(lib.history('lib.agent.rollback').map((e) => e.action)).toEqual(['define', 'activate']);
+  });
+
+  it('round-trips evidence and lifecycle without a per-run history ledger', () => {
+    const lib = new ActionLibrary();
+    lib.define(def('lib.agent.persist'));
+    for (let i = 0; i < 3; i++) lib.record('lib.agent.persist', 1, pass);
+    lib.activate('lib.agent.persist', 1);
+    lib.record('lib.agent.persist', 1, fail);
+    lib.record('lib.agent.persist', 1, { ...fail, regression: true });
+    const historyBefore = lib.history('lib.agent.persist').length;
+    const json = JSON.parse(JSON.stringify(lib.toJSON()));
+    const restored = ActionLibrary.fromJSON(json);
+    const before = restored.version('lib.agent.persist', 1)!.stats;
+    expect(before.uses).toBe(5);
+    expect(before.pass).toBe(3);
+    expect(before.fail).toBe(2);
+    expect(before.recent).toHaveLength(5);
+    expect(before.lastUsedAt).toBeTruthy();
+    expect(restored.get('lib.agent.persist')!.rollbackRequired?.version).toBe(1);
+    expect(restored.active('lib.agent.persist')?.version).toBe(1);
+    expect(restored.history('lib.agent.persist')).toHaveLength(historyBefore);
+    restored.record('lib.agent.persist', 1, pass);
+    expect(restored.version('lib.agent.persist', 1)!.stats.uses).toBe(6);
+    expect(restored.history('lib.agent.persist')).toHaveLength(historyBefore);
+  });
+});

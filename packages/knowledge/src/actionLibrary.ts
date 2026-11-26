@@ -56,7 +56,7 @@ export interface ActionVersion {
 
 export interface ActionHistoryEntry {
   at: string;
-  action: 'define' | 'activate' | 'rollback' | 'retire' | 'test';
+  action: 'define' | 'activate' | 'rollback' | 'retire';
   version: number;
   reason?: string;
 }
@@ -244,7 +244,6 @@ export class ActionLibrary {
     s.lastUsedAt = attempt.at ?? now();
 
     const rec = this.actions.get(name)!;
-    rec.history.push({ at: s.lastUsedAt, action: 'test', version, reason: attempt.outcome });
     if (rec.activeVersion === version) {
       const last2 = s.recent.slice(-2);
       if (attempt.regression || (last2.length === 2 && last2.every((o) => o === 'fail'))) {

@@ -209,6 +209,7 @@ await runtime.call('flow.define', { program: account });
 for (let i = 0; i < 3; i++) { await resetHand(); await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } }); }
 const accountPromoted = await runtime.call('flow.promote', { name: 'lib.agent.accounting' });
 if (accountPromoted.effectStatus !== 'pass') throw new Error(`accounting promote ${JSON.stringify(accountPromoted)}`);
+const accountHistory = runtime.library.history('lib.agent.accounting').length;
 const useBefore = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 await resetHand();
 await runtime.call('flow.run', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
@@ -218,6 +219,7 @@ await resetHand();
 await runtime.call('lib.agent.accounting', { item: 'minecraft:missing' });
 const useAfterLib = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 if (useAfterLib !== useAfterRun + 1) throw new Error('lib call did not record usage');
+if (runtime.library.history('lib.agent.accounting').length !== accountHistory) throw new Error('per-run action history grew');
 
 const failing = {
   name: 'lib.agent.binding_a',
@@ -248,6 +250,7 @@ const noChangeFirst = await runtime.call('flow.test', { name: 'lib.agent.no_chan
 if (!noChangeFirst.hud?.alerts?.some((a) => a.watchId === 'hud-test')) throw new Error('alert was not attached to the no-child HUD');
 const noChangeSecond = await runtime.call('flow.test', { name: 'lib.agent.no_change' });
 if (noChangeSecond.hud?.alerts?.length) throw new Error('alert was drained twice');
+if (runtime.library.version('lib.agent.no_change', 1)?.stats.unknown !== 2) throw new Error('no_op was not recorded as unknown');
 await runtime.call('flow.test', { name: 'lib.agent.no_change' });
 const noChangePromote = await runtime.call('flow.promote', { name: 'lib.agent.no_change' });
 if (noChangePromote.effectStatus === 'pass') throw new Error('no-op-only flow was promoted without positive effect');
