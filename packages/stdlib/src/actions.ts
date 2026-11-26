@@ -784,7 +784,22 @@ async function bringInvSlotToHotbar0(ctx: L2Context, invSlot: number): Promise<v
   await click(ctx, 0, 'left');
   if (windowState(ctx)?.carried !== null) {
     const cleared = await clearCursor(ctx, undefined, new Set([0]), 0);
-    if (!cleared && invSlot === 40) await click(ctx, 40, 'left');
+    if (!cleared) {
+      if (invSlot === 40) {
+        await click(ctx, 40, 'left');
+        if (windowState(ctx)?.carried !== null) {
+          throw new Error('cursor not empty after offhand swap');
+        }
+      } else {
+        // Roll back armor-slot swap so we never return with a dirty cursor.
+        await click(ctx, 0, 'left');
+        if (windowState(ctx)?.carried !== null) await click(ctx, invSlot, 'left');
+        if (windowState(ctx)?.carried !== null) {
+          throw new Error('cursor not empty after armor slot swap rollback');
+        }
+        throw new Error('inventory full; could not park displaced hotbar item');
+      }
+    }
   }
 }
 
@@ -800,8 +815,8 @@ export async function equip(
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.equip';
   const hud = ctx.hud();
-  if (args.item === undefined && args.bestFor === undefined) {
-    return fail(tool, hud, 'precondition_failed', 'item or bestFor is required');
+  if (args.item === undefined && args.bestFor === undefined && args.invSlot === undefined) {
+    return fail(tool, hud, 'precondition_failed', 'item, bestFor, or invSlot is required');
   }
   const inv = inventory(ctx);
   const dest = args.dest ?? 'hand';
@@ -888,29 +903,38 @@ export async function equip(
       const r = await ctx.kernel.select(stack.invSlot);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
     } else {
-      await bringInvSlotToHotbar0(ctx, stack.invSlot);
+      try {
+        await bringInvSlotToHotbar0(ctx, stack.invSlot);
+      } catch (e) {
+        return fail(tool, hud, 'precondition_failed', String((e as Error)?.message ?? e));
+      }
       const r = await ctx.kernel.select(0);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
     }
-  } else if (dest === 'offhand') {
-    const win = windowState(ctx);
-    if (win && win.windowId > 0) {
-      const closed = await closeWindowCleanup(ctx, win.windowId);
-      if (!closed) return fail(tool, hud, 'effect_not_observed', 'failed to close container before offhand equip');
-    }
-    await click(ctx, stack.invSlot, 'left');
-    await ctx.kernel.click(45, 'left');
-    // If an old offhand item remains on the cursor, put it back into the source slot.
-    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   } else {
     const win = windowState(ctx);
     if (win && win.windowId > 0) {
       const closed = await closeWindowCleanup(ctx, win.windowId);
-      if (!closed) return fail(tool, hud, 'effect_not_observed', 'failed to close container before armor equip');
+      if (!closed) return fail(tool, hud, 'effect_not_observed', `failed to close container before ${dest} equip`);
     }
+    const targetMenuSlot = dest === 'offhand' ? INVENTORY_MENU.offhand : menuForInv(ctx, armorInvSlot);
     await click(ctx, stack.invSlot, 'left');
-    await ctx.kernel.click(menuForInv(ctx, armorInvSlot), 'left');
-    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
+    await ctx.kernel.click(targetMenuSlot, 'left');
+    if (windowState(ctx)?.carried !== null) {
+      // Only return a displaced stack to the source slot when it belongs to general inventory
+      // (0..35), or to offhand (40) when equipping back to armor. Otherwise park into 0..35.
+      if (stack.invSlot <= 35) {
+        await click(ctx, stack.invSlot, 'left');
+      }
+      if (windowState(ctx)?.carried !== null) {
+        const parked = await clearCursor(ctx, undefined, new Set(), 0);
+        if (!parked && windowState(ctx)?.carried !== null) {
+          await checkedClick(ctx, targetMenuSlot, 'left');
+          if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
+          return fail(tool, hud, 'precondition_failed', 'no empty slot for displaced item');
+        }
+      }
+    }
   }
 
   const after = await waitInventory(ctx, (inv2) => {

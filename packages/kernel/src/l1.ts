@@ -127,7 +127,7 @@ class SafetyBlocked extends Error {
 export class L1Kernel {
   private lastReturnTicket: ReflexTicket;
   private readonly intentContext = new AsyncLocalStorage<IntentContext>();
-  private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number }>();
+  private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number; explicitMaxTicks?: number }>();
   private readonly parentBudgetContext = new AsyncLocalStorage<{ startTick: number; maxTicks: number }>();
   private readonly cfg: L1Config;
 
@@ -202,18 +202,26 @@ export class L1Kernel {
       }
       maxTicks = Math.min(maxTicks, remaining);
     }
-    return this.budgetContext.run({ startTick: nowTick, stallTicks: resolved.stallTicks, maxTicks }, fn);
+    const explicitMaxTicks = explicitBudget?.maxTicks !== undefined
+      ? Math.min(resolved.maxTicks, maxTicks)
+      : parent?.explicitMaxTicks;
+    return this.budgetContext.run({
+      startTick: nowTick,
+      stallTicks: resolved.stallTicks,
+      maxTicks,
+      ...(explicitMaxTicks !== undefined ? { explicitMaxTicks } : {}),
+    }, fn);
   }
 
   private effectiveBudget(explicit?: ActionBudget): ResolvedActionBudget | { error: ActionResult['reason']; detail: string } {
     const scope = this.budgetContext.getStore();
     const outerFlow = this.parentBudgetContext.getStore();
     const defaults = this.sessionBudgetDefaults();
-    // Inherit stallTicks from an active L2 scope, but keep child maxTicks anchored
-    // to session defaults (or explicit step budget) and only clamp to remaining parent headroom.
+    // Inherit stallTicks and explicit L2 maxTicks from an active L2 scope, while keeping
+    // unbudgeted sub-steps inside Flow anchored to session defaults and capped by remaining headroom.
     const fallback: ActionBudget = {
       stallTicks: scope?.stallTicks ?? defaults.stallTicks,
-      maxTicks: defaults.maxTicks,
+      maxTicks: scope?.explicitMaxTicks ?? defaults.maxTicks,
     };
     let resolved: ResolvedActionBudget;
     try {

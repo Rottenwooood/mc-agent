@@ -282,6 +282,8 @@ describe('MineflayerBodyAdapter', () => {
     set(0, 63, 1, waterId, 'empty');
     set(0, 64, 1, waterId, 'empty');
     set(0, 65, 1, airId, 'empty');
+    // Neighbor [0,64,-1]: surface water swimming (feet=air, below=water) -> rejected!
+    set(0, 63, -1, waterId, 'empty');
 
     let capturedMoves: any;
     const bot = {
@@ -291,11 +293,10 @@ describe('MineflayerBodyAdapter', () => {
       world: { minY: -64 },
       entity: { position: new Vec3(0.5, 64, 0.5) },
       blockAt: (p: any) => {
-        const x = Math.floor(p.x);
-        const y = Math.floor(p.y);
-        const z = Math.floor(p.z);
-        const e = grid.get(`${x},${y},${z}`) ?? { id: airId, bb: 'empty' as const };
-        return blockEntry(e.id, e.bb, new Vec3(x, y, z));
+        // Real mineflayer calls p.floored(); passing plain {x,y,z} objects must fail here too.
+        const fp = p.floored();
+        const e = grid.get(`${fp.x},${fp.y},${fp.z}`) ?? { id: airId, bb: 'empty' as const };
+        return blockEntry(e.id, e.bb, fp);
       },
       pathfinder: { setMovements: (m: any) => { capturedMoves = m; } },
     };
@@ -305,5 +306,6 @@ describe('MineflayerBodyAdapter', () => {
     const neighbors = capturedMoves.getNeighbors(new Vec3(0, 64, 0));
     expect(neighbors.some((m: any) => m.x === 1 && m.y === 64 && m.z === 0)).toBe(true);
     expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === 1)).toBe(false);
+    expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === -1)).toBe(false);
   });
 });

@@ -1064,8 +1064,12 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     expect(preferredRecipe?.recipeId).toBe('birch_sticks');
 
     // 3. TerrainPlanner blocks dy=+1 when from.y+2 is solid and dy=-1 when to.y+2 is solid.
+    const walkedTo: Vec3[] = [];
     const body = new FakeBodyPort();
-    body.motion.walk = async () => ({ accepted: false, code: 'no_path', detail: 'no_path' });
+    body.motion.walk = async (pos) => {
+      walkedTo.push(pos);
+      return { accepted: false, code: 'no_path', detail: 'no_path' };
+    };
     const clearSetup = async () => {
       port.frames.push({
         kind: 'inventory_changed',
@@ -1079,7 +1083,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       await sleep(20);
     };
     await clearSetup();
-    const { port: p2, bus: b2, store: s2 } = await makeLiveStore(
+    const { port: p2, bus: b2, store: s2, blockState: bs2 } = await makeLiveStore(
       [{ invSlot: 0, item: 'minecraft:cobblestone', count: 4 }],
       [
         { pos: [0, 63, 0], spec: { id: 'minecraft:stone' }, solid: true },
@@ -1089,11 +1093,9 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
         { pos: [1, 64, 0], spec: { id: 'minecraft:stone' }, solid: true },
         { pos: [1, 65, 0], spec: { id: 'minecraft:air' }, solid: false },
         { pos: [1, 66, 0], spec: { id: 'minecraft:air' }, solid: false },
-        { pos: [1, 62, 0], spec: { id: 'minecraft:stone' }, solid: true },
-        { pos: [1, 63, 0], spec: { id: 'minecraft:air' }, solid: false }, // dy=-1 landing, but [1,65,0] isn't clear? test both below
-        { pos: [0, 63, 1], spec: { id: 'minecraft:stone' }, solid: true },
+        { pos: [0, 63, 1], spec: { id: 'minecraft:air' }, solid: false }, // dy=-1 landing cell is open air!
         { pos: [0, 64, 1], spec: { id: 'minecraft:air' }, solid: false },
-        { pos: [0, 65, 1], spec: { id: 'minecraft:stone' }, solid: true }, // blocks dy=-1 head clearance when dropping from [0,64,0] to [0,63,1]!
+        { pos: [0, 65, 1], spec: { id: 'minecraft:stone' }, solid: true }, // blocks dy=-1 head clearance (dropY = from.y + 1)!
         { pos: [0, 62, 1], spec: { id: 'minecraft:stone' }, solid: true },
       ],
     );
@@ -1108,13 +1110,51 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
         allowBridge: false,
       });
       expect(blockedStepUp.reason).toBe('no_path');
+      expect((blockedStepUp.evidence?.find((e) => e.claim === 'terrain_blocker')?.value as { pos?: Vec3 })?.pos).toEqual([0, 66, 0]);
 
       const blockedDrop = await std2.invoke('act.nav.goto', {
         target: { kind: 'cell', pos: [0, 63, 1] },
         range: 0,
-        allowBridge: true,
+        allowMine: false,
+        allowBridge: false,
       });
       expect(blockedDrop.reason).toBe('no_path');
+
+      // Flipping only [0, 65, 1] from stone -> air unblocks the dy=-1 drop to [0, 63, 1].
+      walkedTo.length = 0;
+      body.motion.walk = async (pos) => {
+        walkedTo.push(pos);
+        return { accepted: true, code: 'ok' };
+      };
+      // First walk call in act.nav.goto is pure_walk; only fail pure_walk to [0,63,1] if terrain planner wasn't reached,
+      // then verify terrain planner steps to [0,63,1].
+      let walkCount = 0;
+      body.motion.walk = async (pos) => {
+        walkCount += 1;
+        if (walkCount === 1) return { accepted: false, code: 'no_path', detail: 'pure walk blocked' };
+        walkedTo.push(pos);
+        return { accepted: true, code: 'ok' };
+      };
+      bs2.set('0,65,1', { pos: [0, 65, 1], spec: { id: 'minecraft:air' }, solid: false });
+      p2.frames.push({
+        kind: 'block_changed',
+        seq: 5,
+        tick: 105,
+        dimension: 'minecraft:overworld',
+        pos: [0, 65, 1],
+        before: { id: 'minecraft:stone' },
+        after: { id: 'minecraft:air' },
+        actor: 'Agent',
+      });
+      await sleep(25);
+      const unblockedDrop = await std2.invoke('act.nav.goto', {
+        target: { kind: 'cell', pos: [0, 63, 1] },
+        range: 0,
+        allowMine: false,
+        allowBridge: true,
+      });
+      expect(unblockedDrop.effectStatus).toBe('pass');
+      expect(walkedTo).toContainEqual([0, 63, 1]);
     } finally {
       await rt2.stop();
       p2.frames.end();
@@ -1236,6 +1276,206 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       p3.frames.end();
       b3.stop();
       s3.stop();
+      port.frames.end();
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('guards cursor rollback on full-inv armor equip, accepts invSlot-only equip, propagates explicit L2 maxTicks, and catches exhausted nested Flow budget', async () => {
+    const fullInv: InvItemStack[] = Array.from({ length: 36 }, (_, i) => ({
+      invSlot: i,
+      item: i === 2 ? 'minecraft:iron_pickaxe' : 'minecraft:stone',
+      count: 1,
+    }));
+    fullInv.push({ invSlot: 38, item: 'minecraft:iron_chestplate', count: 1 });
+    fullInv.push({ invSlot: 40, item: 'minecraft:shield', count: 1 });
+
+    const { port, bus, store } = await makeLiveStore(fullInv, [{ pos: [2, 64, 0], spec: { id: 'minecraft:stone' }, solid: true }]);
+    let seq = 1;
+    const armorSlots = new Set([5, 6, 7, 8]);
+    const invSlotToMenu = new Map<number, number>([[38, 6], [40, 45]]);
+    for (let i = 0; i < 9; i += 1) invSlotToMenu.set(i, 36 + i);
+    for (let i = 9; i < 36; i += 1) invSlotToMenu.set(i, i);
+    const menuToInv = new Map<number, number>([...invSlotToMenu.entries()].map(([k, v]) => [v, k]));
+
+    const makeWindowSlots = () => [...invSlotToMenu.entries()].map(([invIndex, menuSlot]) => {
+      const st = (store.inventory?.value ?? []).find((x) => x.invSlot === invIndex);
+      return {
+        menuSlot,
+        section: invIndex === 40 ? 'offhand' as const : invIndex >= 36 ? 'armor' as const : invIndex < 9 ? 'hotbar' as const : 'main' as const,
+        invIndex,
+        stack: st ? { item: st.item, count: st.count } : null,
+      };
+    });
+    port.frames.push({
+      kind: 'window_changed',
+      seq: ++seq,
+      tick: 100,
+      window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: makeWindowSlots() },
+    });
+    const body = new FakeBodyPort();
+    body.window.click = async (menuSlot, mode) => {
+      if (mode !== 'left') return { accepted: false, code: 'rejected' };
+      const invSlot = menuToInv.get(menuSlot);
+      const win = store.window!.value!;
+      if (invSlot === undefined) return { accepted: false, code: 'invalid_window' };
+      const existing = (store.inventory?.value ?? []).find((s) => s.invSlot === invSlot) ?? null;
+      // Non-armor item cannot be placed back into armor slot (36..39).
+      if (armorSlots.has(menuSlot) && win.carried && !win.carried.item.includes('chestplate')) {
+        return { accepted: false, code: 'rejected', detail: 'non-armor cannot go into armor slot' };
+      }
+      const nextCarried = existing ? { item: existing.item, count: existing.count } : null;
+      const afterStack = win.carried ? { item: win.carried.item, count: win.carried.count } : null;
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: ++seq,
+        tick: store.serverTick + 1,
+        slotDiffs: [{ invSlot, before: existing ? { item: existing.item, count: existing.count } : null, after: afterStack }],
+      });
+      await sleep(10);
+      port.frames.push({
+        kind: 'window_changed',
+        seq: ++seq,
+        tick: store.serverTick + 1,
+        window: { ...win, carried: nextCarried, slots: makeWindowSlots() },
+      });
+      return { accepted: true, code: 'ok' };
+    };
+    body.hand.select = async (slot) => {
+      const st = (store.inventory?.value ?? []).find((s) => s.invSlot === slot);
+      port.frames.push({
+        kind: 'self_tick',
+        tick: store.serverTick + 1,
+        dimension: 'minecraft:overworld',
+        self: selfState({
+          mainHand: st ? { item: st.item, count: st.count } : null,
+          offHand: (store.inventory?.value ?? []).find((s) => s.invSlot === 40) ?? null,
+        }),
+      });
+      return { accepted: true, code: 'ok' };
+    };
+    let walkTicksDone = false;
+    body.motion.walk = async (_pos, opts) => {
+      if (walkTicksDone) return { accepted: true, code: 'ok' };
+      return await new Promise((resolve) => {
+        opts.signal?.addEventListener('abort', () => resolve({ accepted: false, code: 'cancelled' }), { once: true });
+        setTimeout(() => resolve({ accepted: true, code: 'ok' }), 120);
+      });
+    };
+
+    await sleep(25);
+    const runtime = new KernelRuntime({ store, body, selfName: 'Agent', l1: { actionBudget: { stallTicks: 50, maxTicks: 100 } } });
+    const stdlib = new StdlibActions(runtime.l1, store, runtime.lease, 'Agent', runtime.l1.defaults);
+    const invoker = new KernelActionInvoker(runtime.l1, store);
+    const flow = new FlowEvaluator({ store, actions: invoker, lease: runtime.lease, hud: runtime.l1.hud() });
+    await runtime.start();
+    try {
+      // 1. invSlot-only equip without `item` or `bestFor`.
+      const bySlot = await stdlib.invoke('act.inv.equip', { invSlot: 2 });
+      expect(bySlot.effectStatus).toBe('pass');
+
+      // 2. Full inventory (0..35 all full): armor 38 -> hand rolls back cleanly with empty cursor.
+      const fullFail = await stdlib.invoke('act.inv.equip', { invSlot: 38, dest: 'hand' });
+      expect(fullFail.reason).toBe('precondition_failed');
+      expect(store.window?.value?.carried).toBeNull();
+
+      // 3. Open slot 9 in 0..35, equip chestplate 38 -> offhand while offhand holds shield: shield parks cleanly in 9.
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: ++seq,
+        tick: store.serverTick + 1,
+        slotDiffs: [{ invSlot: 9, before: { item: 'minecraft:stone', count: 1 }, after: null }],
+      });
+      await sleep(25);
+      port.frames.push({
+        kind: 'window_changed',
+        seq: ++seq,
+        tick: store.serverTick + 1,
+        window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: makeWindowSlots() },
+      });
+      await sleep(25);
+      const originalClick = body.window.click;
+      body.window.click = async (menuSlot, mode, hotbar) => {
+        const res = await originalClick(menuSlot, mode, hotbar);
+        const off = (store.inventory?.value ?? []).find((s) => s.invSlot === 40);
+        port.frames.push({
+          kind: 'self_tick',
+          tick: store.serverTick + 1,
+          dimension: 'minecraft:overworld',
+          self: selfState({
+            mainHand: { item: 'minecraft:iron_pickaxe', count: 1 },
+            offHand: off ? { item: off.item, count: off.count } : null,
+          }),
+        });
+        return res;
+      };
+      const armorOffhand = await stdlib.invoke('act.inv.equip', { invSlot: 38, dest: 'offhand' });
+      expect(armorOffhand.effectStatus).toBe('pass');
+      expect(store.window?.value?.carried).toBeNull();
+      expect(store.inventory?.value?.some((s) => s.item === 'minecraft:shield' && s.invSlot < 36)).toBe(true);
+
+      // 4. Explicit L2 maxTicks (300) larger than session default (100) applies to unbudgeted inner walk.
+      let enteredWalk!: () => void;
+      const walkEntered = new Promise<void>((r) => { enteredWalk = r; });
+      body.motion.walk = async (_pos, opts) => {
+        enteredWalk();
+        return await new Promise((resolve) => {
+          opts.signal?.addEventListener('abort', () => resolve({ accepted: false, code: 'cancelled' }), { once: true });
+        });
+      };
+      const baseTick = store.serverTick;
+      const longL2 = stdlib.invoke('act.nav.goto', {
+        target: { kind: 'cell', pos: [2, 64, 0] },
+        budget: { maxTicks: 300, stallTicks: 250 },
+      });
+      await walkEntered;
+      for (let t = 1; t <= 160; t += 1) {
+        port.frames.push({
+          kind: 'self_tick',
+          tick: baseTick + t,
+          dimension: 'minecraft:overworld',
+          self: selfState({ pos: [0.5 + t * 0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+        });
+      }
+      // After 160 ticks (> session default 100, < explicit 300), walk is still alive; only after >300 does it stop.
+      const stateAt160 = await Promise.race([
+        longL2.then(() => 'done'),
+        sleep(30).then(() => 'pending'),
+      ]);
+      expect(stateAt160).toBe('pending');
+      for (let t = 161; t <= 310; t += 1) {
+        port.frames.push({
+          kind: 'self_tick',
+          tick: baseTick + t,
+          dimension: 'minecraft:overworld',
+          self: selfState({ pos: [0.5 + t * 0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+        });
+      }
+      const l2Res = await longL2;
+      expect(l2Res.controlStatus).toBe('interrupted');
+      expect(l2Res.reason).toBe('budget_exceeded');
+      expect(l2Res.reasonDetail).toContain('> 300');
+      expect(store.serverTick - baseTick).toBeGreaterThan(250);
+
+      // 5. Exhausted withParentBudget inside nested FlowEvaluator.run wraps ActionBudgetExceededError cleanly.
+      const exhausted = await runtime.l1.withParentBudget({ maxTicks: 5 }, async () => {
+        port.frames.push({
+          kind: 'self_tick',
+          tick: store.serverTick + 10,
+          dimension: 'minecraft:overworld',
+          self: selfState({ pos: [0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+        });
+        await sleep(25);
+        return flow.run({
+          name: 'lib.agent.nested_exhausted',
+          steps: [{ op: 'call', action: 'obs.look', args: {} }],
+        });
+      });
+      expect(exhausted.controlStatus).toBe('interrupted');
+      expect(exhausted.reason).toBe('budget_exceeded');
+    } finally {
+      await runtime.stop();
       port.frames.end();
       bus.stop();
       store.stop();

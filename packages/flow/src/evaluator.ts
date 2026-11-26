@@ -13,7 +13,7 @@ import type {
   StepTraceEntry,
 } from '@mc-agent/schema';
 import { DELAYED_ACTION_ARGS, deltaHasChange, validateFlowParams } from '@mc-agent/schema';
-import { evalExpr, evalTri, type BodyLease, type GuardEngine, type LeasePriority } from '@mc-agent/kernel';
+import { ActionBudgetExceededError, evalExpr, evalTri, type BodyLease, type GuardEngine, type LeasePriority } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
 import type { RawExecutionResult } from '@mc-agent/stdlib';
@@ -223,6 +223,16 @@ export class FlowEvaluator {
               );
             }
             return await this.runInternal(program, params, report);
+          } catch (err) {
+            if (err instanceof ActionBudgetExceededError) {
+              return this.finish(
+                name,
+                this.raw(name, 'unobservable', 'interrupted', undefined, 'budget_exceeded'),
+                report,
+                'budget_exceeded',
+              );
+            }
+            throw err;
           } finally {
             clearTimeout(timer);
             unsubTicks();
