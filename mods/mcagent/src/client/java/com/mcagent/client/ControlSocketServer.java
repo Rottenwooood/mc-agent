@@ -211,7 +211,6 @@ public final class ControlSocketServer {
         if (args.has("thinkTimeoutMs")) {
             out.addProperty("timeoutMs", args.get("thinkTimeoutMs").getAsInt());
         }
-        out.remove("allowModify"); // pure walking only; the v2 channel never tunnels
         if (out.has("range") && !out.get("range").isJsonPrimitive()) {
             out.addProperty("range", 1);
         }

@@ -24,6 +24,7 @@ export interface ResidentConfig {
   skillsPath: string;
   shellRadius?: number;
   shellHalfHeight?: number;
+  flowHardLimit?: Partial<FlowBudget>;
 }
 
 const object = (
@@ -102,6 +103,7 @@ export class ResidentRuntime {
       guards: this.kernel.guards,
       lease: this.kernel.lease,
       hud: this.projector.buildHud(),
+      ...(config.flowHardLimit ? { hardLimit: config.flowHardLimit } : {}),
     });
     this.library = ActionLibrary.load(config.actionsPath);
     for (const program of Object.values(STDLIB_FLOWS)) this.library.installBuiltin(program);
@@ -155,7 +157,7 @@ export class ResidentRuntime {
     }
     for (const v of active) {
       this.flow.define(v.program);
-      this.registry.register(this.makeLibTool(v.program));
+      this.registry.register(this.makeLibTool(v.program, v.version));
     }
     this.toolSignature = sig;
     return true;
@@ -297,7 +299,7 @@ export class ResidentRuntime {
         if (typeof args.name !== 'string') return this.bad('flow.run', 'name or program required');
         const active = this.library.active(args.name);
         if (!active) return this.bad('flow.run', `flow ${args.name} has no active version`);
-        return this.flow.run(active.program, params, args.report === 'compact' ? 'compact' : 'detail', budget);
+        return this.runRecorded(active.program.name!, active.version, active.program, params, args.report === 'compact' ? 'compact' : 'detail', budget);
       },
     };
   }
@@ -359,33 +361,34 @@ export class ResidentRuntime {
           }
           case 'flow.test': {
             const inline = this.programFrom(args);
-            const targetName = typeof args.name === 'string' ? args.name : inline?.name;
-            if (!targetName) return this.bad(name, 'name or program.name required');
-            let program = inline;
-            let version = typeof args.version === 'number' ? args.version : undefined;
-            if (!program) {
-              const v = this.library.version(targetName, version);
-              if (!v) return this.bad(name, `unknown flow ${targetName}`);
-              program = v.program;
-              version = v.version;
+            const nameArg = typeof args.name === 'string' ? args.name : undefined;
+            if (!inline && !nameArg) return this.bad(name, 'name or program required');
+            let targetName = nameArg ?? inline?.name;
+            if (!targetName) return this.bad(name, 'program.name required');
+            if (inline && inline.name && nameArg && inline.name !== nameArg) {
+              return this.bad(name, 'program.name and name must identify the same archived action');
             }
-            if (!program) return this.bad(name, 'unknown flow');
-            if (!program.name?.startsWith('lib.agent.')) return this.bad(name, 'flow.test only runs lib.agent.* drafts');
+            const versionArg = typeof args.version === 'number' ? args.version : undefined;
+            const archived = this.library.version(targetName, versionArg);
+            if (!archived) return this.bad(name, `define ${targetName} before testing it`);
+            if (inline && !sameProgram(archived.program, inline)) {
+              return this.bad(name, 'program differs from the archived version; define a new draft first');
+            }
+            if (!archived.program.name?.startsWith('lib.agent.')) return this.bad(name, 'flow.test only runs lib.agent.* actions');
             try {
-              this.validator().validate(program);
+              this.validator().validate(archived.program);
             } catch (e) {
               return this.bad(name, String((e as Error)?.message ?? e));
             }
-            if (!version) {
-              const latest = this.library.version(targetName);
-              if (latest) version = latest.version;
-              else return this.bad(name, 'define the draft before testing it');
-            }
-            if (version === undefined) return this.bad(name, 'define the draft before testing it');
-            const result = await this.flow.run(program, (args.params as Record<string, unknown>) ?? {}, args.report === 'compact' ? 'compact' : 'detail', this.budgetFrom(args));
-            const outcome = result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
-            this.library.record(targetName, version, { outcome });
-            return { ...result, data: { result: result.data ?? null, version, gate: this.library.evaluate(targetName, version) } };
+            const result = await this.runRecorded(
+              targetName,
+              archived.version,
+              archived.program,
+              (args.params as Record<string, unknown>) ?? {},
+              args.report === 'compact' ? 'compact' : 'detail',
+              this.budgetFrom(args),
+            );
+            return { ...result, data: { result: result.data ?? null, version: archived.version, gate: this.library.evaluate(targetName, archived.version) } };
           }
           case 'flow.promote': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
@@ -437,15 +440,29 @@ export class ResidentRuntime {
     };
   }
 
-  private makeLibTool(program: FlowProgram): ToolDef {
+  private makeLibTool(program: FlowProgram, version: number): ToolDef {
     const name = program.name ?? 'lib.agent.unnamed';
     return {
       name,
       title: name,
       description: program.description ?? `Run ${name}.`,
       inputSchema: flowSchema(program),
-      handler: async (args) => this.flow.run(name, args, args.report === 'compact' ? 'compact' : 'detail'),
+      handler: async (args) => this.runRecorded(name, version, program, args, args.report === 'compact' ? 'compact' : 'detail'),
     };
+  }
+
+  private async runRecorded(
+    name: string,
+    version: number,
+    program: FlowProgram,
+    params: Record<string, unknown>,
+    report: 'detail' | 'compact',
+    budget?: Partial<FlowBudget>,
+  ) {
+    const result = await this.flow.run(program, params, report, budget);
+    const outcome = result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
+    this.library.record(name, version, { outcome });
+    return result;
   }
 
   private validator(): StaticValidator {
@@ -489,6 +506,17 @@ export class ResidentRuntime {
   private fail(tool: string, detail: string): Record<string, unknown> {
     return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
   }
+}
+
+function sameProgram(a: FlowProgram, b: FlowProgram): boolean {
+  return stableStringify(a) === stableStringify(b);
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
 export function createRuntimeFromEnv(): ResidentRuntime {

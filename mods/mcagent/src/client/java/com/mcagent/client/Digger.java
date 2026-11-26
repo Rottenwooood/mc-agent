@@ -14,13 +14,12 @@ import net.minecraft.world.phys.Vec3;
 import java.util.function.Consumer;
 
 /**
- * Robust block breaker shared by the dig primitive and the navigator's terrain-modifying mode.
+ * Strict single-block breaker used by the mining primitive.
  *
- * <p>It digs a <em>goal</em> block, deciding every tick which block to actually break: aim at the
- * goal centre and ray-cast from the eye; if the first solid block hit is the goal, break it; if it
- * is an occluder, break the occluder (tunnelling toward the goal); if the goal is non-solid the ray
- * misses and we break it directly. Face selection prefers an air-exposed face nearest the eye with
- * clear line of sight.
+ * <p>It digs one <em>goal</em> block with strict line of sight: aim at the goal centre and
+ * ray-cast from the eye; only a first hit equal to the goal is breakable. Any occluder returns
+ * {@code blocked_by}; there is no tunnelling mode. Face selection prefers an air-exposed face
+ * nearest the eye with clear line of sight.
  *
  * <p>Destroy progress is <b>continuous</b>: the client's start/continue destroy sequence is only
  * restarted when the chosen block or face actually changes (never on a timer), otherwise the block
@@ -42,7 +41,6 @@ public final class Digger {
     private int goalTicks;
     private String reason;
     private Consumer<BlockPos> onBreak;
-    private boolean breakThrough = true;
 
     public Digger(Minecraft mc) {
         this.mc = mc;
@@ -51,15 +49,6 @@ public final class Digger {
     /** Called once for every block this digger finishes breaking (for progress accounting). */
     public void setOnBreak(Consumer<BlockPos> cb) {
         this.onBreak = cb;
-    }
-
-    /**
-     * When true, the digger will break blocks that stand between the eye and the goal
-     * (tunnelling). When false it only breaks a directly reachable goal and otherwise fails with
-     * {@code blocked_by}.
-     */
-    public void setBreakThrough(boolean v) {
-        this.breakThrough = v;
     }
 
     public boolean digging() {
@@ -198,22 +187,8 @@ public final class Digger {
                 reason = "out_of_reach: " + goal.toShortString();
                 return null;
             }
-            // An occluder sits between the eye and the goal.
-            BlockState occ = mc.level.getBlockState(hp);
-            boolean breakable = occ.getDestroySpeed(mc.level, hp) >= 0;
-            if (breakable && !breakThrough) {
-                reason = "blocked_by: " + hp.toShortString();
-                return null;
-            }
-            if (d <= reach && breakable) {
-                return new Plan(hp, hit.getDirection());
-            }
-            // Occluder unreachable or unbreakable: fall back to an exposed goal face.
-            Direction alt = bestExposedFace(p, goal, reach);
-            if (alt != null) {
-                return new Plan(goal, alt);
-            }
-            reason = breakable ? "out_of_reach: " + goal.toShortString() : "blocked by unbreakable: " + hp.toShortString();
+            // Strict LOS: any first hit other than the goal is an obstruction.
+            reason = "blocked_by: " + hp.toShortString();
             return null;
         }
 

@@ -2,7 +2,7 @@
 
 export { StaticValidator, FlowValidationError } from './validator.js';
 export type { FlowValidationIssue } from './validator.js';
-export { FlowEvaluator, DEFAULT_FLOW_BUDGET } from './evaluator.js';
+export { FlowEvaluator, DEFAULT_FLOW_BUDGET, DEFAULT_FLOW_HARD_LIMIT } from './evaluator.js';
 export type { FlowEvaluatorOptions } from './evaluator.js';
 export { KernelActionInvoker } from './invoker.js';
 export type { FlowActionInvoker, FlowActionResult } from './invoker.js';

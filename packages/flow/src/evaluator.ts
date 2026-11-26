@@ -24,6 +24,12 @@ export const DEFAULT_FLOW_BUDGET: Required<FlowBudget> = Object.freeze({
   maxWallMs: 180000,
 });
 
+export const DEFAULT_FLOW_HARD_LIMIT: Required<FlowBudget> = Object.freeze({
+  maxSteps: 10000,
+  maxTicks: 24000,
+  maxWallMs: 600000,
+});
+
 interface ExecOutcome {
   result?: FlowActionResult;
   failed?: boolean;
@@ -37,6 +43,8 @@ export interface FlowEvaluatorOptions {
   lease?: BodyLease;
   hud: AmbientHud;
   budget?: FlowBudget;
+  /** Resident-wide upper bound; a caller or program cannot exceed it. */
+  hardLimit?: Partial<FlowBudget>;
 }
 
 export class FlowEvaluator {
@@ -44,6 +52,7 @@ export class FlowEvaluator {
   private readonly validator: StaticValidator;
   private readonly knownActions: Set<string>;
   private readonly budget: Required<FlowBudget>;
+  private readonly hardLimit: Required<FlowBudget>;
   private steps = 0;
   private startTick = 0;
   private startWall = 0;
@@ -59,6 +68,7 @@ export class FlowEvaluator {
     this.knownActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
     this.validator = new StaticValidator(this.knownActions);
     this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
+    this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
     this.hud = opts.hud;
   }
 
@@ -130,7 +140,12 @@ export class FlowEvaluator {
 
   private budgetFor(program: FlowProgram | string): Required<FlowBudget> {
     const prog = typeof program === 'string' ? this.flows.get(program) : program;
-    return { ...DEFAULT_FLOW_BUDGET, ...(this.opts.budget ?? {}), ...(this.budgetOverride ?? {}), ...(prog?.budget ?? {}) };
+    const requested = { ...DEFAULT_FLOW_BUDGET, ...(this.opts.budget ?? {}), ...(prog?.budget ?? {}), ...(this.budgetOverride ?? {}) };
+    return {
+      maxSteps: Math.min(requested.maxSteps, this.hardLimit.maxSteps),
+      maxTicks: Math.min(requested.maxTicks, this.hardLimit.maxTicks),
+      maxWallMs: Math.min(requested.maxWallMs, this.hardLimit.maxWallMs),
+    };
   }
 
   private async runInternal(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {

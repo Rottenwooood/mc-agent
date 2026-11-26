@@ -445,9 +445,8 @@ public final class PlayerActions {
         BlockPos goal = readPos(args);
         int range = optInt(args, "range", 1);
         long timeout = optLong(args, "timeoutMs", 15000);
-        boolean allowModify = args.has("allowModify") && args.get("allowModify").getAsBoolean();
         return new WalkTask(mc, this, input, "goto", timeout + 2000,
-                (pl, lv) -> goal, range, 0, allowModify);
+                (pl, lv) -> goal, range, 0);
     }
 
     public ControlTask followTask(JsonObject args) {
@@ -458,7 +457,7 @@ public final class PlayerActions {
         return new WalkTask(mc, this, input, "follow", duration + 3000, (pl, lv) -> {
             Entity e = entityById(id);
             return e == null ? null : e.blockPosition();
-        }, distance, stopAt, false);
+        }, distance, stopAt);
     }
 
     public ControlTask fleeTask(JsonObject args) {
@@ -482,7 +481,7 @@ public final class PlayerActions {
                     double len = Math.max(0.001, Math.hypot(dx, dz));
                     BlockPos away = BlockPos.containing(p.getX() + dx / len * distance,
                             p.getY(), p.getZ() + dz / len * distance);
-                    inner = new WalkTask(mc, PlayerActions.this, input, "flee", 12000, (pl, lv) -> away, 1, 0, false);
+                    inner = new WalkTask(mc, PlayerActions.this, input, "flee", 12000, (pl, lv) -> away, 1, 0);
                 }
                 if (inner.step()) {
                     complete(inner.future().getNow(Wire.accepted("fled")));
@@ -549,7 +548,6 @@ public final class PlayerActions {
 
     public ControlTask digTask(JsonObject args) {
         BlockPos pos = readPos(args);
-        boolean breakThrough = !args.has("breakThrough") || args.get("breakThrough").getAsBoolean();
         return new ControlTask("dig", 20000) {
             final Digger digger = new Digger(mc);
 
@@ -570,7 +568,6 @@ public final class PlayerActions {
                     complete(Wire.accepted("dig completed"));
                     return true;
                 }
-                digger.setBreakThrough(breakThrough);
                 digger.setOnBreak(this::noteBroken);
                 digger.goal(pos);
                 if (digger.tick(p, PlayerActions.this)) {
@@ -754,9 +751,7 @@ public final class PlayerActions {
     }
 
     public ControlTask bodyMine(JsonObject args) {
-        JsonObject copy = args.deepCopy();
-        copy.addProperty("breakThrough", false);
-        return digTask(copy);
+        return digTask(args);
     }
 
     public JsonObject bodyUseBlock(JsonObject args) {

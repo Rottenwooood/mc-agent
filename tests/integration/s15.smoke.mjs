@@ -86,8 +86,47 @@ for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.l
 await runtime.call('flow.promote', { name: 'lib.agent.lifecycle', version: 2 });
 const secondSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
 if (!secondSchema?.properties?.bar || secondSchema?.properties?.foo) throw new Error('same-name schema was not republished');
+// Evidence is bound to the archived version that actually ran, and normal named/lib use
+// records the same outcome stream as flow.test.
+const account = {
+  name: 'lib.agent.accounting',
+  params: { item: { kind: 'string', required: true } },
+  steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
+  postconditions: [{ op: '>=', args: [{ query: { kind: 'inv_count', item: { var: 'item' } } }, 1] }],
+};
+await runtime.call('flow.define', { program: account });
+for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
+const accountPromoted = await runtime.call('flow.promote', { name: 'lib.agent.accounting' });
+if (accountPromoted.effectStatus !== 'pass') throw new Error(`accounting promote ${JSON.stringify(accountPromoted)}`);
+const useBefore = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
+await runtime.call('flow.run', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
+const useAfterRun = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
+if (useAfterRun !== useBefore + 1) throw new Error('named flow.run did not record usage');
+await runtime.call('lib.agent.accounting', { item: 'minecraft:missing' });
+const useAfterLib = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
+if (useAfterLib !== useAfterRun + 1) throw new Error('lib call did not record usage');
+
+const failing = {
+  name: 'lib.agent.binding_a',
+  steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
+  postconditions: [{ op: '>=', args: [{ query: { kind: 'inv_count', item: 'minecraft:bedrock' } }, 1] }],
+};
+const passing = {
+  name: 'lib.agent.binding_b',
+  steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
+};
+await runtime.call('flow.define', { program: failing });
+await runtime.call('flow.define', { program: passing });
+for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.binding_b' });
+const mismatch = await runtime.call('flow.test', { name: 'lib.agent.binding_a', program: passing });
+if (mismatch.effectStatus === 'pass') throw new Error('flow.test accepted a program from another archived version');
+const aUses = runtime.library.version('lib.agent.binding_a', 1)?.stats.uses ?? 0;
+if (aUses !== 0) throw new Error('mismatched flow.test polluted evidence');
+const badPromote = await runtime.call('flow.promote', { name: 'lib.agent.binding_a' });
+if (badPromote.effectStatus === 'pass') throw new Error('failing version was promoted');
+
 const budgeted = await runtime.call('flow.run', {
-  program: { name: 'lib.agent.budget', steps: [
+  program: { name: 'lib.agent.budget', budget: { maxSteps: 100 }, steps: [
     { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
     { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
   ] },
