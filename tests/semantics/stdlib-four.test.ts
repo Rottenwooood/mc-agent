@@ -37,6 +37,11 @@ class FakeStore {
   tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'] } } };
   hazards = { isHazard: () => false, isFluid: (b: BlockSpec) => !!b.fluid };
   blocks = new Map<string, BlockSpec>();
+  private readonly tickListeners = new Set<(frame: { tick: number }) => void>();
+  readonly eventBus = {
+    on: (_kind: string, cb: (frame: { tick: number }) => void) => { this.tickListeners.add(cb); return () => this.tickListeners.delete(cb); },
+  };
+  emitTick(tick: number): void { this.serverTick = tick; for (const cb of this.tickListeners) cb({ tick }); }
   recipes(): Promise<MaybeFact<{ recipes: []; fuelTicks: Record<string, number> }>> {
     return Promise.resolve({ value: { recipes: [], fuelTicks: {} }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
   }
@@ -288,11 +293,42 @@ describe('S14 review regressions', () => {
     expect(body.stopCalls).toBeGreaterThan(0);
   });
 
-  it('gives guard onTrip a fresh non-aborted cleanup signal', async () => {
+
+  it('aborts the current action on maxTicks through the same BodyLease path', async () => {
     const store = new FakeStore([]);
     const body = new FakeBodyPort();
     const lease = new BodyLease(body);
+    let aborted = false;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async (_name, _args, opts) => new Promise((resolve) => {
+          if (opts?.signal?.aborted) { aborted = true; resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud }); return; }
+          opts?.signal?.addEventListener('abort', () => {
+            aborted = true;
+            resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud });
+          }, { once: true });
+        }),
+      },
+      hud, lease, budget: { maxTicks: 1, maxWallMs: 1000 },
+    });
+    const running = flow.run({ steps: [{ op: 'call', action: 'x' }] });
+    await new Promise((r) => setTimeout(r, 20));
+    store.emitTick(101);
+    const result = await running;
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('budget_exceeded');
+    expect(aborted).toBe(true);
+    expect(body.stopCalls).toBeGreaterThan(0);
+  });
+  it('gives guard onTrip a fresh non-aborted cleanup signal', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    body.stopGate = new Promise((resolve) => setTimeout(resolve, 60));
+    const lease = new BodyLease(body);
     let cleanupAborted: boolean | undefined;
+    let cleanupAt = 0;
     const flow = new FlowEvaluator({
       store: store as unknown as WorldStore,
       actions: {
@@ -306,11 +342,13 @@ describe('S14 review regressions', () => {
             return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud };
           }
           cleanupAborted = opts?.signal?.aborted ?? true;
+          cleanupAt = Date.now();
           return actionOk(name);
         },
       },
       hud, lease,
     });
+    const t0 = Date.now();
     const trip = setTimeout(() => { void lease.preempt(1, 'guard_tripped', 'test guard'); }, 10);
     const result = await flow.run({
       steps: [{
@@ -323,6 +361,7 @@ describe('S14 review regressions', () => {
     expect(result.controlStatus).toBe('interrupted');
     expect(result.reason).toBe('guard_tripped');
     expect(cleanupAborted).toBe(false);
+    expect(cleanupAt - t0).toBeGreaterThanOrEqual(40);
   });
   it('runs finally even when a child action throws', async () => {
     const store = new FakeStore([]);

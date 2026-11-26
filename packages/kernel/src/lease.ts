@@ -42,6 +42,7 @@ export class BodyLease {
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
   private barrierOwner: LeaseEntry | null = null;
+  private stopAck: Promise<void> | null = null;
   private readonly scopeContext = new AsyncLocalStorage<true>();
 
   constructor(private readonly body: BodyPort) {}
@@ -141,20 +142,26 @@ export class BodyLease {
   ): Promise<T> {
     const original = this.current;
     if (!original || !original.controller.signal.aborted) return this.runScoped(priority, label, fn);
+    // A preemption's barrier also waits for the outer flow scope, so cleanup may only
+    // wait for the physical stop acknowledgement here.
+    if (this.stopAck) await withTimeout(this.stopAck, 2000, 'body stop timed out');
     const controller = new AbortController();
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
     const entry: LeaseEntry = {
       id: `cleanup-${this.nextId++}`,
       priority,
       label,
       controller,
-      done: Promise.resolve(),
-      resolveDone: () => {},
+      done,
+      resolveDone,
     };
     this.current = entry;
     try {
       return await this.scopeContext.run(true, () => fn(controller.signal, controller));
     } finally {
       if (this.current === entry) this.current = original;
+      resolveDone();
     }
   }
 
@@ -180,7 +187,12 @@ export class BodyLease {
 
   private async hardStop(entry: LeaseEntry): Promise<void> {
     const stop = this.body.motion.stop();
-    await withTimeout(Promise.all([stop, entry.done]), 2000, 'body stop timed out');
+    this.stopAck = stop;
+    try {
+      await withTimeout(Promise.all([stop, entry.done]), 2000, 'body stop timed out');
+    } finally {
+      if (this.stopAck === stop) this.stopAck = null;
+    }
   }
 
   private async stopOnly(): Promise<void> {

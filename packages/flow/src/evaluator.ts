@@ -91,14 +91,22 @@ export class FlowEvaluator {
       try {
         return await lease.runScoped(3, `flow:${name}`, async (signal) => {
           this.activeSignal = signal;
-          const maxWallMs = Math.max(1, this.budgetFor(program).maxWallMs);
+          const budget = this.budgetFor(program);
+          const maxWallMs = Math.max(1, budget.maxWallMs);
+          const startTick = this.opts.store.serverTick;
           const timer = setTimeout(() => {
             void lease.preempt(3, 'budget_exceeded', 'flow wall budget').catch(() => {});
           }, maxWallMs);
+          const unsubTicks = this.opts.store.eventBus.on('self_tick', (frame) => {
+            if (frame.tick - startTick >= Math.max(1, budget.maxTicks)) {
+              void lease.preempt(3, 'budget_exceeded', 'flow tick budget').catch(() => {});
+            }
+          });
           try {
             return await this.runInternal(program, params, report);
           } finally {
             clearTimeout(timer);
+            unsubTicks();
           }
         });
       } finally {
@@ -286,12 +294,21 @@ export class FlowEvaluator {
         const guards: GuardSpec[] = [...stmt.invariants, ...(extra as unknown[]).filter(isGuard)];
         const id = `flow:${tool}:${this.steps}`;
         const pop = this.opts.guards?.pushScope({ id, guards });
+        let popped = false;
+        const closeScope = (): void => {
+          if (popped) return;
+          popped = true;
+          pop?.();
+        };
         try {
           const out = await this.execSteps(stmt.body, vars, tool);
           const unsafe = this.opts.guards?.safetyCheck();
           const tripped = out.result?.reason === 'guard_tripped' || out.result?.controlStatus === 'interrupted' ||
             (out.failed && unsafe !== undefined && !unsafe.safe);
           if (tripped) {
+            // The triggering scope must not block its own onTrip rescue; other scopes and
+            // the kernel safety baseline remain active.
+            closeScope();
             if (stmt.onTrip) await this.cleanup(stmt.onTrip, vars, tool);
             const result = out.result
               ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const }
@@ -300,7 +317,7 @@ export class FlowEvaluator {
           }
           return out;
         } finally {
-          pop?.();
+          closeScope();
         }
       }
       case 'try': {
