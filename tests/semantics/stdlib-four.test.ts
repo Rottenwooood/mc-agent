@@ -1169,4 +1169,69 @@ describe('S15 L2 interaction and furnace regressions', () => {
     await stdlib.invoke('act.work.smelt_load', { target: { kind: 'cell', pos: [4, 64, 0] }, input: { item: 'minecraft:raw_iron', count: 1 } });
     expect(kernel.walked).toContainEqual([4, 64, 0]);
   });
+
+  it('falls back to hand mining a log when no axe exists', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:bread', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.selected).toHaveLength(0);
+  });
+
+  it('keeps a pickaxe requirement when no pickaxe exists', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stone' });
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
+    expect(result.reason).toBe('precondition_failed');
+  });
+
+  class RecipeKernel extends FakeKernel {
+    query: { item: string; opts?: { includeSmelting?: boolean; byIngredient?: boolean } } | undefined;
+    override async recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<ActionResult> {
+      this.query = { item, ...(opts ? { opts } : {}) };
+      return actionOk('obs.recipes', { recipes: [{ kind: 'blasting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 37 }], fuelTicks: {} });
+    }
+    constructor(private readonly recipeStore: FakeStore) { super(recipeStore); }
+  }
+
+  it('queries cooking recipes by ingredient and uses the returned non-default timing', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:blast_furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:blast_furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new RecipeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', { target: { kind: 'cell', pos: [0, 64, 0] }, input: { item: 'minecraft:raw_iron', count: 1 } });
+    expect(kernel.query).toMatchObject({ item: 'minecraft:raw_iron', opts: { includeSmelting: true, byIngredient: true } });
+    expect(result.data).toMatchObject({ expectedTicks: 37, recipeKind: 'blasting' });
+  });
+
+  class BreakStore extends FakeStore {
+    ray = { block: { pos: [1, 64, 0] as Vec3, face: 'west' as const, block: { id: 'minecraft:dirt' } } } as unknown;
+    override async raycast(): Promise<MaybeFact<{ block?: unknown }>> {
+      return { value: this.ray as { block?: unknown }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } };
+    }
+  }
+
+  it('checks known fluid neighbours around each breakThrough blocker', async () => {
+    const store = new BreakStore([{ invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stone' });
+    store.blocks.set('1,64,0', { id: 'minecraft:dirt' });
+    store.blocks.set('2,64,0', { id: 'minecraft:water', fluid: { amount: 8, falling: false, source: true } });
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] }, breakThrough: true });
+    expect(result.reason).toBe('blocked_by_obstacle');
+    expect(store.blocks.get('1,64,0')?.id).toBe('minecraft:dirt');
+  });
 });

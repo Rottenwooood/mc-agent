@@ -567,10 +567,11 @@ public final class HttpApi {
             return error("missing item");
         }
         boolean includeSmelting = req.has("include_smelting") && req.get("include_smelting").getAsBoolean();
-        return onServer(() -> recipesOnServer(item, includeSmelting));
+        boolean byIngredient = req.has("by_ingredient") && req.get("by_ingredient").getAsBoolean();
+        return onServer(() -> recipesOnServer(item, includeSmelting, byIngredient));
     }
 
-    private static JsonObject recipesOnServer(String item, boolean includeSmelting) {
+    private static JsonObject recipesOnServer(String item, boolean includeSmelting, boolean byIngredient) {
         MinecraftServer s = ObserverMod.server;
         if (s == null) {
             throw new IllegalStateException("server not running");
@@ -578,9 +579,21 @@ public final class HttpApi {
         String wanted = normalize(item);
         RecipeManager manager = s.getRecipeManager();
         JsonArray recipes = new JsonArray();
+        ItemStack probe = null;
+        if (byIngredient) {
+            ResourceLocation probeId = ResourceLocation.tryParse(wanted);
+            if (probeId != null) {
+                probe = new ItemStack(BuiltInRegistries.ITEM.get(probeId));
+            }
+        }
         for (Recipe<?> recipe : manager.getRecipes()) {
             ItemStack result = recipe.getResultItem(s.registryAccess());
-            if (result.isEmpty() || !normalize(itemId(result)).equals(wanted)) {
+            boolean resultMatches = !result.isEmpty() && normalize(itemId(result)).equals(wanted);
+            if (byIngredient) {
+                boolean ingredientMatches = probe != null && recipe instanceof AbstractCookingRecipe cooking
+                        && ingredientMatches(cooking, probe);
+                if (!resultMatches && !ingredientMatches) continue;
+            } else if (!resultMatches) {
                 continue;
             }
             if (recipe instanceof ShapedRecipe shaped) {
@@ -588,7 +601,8 @@ public final class HttpApi {
             } else if (recipe instanceof ShapelessRecipe shapeless) {
                 recipes.add(shapelessJson(shapeless, result));
             } else if (includeSmelting && recipe instanceof AbstractCookingRecipe cooking) {
-                recipes.add(cookingJson(cooking, result));
+                JsonObject cooked = cookingJson(cooking, result);
+                if (cooked != null) recipes.add(cooked);
             }
         }
         JsonObject out = new JsonObject();
@@ -627,6 +641,13 @@ public final class HttpApi {
         return recipeJson("crafting_shapeless", result, recipe.getIngredients().size() > 4, ingredients, null, null, null);
     }
 
+    private static boolean ingredientMatches(AbstractCookingRecipe recipe, ItemStack probe) {
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (!ing.isEmpty() && ing.test(probe)) return true;
+        }
+        return false;
+    }
+
     private static JsonObject cookingJson(AbstractCookingRecipe recipe, ItemStack result) {
         JsonArray ingredients = new JsonArray();
         for (Ingredient ing : recipe.getIngredients()) {
@@ -636,8 +657,10 @@ public final class HttpApi {
             e.addProperty("count", 1);
             ingredients.add(e);
         }
-        String kind = recipe.getType() == RecipeType.BLASTING ? "blasting"
-                : recipe.getType() == RecipeType.SMOKING ? "smoking" : "smelting";
+        String kind = recipe.getType() == RecipeType.SMELTING ? "smelting"
+                : recipe.getType() == RecipeType.BLASTING ? "blasting"
+                : recipe.getType() == RecipeType.SMOKING ? "smoking" : null;
+        if (kind == null) return null;
         return recipeJson(kind, result, false, ingredients, null, null, recipe.getCookingTime());
     }
 

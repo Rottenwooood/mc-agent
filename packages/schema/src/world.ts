@@ -106,5 +106,5 @@ export interface WorldPort {
   /** 20Hz self_tick plus immediate change frames; the implementation reconnects by (epoch, seq). */
   stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame>;
   raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>>;
-  recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<MaybeFact<RecipesResponse>>;
+  recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<MaybeFact<RecipesResponse>>;
 }

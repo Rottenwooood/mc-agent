@@ -22,7 +22,7 @@ export interface StdlibKernel {
   inventory(detail?: 'summary' | 'slots'): ActionResult;
   inspect(target: unknown): ActionResult;
   raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
-  recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<ActionResult>;
+  recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<ActionResult>;
   walk(target: Target, range?: number): Promise<ActionResult>;
   aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<ActionResult>;
   mine(pos: Vec3, face?: Face): Promise<ActionResult>;

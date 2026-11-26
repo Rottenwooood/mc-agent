@@ -283,11 +283,12 @@ export class ObserverWorldPort implements WorldPort {
     }
   }
 
-  async recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<MaybeFact<RecipesResponse>> {
+  async recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<MaybeFact<RecipesResponse>> {
     try {
       const w = await this.post<WireRecipes>('/recipes', {
         item,
         ...(opts?.includeSmelting !== undefined ? { include_smelting: opts.includeSmelting } : {}),
+        ...(opts?.byIngredient !== undefined ? { by_ingredient: opts.byIngredient } : {}),
       });
       return {
         value: convertRecipes(w),

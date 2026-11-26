@@ -85,12 +85,32 @@ const TOOL_IDS: Record<ToolKind, string[]> = {
   hoe: ['minecraft:netherite_hoe', 'minecraft:diamond_hoe', 'minecraft:iron_hoe', 'minecraft:stone_hoe', 'minecraft:golden_hoe', 'minecraft:wooden_hoe'],
 };
 
-function toolKindForBlock(id: string): ToolKind | undefined {
+function blockTags(ctx: L2Context): Record<string, string[]> {
+  return ctx.store.tags?.value.blocks ?? {};
+}
+
+function inBlockTag(ctx: L2Context, id: string, tag: string): boolean {
+  const normalized = normalizeId(id);
+  return (blockTags(ctx)[tag] ?? []).some((entry) => normalizeId(entry) === normalized);
+}
+
+function toolKindForBlock(ctx: L2Context, id: string): ToolKind | undefined {
+  for (const kind of ['pickaxe', 'axe', 'shovel', 'hoe'] as const) {
+    if (inBlockTag(ctx, id, `minecraft:mineable/${kind}`)) return kind;
+  }
   const block = normalizeId(id);
+  // Fallback for harnesses without the server tag table; production tags win above.
   if (block.includes('log') || block.includes('wood') || block.includes('planks') || block.includes('stem') || block.includes('hyphae')) return 'axe';
   if (block.includes('stone') || block.includes('ore') || block.includes('deepslate') || block.includes('obsidian') || block.includes('netherite') || block.includes('brick')) return 'pickaxe';
   if (block.includes('dirt') || block.includes('grass') || block.includes('sand') || block.includes('gravel') || block.includes('clay') || block.includes('snow') || block.includes('soul')) return 'shovel';
   if (block.includes('wheat') || block.includes('carrot') || block.includes('potato') || block.includes('beetroot')) return 'hoe';
+  return undefined;
+}
+
+function requiredToolTier(ctx: L2Context, id: string): number | undefined {
+  if (inBlockTag(ctx, id, 'minecraft:needs_diamond_tool')) return 5;
+  if (inBlockTag(ctx, id, 'minecraft:needs_iron_tool')) return 4;
+  if (inBlockTag(ctx, id, 'minecraft:needs_stone_tool')) return 3;
   return undefined;
 }
 
@@ -117,11 +137,11 @@ function furnaceKind(id: string): { id: string; recipeKind: 'smelting' | 'blasti
   return kind ? { id: normalized, ...kind } : undefined;
 }
 
-function hazardNeighbor(ctx: L2Context, pos: Vec3): { pos: Vec3; id: string } | undefined {
+function hazardNeighbor(ctx: L2Context, pos: Vec3, includeFluid = false): { pos: Vec3; id: string } | undefined {
   for (const d of [[0,0,0],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] as const) {
     const p: Vec3 = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
     const f = ctx.store.blockAt(p);
-    if (isUnknown(f) || !ctx.store.hazards.isHazard(f.value)) continue;
+    if (isUnknown(f) || (!ctx.store.hazards.isHazard(f.value) && !(includeFluid && ctx.store.hazards.isFluid(f.value)))) continue;
     return { pos: p, id: normalizeId(f.value.id) };
   }
   return undefined;
@@ -586,7 +606,7 @@ export async function equip(
   const dest = args.dest ?? 'hand';
   let candidates = inv.filter((s) => matchItem(s, args.item, ctx));
   if (args.bestForBlock) {
-    const hint = toolKindForBlock(args.bestForBlock);
+    const hint = toolKindForBlock(ctx, args.bestForBlock);
     const matched = hint ? [`minecraft:${hint}`] : [];
     candidates = [...candidates].sort((a, b) => {
       const hintDelta = Number(matched.some((m) => normalizeId(b.item).includes(m.split(':')[1]!)))
@@ -760,10 +780,21 @@ export async function mineBlock(
   const danger = hazardNeighbor(ctx, pos);
   if (danger) return fail(tool, hud, 'blocked_by_obstacle', `target is adjacent to hazard ${danger.id} at ${danger.pos.join(',')}`);
   if (args.equipBest !== false) {
-    const kind = toolKindForBlock(before.value.id);
-    if (kind) {
-      const equipped = await equip(ctx, { item: { kind: 'any_of', ids: TOOL_IDS[kind] }, dest: 'hand', bestForBlock: before.value.id });
-      if (!succeeded(equipped)) return equipped;
+    const kind = toolKindForBlock(ctx, before.value.id);
+    const requiredTier = requiredToolTier(ctx, before.value.id);
+    if (kind || requiredTier !== undefined) {
+      const toolIds = kind ? TOOL_IDS[kind] : TOOL_IDS.pickaxe;
+      const equipped = await equip(ctx, { item: { kind: 'any_of', ids: toolIds }, dest: 'hand', bestForBlock: before.value.id });
+      if (!succeeded(equipped)) {
+        // Axe/shovel/hoe targets remain hand-breakable; pickaxe-class and needs_* blocks
+        // cannot produce their drop without the required tool tier.
+        if (kind === 'pickaxe' || requiredTier !== undefined) return equipped;
+      } else if (requiredTier !== undefined) {
+        const equippedTool = (equipped.data as { equipped?: string } | undefined)?.equipped;
+        if (!equippedTool || toolRank(equippedTool) < requiredTier) {
+          return fail(tool, hud, 'precondition_failed', `requires tool tier >= ${requiredTier} for ${normalizeId(before.value.id)}`);
+        }
+      }
     }
   }
   if (args.autoApproach !== false) {
@@ -779,7 +810,7 @@ export async function mineBlock(
       const blocker = ray.value.block;
       const blockerSpec = ctx.store.blockAt(blocker.pos);
       if (isUnknown(blockerSpec)) return fail(tool, hud, 'insufficient_evidence', blockerSpec.reason);
-      if (ctx.store.hazards.isHazard(blockerSpec.value) || ctx.store.hazards.isFluid(blockerSpec.value)) {
+      if (hazardNeighbor(ctx, blocker.pos, true)) {
         return fail(tool, hud, 'blocked_by_obstacle', `blocker ${normalizeId(blockerSpec.value.id)} is dangerous`);
       }
       const removed = await ctx.kernel.mine(blocker.pos, blocker.face);
@@ -1118,7 +1149,7 @@ export async function smeltLoad(
   const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
   let cookingTicks = furnace.ticks;
   if (args.input) {
-    const rec = await ctx.kernel.recipes(args.input.item, { includeSmelting: true });
+    const rec = await ctx.kernel.recipes(args.input.item, { includeSmelting: true, byIngredient: true });
     const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
     cookingTicks = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks ?? furnace.ticks;
   }

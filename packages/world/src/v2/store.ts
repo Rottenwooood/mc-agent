@@ -507,7 +507,7 @@ export class WorldStore implements ShellSource {
     return this.port.raycast(opts as never);
   }
 
-  recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<MaybeFact<RecipesResponse>> {
+  recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<MaybeFact<RecipesResponse>> {
     return this.port.recipes(item, opts);
   }
 
