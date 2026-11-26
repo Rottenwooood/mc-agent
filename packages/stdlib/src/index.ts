@@ -9,6 +9,7 @@ import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
 import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog } from './actions.js';
 
 export { formatReport, GlassBoxRunner, executeL2 } from './runner.js';
+export { stripLog } from './actions.js';
 export { PhaseFailure } from './types.js';
 export type { L2ActionOptions, L2Context, PhaseResult, RawExecutionResult, StdlibKernel } from './types.js';
 

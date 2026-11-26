@@ -14,7 +14,7 @@ import type {
   WorldDelta,
 } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
-import { StdlibActions, formatReport } from '@mc-agent/stdlib';
+import { StdlibActions, formatReport, stripLog } from '@mc-agent/stdlib';
 import { BLUEPRINT3D, COMBAT_MELEE, FARM_CYCLE, SMELT_PIPELINE, WOOD_STRIP, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
 import { deltaHasChange } from '@mc-agent/schema';
 import { BodyLease, KernelRuntime } from '@mc-agent/kernel';
@@ -2113,3 +2113,115 @@ describe('S15 batch4 built-in flows', () => {
     expect(result.controlStatus).toBe('completed');
     expect(seen).toMatchObject({ op: '>=', args: [expect.any(Object), 0.92] });
   });
+
+
+describe('S15 batch4 strip completion boundary', () => {
+  class StripStore extends FakeStore {
+    override raycast(): Promise<MaybeFact<unknown>> {
+      return Promise.resolve({ value: { block: { pos: [0, 64, 0], face: 'up', block: { id: 'minecraft:oak_log' }, dist: 1 } }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
+    }
+  }
+
+  class StripKernel extends FakeKernel {
+    result: ActionResult = actionOk('body.hand.use_block');
+    onUse: (() => void) | undefined;
+    useDelay = true;
+    constructor(private readonly stripStore: StripStore) { super(stripStore); }
+    override async useBlock(): Promise<ActionResult> {
+      if (this.onUse) {
+        if (this.useDelay) setTimeout(this.onUse, 60);
+        else this.onUse();
+      }
+      return this.result;
+    }
+    override async select(): Promise<ActionResult> {
+      this.stripStore.self.value.mainHand = { item: 'minecraft:iron_axe', count: 1 };
+      return actionOk('body.hand.select');
+    }
+  }
+
+  function makeStrip() {
+    const store = new StripStore([{ invSlot: 0, item: 'minecraft:iron_axe', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:oak_log' });
+    store.tags.value.items['minecraft:axes'] = ['minecraft:iron_axe'];
+    const kernel = new StripKernel(store);
+    const signal = new AbortController();
+    const diff = {
+      checkpoint: () => ({}),
+      diff: () => ({ span: { fromTick: 0, toTick: 1, elapsedMs: 1 }, blocks: { changes: [] }, inventory: { slotDiffs: [], netCounts: {} }, drops: { spawned: [], remainingNearby: [] }, entities: { damaged: [], killed: [] }, self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 } }),
+    };
+    const ctx = { kernel, store, signal: signal.signal, selfName: 'Agent', hud: () => hud, diff } as never;
+    return { store, kernel, signal, ctx, diff };
+  }
+
+  function event(actor: string | undefined, after = 'minecraft:stripped_oak_log') {
+    return { blocks: { changes: [{ pos: [0, 64, 0] as Vec3, before: { id: 'minecraft:oak_log' }, after: { id: after }, ...(actor !== undefined ? { actor } : {}) }] } };
+  }
+
+  it('covers immediate, delayed, replaced, gap, stale, external, guard, budget, cancel and L1 interruption', async () => {
+    const immediate = makeStrip();
+    immediate.kernel.useDelay = false;
+    immediate.kernel.onUse = () => {
+      immediate.store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+      (immediate.ctx as { diff: { diff: () => unknown } }).diff.diff = () => event('Agent');
+    };
+    expect((await stripLog(immediate.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false })).effectStatus).toBe('pass');
+
+    const delayed = makeStrip();
+    delayed.kernel.onUse = () => {
+      delayed.store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+      (delayed.ctx as { diff: { diff: () => unknown } }).diff.diff = () => event('Agent');
+    };
+    expect((await stripLog(delayed.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false })).effectStatus).toBe('pass');
+
+    const replaced = makeStrip();
+    replaced.kernel.useDelay = false;
+    replaced.kernel.onUse = () => {
+      replaced.store.blocks.set('0,64,0', { id: 'minecraft:stone' });
+      (replaced.ctx as { diff: { diff: () => unknown } }).diff.diff = () => event('Agent');
+    };
+    const replacedResult = await stripLog(replaced.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false });
+    expect(replacedResult.effectStatus).toBe('fail');
+
+    const gap = makeStrip();
+    gap.kernel.useDelay = false;
+    gap.kernel.onUse = () => {
+      gap.store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+      (gap.ctx as { diff: { diff: () => unknown } }).diff.diff = () => ({ ...event('Agent'), incomplete: 'evidence_gap' });
+    };
+    expect((await stripLog(gap.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false })).reason).toBe('insufficient_evidence');
+
+    const stale = makeStrip();
+    stale.kernel.useDelay = false;
+    stale.kernel.onUse = () => {
+      stale.store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+      (stale.ctx as { diff: { diff: () => unknown } }).diff.diff = () => ({ ...event('Agent'), incomplete: 'stale_recovery' });
+    };
+    expect((await stripLog(stale.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false })).reason).toBe('insufficient_evidence');
+
+    const external = makeStrip();
+    external.kernel.useDelay = false;
+    external.kernel.onUse = () => {
+      external.store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+      (external.ctx as { diff: { diff: () => unknown } }).diff.diff = () => event('OtherPlayer');
+    };
+    expect((await stripLog(external.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false })).reason).toBe('attribution_uncertain');
+
+    for (const reason of ['guard_tripped', 'budget_exceeded', 'cancelled'] as const) {
+      const interrupted = makeStrip();
+      interrupted.kernel.onUse = () => undefined;
+      setTimeout(() => interrupted.signal.abort({ reason, detail: `${reason} detail` }), 20);
+      const result = await stripLog(interrupted.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false });
+      expect(result.controlStatus).toBe('interrupted');
+      expect(result.reason).toBe(reason);
+      expect(result.reasonDetail).toBe(`${reason} detail`);
+    }
+
+    const child = makeStrip();
+    child.kernel.result = { tool: 'body.hand.use_block', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', reasonDetail: 'original detail', hud };
+    const childResult = await stripLog(child.ctx, { target: { kind: 'cell', pos: [0, 64, 0] }, autoApproach: false });
+    expect(childResult.controlStatus).toBe('interrupted');
+    expect(childResult.reason).toBe('guard_tripped');
+    expect(childResult.reasonDetail).toBe('original detail');
+  });
+});

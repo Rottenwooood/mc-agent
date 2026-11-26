@@ -1614,8 +1614,15 @@ export async function stripLog(
   // both the target's current authoritative state and the same delta's target event.
   const checkpoint = ctx.diff.checkpoint();
   const used = await ctx.kernel.useBlock(pos, ray.value.block.face);
-  if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'strip interaction rejected');
+  if (!succeeded(used)) {
+    return {
+      ...used,
+      tool,
+      hud: used.hud ?? hud,
+    };
+  }
   const deadline = Date.now() + 1500;
+  let lastId = beforeId;
   while (Date.now() < deadline) {
     if (ctx.signal.aborted) {
       const aborted = abortedFailure(ctx);
@@ -1626,22 +1633,22 @@ export async function stripLog(
       return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'strip confirmation has an evidence gap', hud };
     }
     const current = ctx.store.blockAt(pos);
-    if (isUnknown(current)) {
-      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: current.reason, hud };
-    }
-    if (normalizeId(current.value.id) !== expectedId) {
-      return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `target is ${normalizeId(current.value.id)}`, hud };
-    }
+    if (!isUnknown(current)) lastId = normalizeId(current.value.id);
     const change = delta.blocks.changes.find((entry) => samePos(entry.pos, pos));
     if (change) {
       if (normalizeId(change.before.id) !== beforeId || normalizeId(change.after.id) !== expectedId || change.actor !== ctx.selfName) {
         return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`, hud };
       }
-      const result = ok(tool, hud, { resolvedPos: pos, block: current.value, from: before.value.id });
-      result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
-      return result;
+      if (!isUnknown(current) && normalizeId(current.value.id) === expectedId) {
+        const result = ok(tool, hud, { resolvedPos: pos, block: current.value, from: before.value.id });
+        result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
+        return result;
+      }
     }
     await new Promise((r) => setTimeout(r, 50));
+  }
+  if (lastId !== beforeId && lastId !== expectedId) {
+    return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `target is ${lastId}`, hud };
   }
   return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: `target did not become ${expectedId}`, hud };
 }
