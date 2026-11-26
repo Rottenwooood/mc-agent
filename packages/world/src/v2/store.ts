@@ -30,6 +30,18 @@ import { SurfaceShell, computeFaces } from './surfaceShell.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
 import { expandBox, inBox, isAirSpec, key } from './util.js';
 
+type SelfView = { pos: Vec3; yaw: number; pitch: number; dimension: string };
+
+function selfView(self: SelfState): SelfView {
+  return { pos: self.pos, yaw: self.yaw, pitch: self.pitch, dimension: self.dimension };
+}
+
+function sameView(a: SelfView, b: SelfView): boolean {
+  return a.dimension === b.dimension
+    && a.pos[0] === b.pos[0] && a.pos[1] === b.pos[1] && a.pos[2] === b.pos[2]
+    && a.yaw === b.yaw && a.pitch === b.pitch;
+}
+
 export interface WorldStoreOptions {
   shellRadius?: number;
   shellHalfHeight?: number;
@@ -43,6 +55,8 @@ export interface WorldStoreOptions {
 }
 
 const FACT_COVERAGE = { loaded: true, truncated: false } as const;
+/** Matches the observer's /raycast default when no maxDistance is supplied. */
+export const DEFAULT_RAYCAST_DISTANCE = 5;
 const EMPTY_ENTITIES: ReadonlyMap<number, EntityFact> = new Map();
 const DEFAULT_FRESHNESS_MS = 500;
 const DEFAULT_RECOVERY_RETRY_MS = 500;
@@ -89,7 +103,10 @@ export class WorldStore implements ShellSource {
   private lastBlockSeq = 0;
   /** The most recent crosshair-only raycast, with the view that produced it. */
   private crosshairFact: MaybeFact<RaycastResult> | undefined;
-  private crosshairView: { pos: Vec3; yaw: number; pitch: number; dimension: string } | undefined;
+  private crosshairView: SelfView | undefined;
+  private crosshairScanned = 0;
+  /** Changes on every observed view or block evidence change; in-flight rays cannot rebind. */
+  private raycastRevision = 0;
 
   constructor(
     private readonly port: WorldPort,
@@ -110,6 +127,8 @@ export class WorldStore implements ShellSource {
         this.latestResetEpoch = f.epoch;
         this.boundary = { epoch: f.epoch, seq: f.seq };
         this.taskToken += 1;
+        this.raycastRevision += 1;
+        this.invalidateCrosshair();
         if (sameEpoch) this.buffer ??= [];
         else this.buffer = [];
         if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
@@ -156,11 +175,13 @@ export class WorldStore implements ShellSource {
   get crosshair(): MaybeFact<RaycastResult> | undefined {
     const self = this.self?.value;
     const view = this.crosshairView;
-    if (!self || !view || !this.crosshairFact) return undefined;
-    if (self.dimension !== view.dimension) return undefined;
-    if (self.pos[0] !== view.pos[0] || self.pos[1] !== view.pos[1] || self.pos[2] !== view.pos[2]) return undefined;
-    if (self.yaw !== view.yaw || self.pitch !== view.pitch) return undefined;
+    if (!self || !view || !this.crosshairFact || !sameView(selfView(self), view)) return undefined;
     return this.crosshairFact;
+  }
+
+  /** Distance actually sampled by the cached crosshair ray; a miss beyond it is Unknown. */
+  get crosshairScannedDistance(): number | undefined {
+    return this.crosshair ? this.crosshairScanned : undefined;
   }
 
   get removedEntities(): ReadonlyMap<number, RemovedEntity> {
@@ -306,8 +327,8 @@ export class WorldStore implements ShellSource {
       : undefined;
     this.entityMap.clear();
     this.removed.clear();
-    this.crosshairFact = undefined;
-    this.crosshairView = undefined;
+    this.raycastRevision += 1;
+    this.invalidateCrosshair();
     for (const entity of snap.entities ?? []) this.entityMap.set(entity.id, entity);
   }
 
@@ -325,6 +346,11 @@ export class WorldStore implements ShellSource {
   private applyFrame(frame: StreamFrame): void {
     switch (frame.kind) {
       case 'self_tick': {
+        const previous = this.selfFact?.value;
+        if (previous && !sameView(selfView(previous), selfView(frame.self))) {
+          this.raycastRevision += 1;
+          this.invalidateCrosshair();
+        }
         this.tick = Math.max(this.tick, frame.tick);
         this.lastObservationWall = Date.now();
         this.selfFact = {
@@ -405,11 +431,20 @@ export class WorldStore implements ShellSource {
       const dropped = this.blockLog.shift();
       if (dropped) this.droppedThroughSeq = Math.max(this.droppedThroughSeq, dropped.seq);
     }
-    if (this.crosshairFact && !isUnknown(this.crosshairFact) && this.crosshairFact.value.block?.pos.join(',') === frame.pos.join(',')) {
-      this.crosshairFact = undefined;
-      this.crosshairView = undefined;
-    }
+    this.raycastRevision += 1;
+    this.invalidateCrosshair();
     if (patchShell) this.shells.get(frame.dimension)?.patch(frame.pos);
+  }
+
+  private currentView(): SelfView | undefined {
+    const self = this.self?.value;
+    return self ? selfView(self) : undefined;
+  }
+
+  private invalidateCrosshair(): void {
+    this.crosshairFact = undefined;
+    this.crosshairView = undefined;
+    this.crosshairScanned = 0;
   }
 
   private touchShell(self: SelfState): void {
@@ -528,11 +563,14 @@ export class WorldStore implements ShellSource {
   }
 
   async raycast(opts?: { targetPos?: Vec3; face?: string; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
+    const crosshair = opts?.targetPos === undefined && opts?.face === undefined;
+    const requestView = crosshair ? this.currentView() : undefined;
+    const requestRevision = this.raycastRevision;
     const fact = await this.port.raycast(opts as never);
-    if (opts?.targetPos === undefined && opts?.face === undefined) {
+    if (crosshair && requestView && requestRevision === this.raycastRevision) {
       this.crosshairFact = fact;
-      const self = this.self?.value;
-      this.crosshairView = self ? { pos: self.pos, yaw: self.yaw, pitch: self.pitch, dimension: self.dimension } : undefined;
+      this.crosshairView = requestView;
+      this.crosshairScanned = opts?.maxDistance ?? DEFAULT_RAYCAST_DISTANCE;
     }
     return fact;
   }

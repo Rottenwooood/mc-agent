@@ -50,6 +50,37 @@ describe('QuerySpec observation queries', () => {
     store.stop();
   });
 
+  it('rejects a late crosshair result after a view change and bounds a miss by scanned distance', async () => {
+    const { port, bus, store } = await boot();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    port.raycast = async () => {
+      await gate;
+      return fact({
+        block: { pos: [1, 64, 0], face: 'west', block: { id: 'minecraft:stone' }, dist: 2 },
+      });
+    };
+    const pending = store.raycast({ maxDistance: 4 });
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ yaw: 90 }) });
+    await sleep();
+    release();
+    await pending;
+    expect(store.crosshair).toBeUndefined();
+
+    // Turning back must not revive the pre-change cache.
+    port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ yaw: 0 }) });
+    await sleep();
+    expect(evalExpr({ query: { kind: 'crosshair' } }, { store })).toBeUndefined();
+
+    port.raycast = async () => fact({});
+    await store.raycast({ maxDistance: 1 });
+    expect(evalExpr({ query: { kind: 'crosshair', maxDist: 4 } }, { store })).toBeUndefined();
+    expect(evalExpr({ query: { kind: 'crosshair', maxDist: 1 } }, { store })).toBeNull();
+    expect(evalExpr({ query: { kind: 'crosshair' } }, { store })).toBeUndefined();
+    bus.stop();
+    store.stop();
+  });
+
   it('filters entities by view angle and sorts by distance or angle', async () => {
     const { port, bus, store } = await boot();
     port.frames.push({
@@ -98,6 +129,8 @@ describe('QuerySpec observation queries', () => {
     expect(evalExpr({ query: { kind: 'find_slot', scope: 'window_container', exclude: 0, empty: true } }, { store })).toBe(1);
     expect(evalExpr({ query: { kind: 'find_slot', scope: 'window_container', exclude: { array: [0, 1] }, empty: true } }, { store })).toBeNull();
     expect(evalExpr({ query: { kind: 'find_slot', scope: 'inv', item: 'minecraft:stone' } }, { store })).toBe(9);
+    expect(evalExpr({ query: { kind: 'find_slot', scope: 'inv', empty: true } }, { store })).toBe(1);
+    expect(evalExpr({ query: { kind: 'find_slot', scope: 'inv', empty: true, exclude: { array: [0, 1] } } }, { store })).toBe(2);
     bus.stop();
     store.stop();
   });

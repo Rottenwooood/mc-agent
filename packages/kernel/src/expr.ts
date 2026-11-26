@@ -3,7 +3,7 @@
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
 import { cardinalBasis, isUnknown, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
-import type { WorldStore } from '@mc-agent/world/v2';
+import { DEFAULT_RAYCAST_DISTANCE, type WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
   readonly store: WorldStore;
@@ -272,9 +272,15 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const ray = store.crosshair;
       if (!ray || isUnknown(ray)) return undefined;
       const hit = ray.value.block;
-      if (!hit) return null;
       const max = q.maxDist === undefined ? undefined : num(evalExpr(q.maxDist, ctx));
       if (q.maxDist !== undefined && max === undefined) return undefined;
+      if (!hit) {
+        // A miss only clears the distance the explicit sample actually scanned.
+        const scanned = store.crosshairScannedDistance;
+        const requested = max ?? DEFAULT_RAYCAST_DISTANCE;
+        if (scanned === undefined || requested > scanned) return undefined;
+        return null;
+      }
       if (max !== undefined && hit.dist > max) return null;
       return { pos: hit.pos, face: hit.face, block: hit.block };
     }
@@ -305,7 +311,10 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       let pools: Array<{ slot: number; stack: { item: string; count: number } | null }>;
       if (q.scope === 'inv') {
         if (!store.inventory) return undefined;
-        pools = store.inventory.value.map((s) => ({ slot: s.invSlot, stack: s }));
+        // The inventory fact carries only non-empty stacks; empty slots are still known
+        // over the frozen 0..40 player-inventory index range.
+        const occupied = new Map(store.inventory.value.map((s) => [s.invSlot, s]));
+        pools = Array.from({ length: 41 }, (_, slot) => ({ slot, stack: occupied.get(slot) ?? null }));
       } else {
         if (!store.window) return undefined;
         pools = store.window.value.slots
@@ -414,11 +423,17 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const self = store.self?.value;
       if (!self) return undefined;
       const [x, y, z] = self.feetCell;
+      const center = store.blockAt([x, y, z]);
+      if (isUnknown(center)) return undefined;
+      // The observer only emits air touching an exposed solid. When the self cell is known
+      // open, any non-air neighbour would itself be exposed and present in the shell; an
+      // absent neighbour therefore cannot hide a hazard. It remains unknown globally.
+      const selfOpen = normalizeId(center.value.id).endsWith('air') || center.value.fluid !== undefined;
       let unknown = false;
       for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
         const f = store.blockAt([x + dx, y + dy, z + dz]);
         if (isUnknown(f)) {
-          unknown = true;
+          if (!selfOpen) unknown = true;
           continue;
         }
         if (store.hazards.matchesKind(f.value, q.kindFilter ?? 'any')) return true;

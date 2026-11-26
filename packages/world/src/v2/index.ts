@@ -2,7 +2,7 @@
 
 export { EventBus } from './eventBus.js';
 export type { EventBusOptions, WorldFrameKind, WorldFrameMap } from './eventBus.js';
-export { WorldStore } from './store.js';
+export { WorldStore, DEFAULT_RAYCAST_DISTANCE } from './store.js';
 export type { WorldStoreOptions } from './store.js';
 export { SurfaceShell, computeFaces } from './surfaceShell.js';
 export type { SurfaceShellOptions } from './surfaceShell.js';

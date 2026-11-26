@@ -441,7 +441,7 @@ export type QuerySpec =
   // filter 默认 radius 由调用方给出；inFovDeg 是与玩家视角轴的夹角上限；sortBy 默认 dist，'angle' 即离准星夹角最小优先
   | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
   | { kind: 'nearest_hostile_dist' }
-  | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' } // kind 由 HazardRegistry 唯一匹配；邻格未知则 Unknown
+  | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' } // kind 由 HazardRegistry 唯一匹配；中心格未知则 Unknown，中心开放时按暴露观测排除不可隐藏的相邻危险
   | { kind: 'entity_alive'; entityId: Expr };
 
 export interface GuardSpec {
@@ -804,7 +804,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 那这"1 个锚点"的准确坐标怎么获取？四条无作弊路径，全部严格基于表面可见，零透视：
 
-1. **`obs.raycast()`**：直接返回准星正对着的那个方块的精确 `{ pos: [x,y,z], face, block }`。这是对应"对着前面那面墙"最自然的方式——准星指着哪，锚点就在哪。IR 内等价形式为 `{ kind: 'crosshair' }`。
+1. **`obs.raycast()`**：直接返回准星正对着的那个方块的精确 `{ pos: [x,y,z], face, block }`。这是对应"对着前面那面墙"最自然的方式——准星指着哪，锚点就在哪。IR 内等价形式为 `{ kind: 'crosshair' }`。该查询读取最近一次显式准星采样，不自行触发新射线；位置、视角或方块证据变化后为 Unknown，未命中的缓存只证明当次 `maxDistance` 内为空。
 2. **`obs.look(detail="standard")`**：每个聚合对象的 `anchor`（最近暴露格）与 `bbox: [min, max]` 本身就是精确坐标（如一堵墙的 `bbox.min` 直接当左下角锚点）。
 3. **`obs.look(detail="voxel")`**：带 `origin` 与逐层字符格，任意格坐标即 `origin + [dx, dy, dz]`。
 4. **相对自身派生**：用 `{ query: { kind: 'self', field: 'feet_cell' } }` + `basis(self.facing)` 推出"我正前方 2 格的地面"作为锚点（整型格点，不拿浮点 `pos` 参与格点运算），连 `obs.look` 都不用多调一次。
