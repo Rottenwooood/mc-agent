@@ -10,6 +10,7 @@ import type {
   ReportMode,
   Stmt,
   StepTraceEntry,
+  WorldDelta,
 } from '@mc-agent/schema';
 import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
@@ -59,6 +60,8 @@ export class FlowEvaluator {
   private readonly trace: StepTraceEntry[] = [];
   private hud: AmbientHud;
   private cancelled = false;
+  private positive = false;
+  private mergedHuds = new WeakSet<object>();
   private activeSignal: AbortSignal = new AbortController().signal;
   private activeLease?: BodyLease;
   private budgetOverride?: Partial<FlowBudget>;
@@ -173,6 +176,8 @@ export class FlowEvaluator {
     this.startWall = Date.now();
     this.trace.length = 0;
     this.cancelled = false;
+    this.positive = false;
+    this.mergedHuds = new WeakSet<object>();
     try {
       for (const [i, expr] of (prog.preconditions ?? []).entries()) {
         const tri = evalTri(expr, { store: this.opts.store, vars });
@@ -205,7 +210,7 @@ export class FlowEvaluator {
           trace: this.trace,
         }, report) as CompoundActionResult;
       }
-      const effect = this.trace.some((t) => t.status === 'pass') ? 'pass' : 'no_op';
+      const effect = this.positive ? 'pass' : 'no_op';
       return formatReport(this.raw(prog.name ?? 'flow.run', effect, 'completed', outcome.result?.data), report) as CompoundActionResult;
     } catch (e) {
       return this.failResult(prog.name ?? 'flow.run', 'backend_error', String((e as Error)?.message ?? e));
@@ -221,11 +226,17 @@ export class FlowEvaluator {
       if (this.opts.store.serverTick - this.startTick > this.budget.maxTicks) return { failed: true, reason: 'budget_exceeded' };
       if (Date.now() - this.startWall > this.budget.maxWallMs) return { failed: true, reason: 'budget_exceeded' };
       const out = await this.execStmt(stmt, vars, tool);
-      if (out.failed || (out.result && !actionSucceeded(out.result))) return out;
+      const unsuccessful = out.failed || (out.result !== undefined && !actionSucceeded(out.result));
       if (out.result) {
-        lastResult = out.result;
+        // Merge on receipt, including failed receipts: a catch/finally may replace the
+        // result later, but alerts drained by this child must still reach the caller.
         this.mergeHud(out.result);
+        if (!unsuccessful) {
+          lastResult = out.result;
+          if (!this.flows.has(out.result.tool) && isPositiveEvidence(out.result)) this.positive = true;
+        }
       }
+      if (unsuccessful) return out;
     }
     return lastResult ? { result: lastResult } : {};
   }
@@ -411,10 +422,11 @@ export class FlowEvaluator {
 
   private finish(tool: string, result: FlowActionResult | undefined, report: ReportMode, reason = 'effect_not_observed'): CompoundActionResult {
     if (result) {
+      this.mergeHud(result);
       const raw: RawExecutionResult = {
         ...result,
         tool,
-        ...(result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? {} : {}),
+        hud: this.hud,
         failedPhase: this.trace.at(-1)?.phase,
         trace: this.trace,
       };
@@ -439,8 +451,40 @@ export class FlowEvaluator {
   }
 
   private mergeHud(result: FlowActionResult): void {
-    if (result.hud) this.hud = result.hud;
+    if (!result.hud) return;
+    if (this.mergedHuds.has(result as object)) return;
+    this.mergedHuds.add(result as object);
+    const merged = new Map<string, (typeof result.hud.alerts)[number]>();
+    for (const alert of [...this.hud.alerts, ...result.hud.alerts]) {
+      const key = `${alert.watchId}|${alert.tick}|${alert.policy}|${alert.reason}`;
+      // A later receipt wins for the same notification while keeping its original slot.
+      merged.set(key, alert);
+    }
+    this.hud = { ...result.hud, alerts: [...merged.values()] };
   }
+}
+
+function isPositiveEvidence(result: FlowActionResult): boolean {
+  if (result.delta && deltaChanged(result.delta)) return true;
+  // A successful read or a pure control receipt only proves that the request was
+  // accepted; it does not prove that the world changed. A non-observation action
+  // that reports pass is an attributed effect and is accepted for flows whose
+  // implementation does not attach a per-action delta.
+  return result.effectStatus === 'pass'
+    && !result.controlOnly
+    && !result.tool.startsWith('obs.')
+    && result.tool !== 'body.session.state';
+}
+
+function deltaChanged(delta: WorldDelta): boolean {
+  if (delta.blocks.changes.length > 0) return true;
+  if (delta.inventory.slotDiffs.length > 0) return true;
+  if (Object.values(delta.inventory.netCounts).some((n) => n !== 0)) return true;
+  if (delta.window && delta.window.slotDiffs.length > 0) return true;
+  if (delta.drops.spawned.length > 0) return true;
+  if (delta.entities.damaged.length > 0 || delta.entities.killed.length > 0) return true;
+  const self = delta.self;
+  return !!self.movedFrom || !!self.movedTo || self.hpDelta !== 0 || self.foodDelta !== 0 || self.airTicksDelta !== 0 || !!self.heldChanged;
 }
 
 function actionSucceeded(result: FlowActionResult): boolean {

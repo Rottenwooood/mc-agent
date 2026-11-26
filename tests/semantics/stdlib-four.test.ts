@@ -8,7 +8,9 @@ import type {
   MaybeFact,
   Target,
   Vec3,
+  WatchAlert,
   WindowState,
+  WorldDelta,
 } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { StdlibActions, formatReport } from '@mc-agent/stdlib';
@@ -28,6 +30,8 @@ const hud: AmbientHud = {
 
 const actionOk = (tool: string, data?: unknown): ActionResult => ({ tool, effectStatus: 'pass', controlStatus: 'completed', data, hud });
 const actionFail = (tool: string, detail: string): ActionResult => ({ tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud });
+const hudAt = (tick: number, alerts: WatchAlert[]): AmbientHud => ({ ...hud, tick, alerts });
+const alert = (watchId: string, tick: number): WatchAlert => ({ watchId, tick, policy: 'notify', reason: watchId });
 
 class FakeStore {
   serverTick = 100;
@@ -423,5 +427,96 @@ describe('S14 review regressions', () => {
     });
     await flow.run({ steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], finally: [{ op: 'call', action: 'cleanup' }] }] });
     expect(calls).toEqual(['x', 'cleanup']);
+  });
+});
+
+describe('S15 flow HUD and effect evidence regressions', () => {
+  it('keeps startup and child alerts once and uses the latest child state', async () => {
+    const store = new FakeStore([]);
+    let calls = 0;
+    const invoker: FlowActionInvoker = {
+      names: ['obs.look', 'obs.inventory'],
+      has: () => true,
+      invoke: async (name) => {
+        calls += 1;
+        return name === 'obs.look'
+          ? { tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: hudAt(101, [alert('child', 101)]) }
+          : { tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: hudAt(102, []) };
+      },
+    };
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: invoker,
+      hud: hudAt(100, [alert('startup', 100)]),
+    });
+    const result = await flow.run({ steps: [
+      { op: 'call', action: 'obs.look' },
+      { op: 'call', action: 'obs.inventory' },
+    ] });
+    expect(calls).toBe(2);
+    expect(result.hud?.tick).toBe(102);
+    expect(result.hud?.alerts.map((a) => a.watchId).sort()).toEqual(['child', 'startup']);
+  });
+
+  it('keeps accumulated alerts on a failed child', async () => {
+    const store = new FakeStore([]);
+    const invoker: FlowActionInvoker = {
+      names: ['obs.look', 'obs.inventory'],
+      has: () => true,
+      invoke: async (name) => name === 'obs.look'
+        ? { tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: hudAt(101, [alert('child', 101)]) }
+        : { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: 'read failed', hud: hudAt(102, []) },
+    };
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: invoker,
+      hud: hudAt(100, [alert('startup', 100)]),
+    });
+    const result = await flow.run({ steps: [
+      { op: 'call', action: 'obs.look' },
+      { op: 'call', action: 'obs.inventory' },
+    ] });
+    expect(result.effectStatus).toBe('unobservable');
+    expect(result.hud?.tick).toBe(102);
+    expect(result.hud?.alerts.map((a) => a.watchId).sort()).toEqual(['child', 'startup']);
+  });
+
+  it('does not let reads or a nested no-op become positive flow evidence', async () => {
+    const store = new FakeStore([]);
+    const read = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: ['obs.inventory'], has: () => true, invoke: async () => actionOk('obs.inventory') },
+      hud,
+    });
+    expect((await read.run({ steps: [{ op: 'call', action: 'obs.inventory' }] })).effectStatus).toBe('no_op');
+
+    const nested = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: [], has: () => false, invoke: async () => actionFail('inner', 'unused') },
+      hud,
+    });
+    nested.define({ name: 'inner', steps: [{ op: 'let', name: 'x', value: 1 }] });
+    expect((await nested.run({ steps: [{ op: 'call', action: 'inner' }] })).effectStatus).toBe('no_op');
+  });
+
+  it('accepts an authoritative delta as positive evidence', async () => {
+    const store = new FakeStore([]);
+    const delta: WorldDelta = {
+      span: { fromTick: 100, toTick: 101, elapsedMs: 1 },
+      blocks: { changes: [{ pos: [0, 64, 0], before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Agent' }] },
+      inventory: { slotDiffs: [], netCounts: {} },
+      drops: { spawned: [], remainingNearby: [] },
+      entities: { damaged: [], killed: [] },
+      self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 },
+    };
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['act.test'], has: () => true,
+        invoke: async () => ({ tool: 'act.test', effectStatus: 'pass', controlStatus: 'completed', delta, hud }),
+      },
+      hud,
+    });
+    expect((await flow.run({ steps: [{ op: 'call', action: 'act.test' }] })).effectStatus).toBe('pass');
   });
 });

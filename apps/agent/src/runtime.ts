@@ -24,6 +24,7 @@ export interface ResidentConfig {
   skillsPath: string;
   shellRadius?: number;
   shellHalfHeight?: number;
+  freshnessMs?: number;
   flowHardLimit?: Partial<FlowBudget>;
 }
 
@@ -92,6 +93,7 @@ export class ResidentRuntime {
     this.worldStore = new WorldStore(worldPort, this.eventBus, {
       ...(config.shellRadius !== undefined ? { shellRadius: config.shellRadius } : {}),
       ...(config.shellHalfHeight !== undefined ? { shellHalfHeight: config.shellHalfHeight } : {}),
+      ...(config.freshnessMs !== undefined ? { freshnessMs: config.freshnessMs } : {}),
       onError: (e) => console.error('[resident] world error:', String((e as Error)?.message ?? e)),
     });
     this.projector = new ObservationProjector(this.worldStore);

@@ -30,9 +30,10 @@ const worldPort = {
   async recipes() { return fact({ item: 'minecraft:stone', recipes: [] }); },
 };
 const receipt = { accepted: true, code: 'ok' };
+const resetHand = () => { self.mainHand = null; };
 const bodyPort = {
   motion: { aim: async () => receipt, steer: async () => receipt, walk: async () => receipt, track: async () => receipt, stop: async () => {} },
-  hand: { select: async () => receipt, mine: async () => receipt, useBlock: async () => receipt, useEntity: async () => receipt, attack: async () => receipt, hold: async () => receipt },
+  hand: { select: async () => { self.mainHand = { item: 'minecraft:stone', count: 8 }; return receipt; }, mine: async () => receipt, useBlock: async () => receipt, useEntity: async () => receipt, attack: async () => receipt, hold: async () => receipt },
   window: { click: async () => receipt, button: async () => receipt, rename: async () => receipt, trade: async () => receipt, close: async () => receipt },
   session: {
     state: async () => ({ connected: true, sessionControllable: true, backend: 'mineflayer' }),
@@ -46,7 +47,7 @@ const skillsPath = `/tmp/opencode/s15-smoke-skills-${process.pid}.json`;
 rmSync(actionsPath, { force: true });
 rmSync(skillsPath, { force: true });
 const runtime = new ResidentRuntime(worldPort, bodyPort, {
-  username: 'SmokeBot', actionsPath, skillsPath,
+  username: 'SmokeBot', actionsPath, skillsPath, freshnessMs: 60000,
 });
 await runtime.start();
 const names = runtime.registry.list().map((t) => t.name);
@@ -62,32 +63,34 @@ const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
 const useBlockSchema = runtime.registry.get('body.hand.use_block')?.inputSchema;
 if (useBlockSchema?.properties?.hitUv?.minItems !== 2 || useBlockSchema?.properties?.hitUv?.maxItems !== 2) throw new Error('hitUv is not 2D');
+resetHand();
 const flow = await runtime.call('flow.run', {
   program: {
     name: 'lib.agent.smoke',
-    steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
+    steps: [{ op: 'call', action: 'act.inv.equip', args: { item: 'minecraft:stone' } }],
     postconditions: [{ op: '>=', args: [{ query: { kind: 'inv_count', item: 'minecraft:stone' } }, 1] }],
   },
 });
 if (flow.effectStatus !== 'pass') throw new Error(`flow.run ${JSON.stringify(flow)}`);
-if (flow.hud?.tick !== 100 || !flow.hud?.self) throw new Error(`flow HUD is stale ${JSON.stringify(flow.hud)}`);
+if (flow.hud?.tick !== 100 || self.mainHand?.item !== 'minecraft:stone') throw new Error(`flow action did not change the observed hand ${JSON.stringify(flow.hud)}`);
 
 // Drafts are invisible until the online gate promotes them; a same-name version update must
 // republish the exact active schema.
-const draft = { name: 'lib.agent.lifecycle', params: { foo: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] };
+const draft = { name: 'lib.agent.lifecycle', params: { foo: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'foo' } } }] };
 const defined = await runtime.call('flow.define', { program: draft });
 if (defined.hud?.tick !== 100) throw new Error('runtime receipt lacks current HUD');
 if (defined.data?.status !== 'draft') throw new Error(`draft ${JSON.stringify(defined)}`);
 if (runtime.registry.has('lib.agent.lifecycle')) throw new Error('draft was published');
-for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'x' } });
+for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'minecraft:stone' } }); }
 const promoted = await runtime.call('flow.promote', { name: 'lib.agent.lifecycle' });
 if (promoted.effectStatus !== 'pass') throw new Error(`promote ${JSON.stringify(promoted)}`);
 const firstSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
 if (!firstSchema?.properties?.foo) throw new Error('active schema missing foo');
-const v2 = { ...draft, params: { bar: { kind: 'string', required: true } } };
+const v2 = { ...draft, params: { bar: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'bar' } } }] };
 await runtime.call('flow.define', { program: v2 });
-for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.lifecycle', version: 2, params: { bar: 'y' } });
-await runtime.call('flow.promote', { name: 'lib.agent.lifecycle', version: 2 });
+for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', version: 2, params: { bar: 'minecraft:stone' } }); }
+const promoted2 = await runtime.call('flow.promote', { name: 'lib.agent.lifecycle', version: 2 });
+if (promoted2.effectStatus !== 'pass') throw new Error(`promote2 ${JSON.stringify(promoted2)}`);
 const secondSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
 if (!secondSchema?.properties?.bar || secondSchema?.properties?.foo) throw new Error('same-name schema was not republished');
 // Evidence is bound to the archived version that actually ran, and normal named/lib use
@@ -95,17 +98,18 @@ if (!secondSchema?.properties?.bar || secondSchema?.properties?.foo) throw new E
 const account = {
   name: 'lib.agent.accounting',
   params: { item: { kind: 'string', required: true } },
-  steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
-  postconditions: [{ op: '>=', args: [{ query: { kind: 'inv_count', item: { var: 'item' } } }, 1] }],
+  steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'item' } } }],
 };
 await runtime.call('flow.define', { program: account });
-for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
+for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } }); }
 const accountPromoted = await runtime.call('flow.promote', { name: 'lib.agent.accounting' });
 if (accountPromoted.effectStatus !== 'pass') throw new Error(`accounting promote ${JSON.stringify(accountPromoted)}`);
 const useBefore = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
+resetHand();
 await runtime.call('flow.run', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
 const useAfterRun = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 if (useAfterRun !== useBefore + 1) throw new Error('named flow.run did not record usage');
+resetHand();
 await runtime.call('lib.agent.accounting', { item: 'minecraft:missing' });
 const useAfterLib = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 if (useAfterLib !== useAfterRun + 1) throw new Error('lib call did not record usage');
@@ -142,6 +146,54 @@ if (noChangeSecond.hud?.alerts?.length) throw new Error('alert was drained twice
 await runtime.call('flow.test', { name: 'lib.agent.no_change' });
 const noChangePromote = await runtime.call('flow.promote', { name: 'lib.agent.no_change' });
 if (noChangePromote.effectStatus === 'pass') throw new Error('no-op-only flow was promoted without positive effect');
+
+// A read-only flow is successful but proves no change; it must not be promoted.
+const readOnly = {
+  name: 'lib.agent.read_only',
+  steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }],
+};
+await runtime.call('flow.define', { program: readOnly });
+for (let i = 0; i < 3; i++) {
+  const read = await runtime.call('flow.test', { name: 'lib.agent.read_only' });
+  if (read.effectStatus !== 'no_op') throw new Error(`read-only flow reported ${read.effectStatus}`);
+}
+const readOnlyPromote = await runtime.call('flow.promote', { name: 'lib.agent.read_only' });
+if (readOnlyPromote.effectStatus === 'pass') throw new Error('read-only flow was promoted without positive effect');
+
+// A nested flow that only binds a variable is still a no-op for the caller.
+const inner = { name: 'lib.agent.nested_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };
+const outer = { name: 'lib.agent.nested_outer', steps: [{ op: 'call', action: 'lib.agent.nested_inner' }] };
+await runtime.call('flow.define', { program: inner });
+await runtime.call('flow.define', { program: outer });
+runtime.flow.define(inner);
+runtime.flow.define(outer);
+for (let i = 0; i < 3; i++) {
+  const nested = await runtime.call('flow.test', { name: 'lib.agent.nested_outer' });
+  if (nested.effectStatus !== 'no_op') throw new Error(`nested no-action flow reported ${nested.effectStatus}`);
+}
+const nestedPromote = await runtime.call('flow.promote', { name: 'lib.agent.nested_outer' });
+if (nestedPromote.effectStatus === 'pass') throw new Error('nested no-action flow was promoted without positive effect');
+
+// Startup alerts and alerts drained by later children are accumulated once; a child
+// without alerts must not erase them. The failed assert also exercises finish().
+runtime.kernel.alerts.push({ watchId: 'hud-startup', tick: 100, policy: 'notify', reason: 'startup' });
+const hudRun = runtime.call('flow.run', {
+  program: {
+    name: 'lib.agent.hud',
+    steps: [{
+      op: 'assert', predicate: { op: 'eq', args: [1, 2] }, retries: 3, onFail: 'recover',
+      recover: [
+        { op: 'call', action: 'obs.look', args: { detail: 'brief' } },
+        { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
+      ],
+    }],
+  },
+});
+setTimeout(() => runtime.kernel.alerts.push({ watchId: 'hud-child', tick: 100, policy: 'notify', reason: 'child' }), 10);
+const hudResult = await hudRun;
+const hudIds = (hudResult.hud?.alerts ?? []).map((a) => a.watchId).sort();
+if (hudIds.join(',') !== 'hud-child,hud-startup') throw new Error(`HUD alerts were lost or duplicated: ${JSON.stringify(hudIds)}`);
+if (hudResult.effectStatus !== 'unobservable') throw new Error('HUD assert did not report failure');
 
 const budgeted = await runtime.call('flow.run', {
   program: { name: 'lib.agent.budget', budget: { maxSteps: 100 }, steps: [
