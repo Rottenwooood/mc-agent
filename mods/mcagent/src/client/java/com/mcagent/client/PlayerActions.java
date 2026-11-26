@@ -45,6 +45,10 @@ public final class PlayerActions {
 
     private static final int HOTBAR = 9;
     private static final int MAIN = 36;
+    private static final int DEFAULT_MAX_NODES = 20000;
+    private static final int MAX_NODES_LIMIT = 60000;
+    private static final long DEFAULT_THINK_TIMEOUT_MS = 300;
+    private static final long MAX_THINK_TIMEOUT_MS = 5000;
 
     private final Minecraft mc;
     private final ControlledInput input;
@@ -291,10 +295,13 @@ private int findInventorySlot(Item item) {
     public ControlTask gotoTask(JsonObject args) {
         BlockPos goal = readPos(args);
         int range = optInt(args, "range", 1);
-        int maxNodes = Math.max(1, optInt(args, "maxNodes", 60000));
+        int maxNodes = Math.min(MAX_NODES_LIMIT,
+                Math.max(1, optInt(args, "maxNodes", DEFAULT_MAX_NODES)));
+        long thinkTimeoutMs = Math.min(MAX_THINK_TIMEOUT_MS,
+                Math.max(10, optLong(args, "thinkTimeoutMs", DEFAULT_THINK_TIMEOUT_MS)));
         long timeout = optLong(args, "timeoutMs", 15000);
-        return new WalkTask(mc, this, input, "goto", timeout + 2000,
-                (pl, lv) -> goal, range, 0, maxNodes);
+        return new WalkTask(mc, input, "goto", timeout + 2000,
+                (pl, lv) -> goal, range, 0, maxNodes, thinkTimeoutMs);
     }
 
 public ControlTask steerTask(JsonObject args) {

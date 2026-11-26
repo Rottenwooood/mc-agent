@@ -7,9 +7,11 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.function.Consumer;
 
@@ -126,8 +128,7 @@ public final class Digger {
             }
             return true;
         }
-        Vec3 hit = faceCenter(goal, plan.face);
-        Aim.look(p, hit.x, hit.y, hit.z);
+        Aim.look(p, plan.aim.x, plan.aim.y, plan.aim.z);
 
         // Restart the destroy sequence ONLY when the target block/face changed.
         if (current == null || !current.equals(plan.block) || face != plan.face) {
@@ -158,103 +159,80 @@ public final class Digger {
     private static final class Plan {
         final BlockPos block;
         final Direction face;
+        final Vec3 aim;
 
-        Plan(BlockPos block, Direction face) {
+        Plan(BlockPos block, Direction face, Vec3 aim) {
             this.block = block;
             this.face = face;
+            this.aim = aim;
         }
     }
 
     /** Decide which block to break this tick. Sets {@link #reason} on failure. */
     private Plan plan(LocalPlayer p) {
-        double reach = mc.gameMode.getPickRange() + 0.5;
+        double reach = mc.gameMode.getPickRange();
         Vec3 eye = p.getEyePosition();
-        Vec3 center = new Vec3(goal.getX() + 0.5, goal.getY() + 0.5, goal.getZ() + 0.5);
         BlockState goalState = mc.level.getBlockState(goal);
 
         if (goalState.getDestroySpeed(mc.level, goal) < 0) {
             reason = "unbreakable: " + goal.toShortString();
             return null;
         }
-
-        BlockHitResult hit = mc.level.clip(new ClipContext(eye, center, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
-        if (hit.getType() == HitResult.Type.BLOCK) {
-            BlockPos hp = hit.getBlockPos();
-            double d = eye.distanceTo(hit.getLocation());
-            if (hp.equals(goal)) {
-                if (d <= reach) {
-                    Direction chosen = preferredFace != null ? preferredFace : hit.getDirection();
-                    if (!faceUsable(p, goal, chosen, reach)) {
-                        reason = "blocked_by: requested face " + chosen.getName();
-                        return null;
-                    }
-                    return new Plan(goal, chosen);
-                }
-                reason = "out_of_reach: " + goal.toShortString();
-                return null;
-            }
-            // Strict LOS: any first hit other than the goal is an obstruction.
-            reason = "blocked_by: " + hp.toShortString();
+        VoxelShape shape = goalState.getShape(mc.level, goal);
+        if (shape.isEmpty()) {
+            reason = "blocked_by: no selectable shape at " + goal.toShortString();
             return null;
         }
 
-        // Ray missed: goal is non-solid (grass/flower/torch/…) — break it directly.
-        if (preferredFace != null) {
-            if (!faceUsable(p, goal, preferredFace, reach)) {
-                reason = "blocked_by: requested face " + preferredFace.getName();
-                return null;
-            }
-            return new Plan(goal, preferredFace);
+        Vec3 aim = aimAt(goalState, goal, preferredFace);
+        BlockHitResult hit = mc.level.clip(new ClipContext(eye, aim,
+                ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
+        if (hit.getType() != HitResult.Type.BLOCK) {
+            reason = "blocked_by: no actual hit at " + goal.toShortString();
+            return null;
         }
-        Direction f = bestExposedFace(p, goal, reach);
-        return new Plan(goal, f != null ? f : Direction.UP);
+        BlockPos hp = hit.getBlockPos();
+        if (!hp.equals(goal)) {
+            reason = "blocked_by: " + hp.toShortString();
+            return null;
+        }
+        double d = eye.distanceTo(hit.getLocation());
+        if (d > reach + 1.0E-6) {
+            reason = "out_of_reach: " + goal.toShortString();
+            return null;
+        }
+        Direction chosen = hit.getDirection();
+        if (preferredFace != null && chosen != preferredFace) {
+            reason = "blocked_by: requested face " + preferredFace.getName();
+            return null;
+        }
+        return new Plan(goal, chosen, hit.getLocation());
     }
 
-    private boolean faceUsable(LocalPlayer p, BlockPos pos, Direction d, double reach) {
-        if (d == null) return false;
-        BlockPos n = pos.relative(d);
-        BlockState ns = mc.level.getBlockState(n);
-        if (!ns.getCollisionShape(mc.level, n).isEmpty() || !ns.getFluidState().isEmpty()) return false;
-        Vec3 fc = faceCenter(pos, d);
-        if (p.getEyePosition().distanceTo(fc) > reach) return false;
-        BlockHitResult h = mc.level.clip(new ClipContext(p.getEyePosition(), fc,
-                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
-        return h.getType() == HitResult.Type.MISS || h.getBlockPos().equals(pos);
-    }
-
-    private static Vec3 faceCenter(BlockPos pos, Direction d) {
-        return new Vec3(pos.getX() + 0.5 + d.getStepX() * 0.5,
-                pos.getY() + 0.5 + d.getStepY() * 0.5,
-                pos.getZ() + 0.5 + d.getStepZ() * 0.5);
-    }
-
-    /** Air-exposed face of {@code pos} whose centre is nearest the eye and has line of sight. */
-    private Direction bestExposedFace(LocalPlayer p, BlockPos pos, double reach) {
-        Vec3 eye = p.getEyePosition();
-        double cx = pos.getX() + 0.5;
-        double cy = pos.getY() + 0.5;
-        double cz = pos.getZ() + 0.5;
-        Direction best = null;
-        double bestD = Double.MAX_VALUE;
-        for (Direction d : Direction.values()) {
-            BlockPos n = pos.relative(d);
-            BlockState ns = mc.level.getBlockState(n);
-            boolean exposed = ns.getCollisionShape(mc.level, n).isEmpty() && ns.getFluidState().isEmpty();
-            if (!exposed) {
-                continue;
-            }
-            Vec3 fc = new Vec3(cx + d.getStepX() * 0.5, cy + d.getStepY() * 0.5, cz + d.getStepZ() * 0.5);
-            double dist = eye.distanceTo(fc);
-            if (dist > reach || dist >= bestD) {
-                continue;
-            }
-            BlockHitResult h = mc.level.clip(new ClipContext(eye, fc, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
-            boolean clear = h.getType() == HitResult.Type.MISS || h.getBlockPos().equals(pos);
-            if (clear) {
-                best = d;
-                bestD = dist;
+    /** Aim at the real selectable geometry, including the face-specific surface point. */
+    private Vec3 aimAt(BlockState state, BlockPos pos, Direction face) {
+        VoxelShape shape = state.getShape(mc.level, pos);
+        double cx = 0.5;
+        double cy = 0.5;
+        double cz = 0.5;
+        if (!shape.isEmpty()) {
+            AABB box = shape.bounds();
+            cx = (box.minX + box.maxX) / 2.0;
+            cy = (box.minY + box.maxY) / 2.0;
+            cz = (box.minZ + box.maxZ) / 2.0;
+            if (face != null) {
+                double eps = 0.005;
+                switch (face) {
+                    case UP -> cy = box.maxY - eps;
+                    case DOWN -> cy = box.minY + eps;
+                    case EAST -> cx = box.maxX - eps;
+                    case WEST -> cx = box.minX + eps;
+                    case SOUTH -> cz = box.maxZ - eps;
+                    case NORTH -> cz = box.minZ + eps;
+                }
             }
         }
-        return best;
+        return new Vec3(pos.getX() + cx, pos.getY() + cy, pos.getZ() + cz);
     }
+
 }

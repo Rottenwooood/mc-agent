@@ -28,12 +28,12 @@ public final class WalkTask extends ControlTask {
     private static final double MAX_DIST = 256.0;
 
     private final Minecraft mc;
-    private final PlayerActions actions;
     private final ControlledInput input;
     private final GoalSource goal;
     private final int range;
     private final long stopAtMs;
     private final int maxNodes;
+    private final long thinkTimeoutMs;
 
     private List<BlockPos> path = List.of();
     private int index;
@@ -41,16 +41,16 @@ public final class WalkTask extends ControlTask {
     private int recomputes;
     private int settle;
 
-    public WalkTask(Minecraft mc, PlayerActions actions, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, int range, long stopAtMs, int maxNodes) {
+    public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
+                    GoalSource goal, int range, long stopAtMs, int maxNodes, long thinkTimeoutMs) {
         super(label, budgetMs);
         this.mc = mc;
-        this.actions = actions;
         this.input = input;
         this.goal = goal;
         this.range = Math.max(0, range);
         this.stopAtMs = stopAtMs;
         this.maxNodes = Math.max(1, maxNodes);
+        this.thinkTimeoutMs = Math.max(10, thinkTimeoutMs);
     }
 
     @Override
@@ -97,7 +97,7 @@ public final class WalkTask extends ControlTask {
         settle = 0;
 
         if (path.isEmpty() || index >= path.size()) {
-            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST);
+            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST, thinkTimeoutMs);
             index = 0;
             nodeTicks = 0;
             if (path.isEmpty()) {

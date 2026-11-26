@@ -70,13 +70,13 @@ describe('ClientModBodyAdapter', () => {
 
   it('maps channel methods to JSON-Lines ops and parses receipts', async () => {
     const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
-    expect((await body.motion.walk([3, 64, 4], { range: 1 })).accepted).toBe(true);
+    expect((await body.motion.walk([3, 64, 4], { range: 1, maxNodes: 123, thinkTimeoutMs: 50 })).accepted).toBe(true);
     expect((await body.hand.useBlock([1, 64, 2], 'north', { hitUv: [0.5, 0.8] })).accepted).toBe(true);
     expect((await body.window.click(3, 'swap_hotbar', 2)).accepted).toBe(true);
     const state = await body.session.state();
     expect(state.backend).toBe('client-mod');
     expect(frames.map((f) => f.op)).toEqual(['motion.walk', 'hand.useBlock', 'window.click', 'session.state']);
-    expect(frames[0]!.args).toMatchObject({ pos: [3, 64, 4], range: 1 });
+    expect(frames[0]!.args).toMatchObject({ pos: [3, 64, 4], range: 1, maxNodes: 123, thinkTimeoutMs: 50 });
     expect(frames[1]!.args).toMatchObject({ pos: [1, 64, 2], face: 'north', hitUv: [0.5, 0.8] });
     expect(frames[2]!.args).toMatchObject({ menuSlot: 3, mode: 'swap_hotbar', hotbar: 2 });
     await body.close();
@@ -153,6 +153,8 @@ describe('ClientModBodyAdapter', () => {
     const lease = new BodyLease(body);
     await body.session.state();
     const first = sockets[0];
+    first.write('{"id":0,"receipt":');
+    await new Promise((r) => setTimeout(r, 10));
     first.destroy();
     await new Promise((r) => setTimeout(r, 40));
     await lease.stop();

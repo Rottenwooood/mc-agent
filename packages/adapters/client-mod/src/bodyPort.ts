@@ -27,6 +27,7 @@ interface Pending {
   finish: (frame: { receipt: Receipt; result?: unknown }) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanup: () => void;
+  socket: net.Socket;
 }
 
 interface StopFlight {
@@ -53,7 +54,6 @@ const error = (detail: string): Receipt => ({ accepted: false, code: 'error', de
 export class ClientModBodyAdapter implements BodyPort {
   private socket: net.Socket | null = null;
   private connecting: Promise<net.Socket> | null = null;
-  private readonly decoder = new JsonLinesDecoder();
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
   private stopFlight: StopFlight | null = null;
@@ -165,7 +165,7 @@ export class ClientModBodyAdapter implements BodyPort {
           finish({ receipt: error(`timeout after ${this.opts.timeoutMs}ms`) });
         }, this.opts.timeoutMs);
         const cleanup = (): void => signal?.removeEventListener('abort', abort);
-        this.pending.set(id, { finish, timer, cleanup });
+        this.pending.set(id, { finish, timer, cleanup, socket });
         try {
           socket.write(encodeJsonLine({ id, op, args }));
         } catch (e) {
@@ -215,47 +215,49 @@ export class ClientModBodyAdapter implements BodyPort {
   private async socketOrConnect(): Promise<net.Socket> {
     if (this.socket && !this.socket.destroyed) return this.socket;
     if (this.connecting) return this.connecting;
-    this.connecting = new Promise<net.Socket>((resolve, reject) => {
+    const connecting = new Promise<net.Socket>((resolve, reject) => {
       const socket = net.createConnection({ host: this.opts.host!, port: this.opts.port! }, () => {
+        if (this.connecting === connecting) this.connecting = null;
         this.socket = socket;
-        this.connecting = null;
         resolve(socket);
       });
+      const decoder = new JsonLinesDecoder();
       socket.setNoDelay(true);
       socket.setEncoding('utf8');
-      socket.on('data', (chunk: string) => this.onData(chunk));
+      socket.on('data', (chunk: string) => this.onData(socket, decoder, chunk));
       socket.on('error', (e) => {
-        this.connecting = null;
+        if (this.connecting === connecting) this.connecting = null;
         reject(e);
       });
       socket.on('close', () => {
         if (this.socket === socket) this.socket = null;
         const flight = this.stopFlight;
         if (flight && flight.socket === socket) this.finishStop(flight, false, false);
-        for (const [, p] of this.pending) {
-          p.finish({ receipt: error('socket closed') });
+        for (const [, p] of [...this.pending]) {
+          if (p.socket === socket) p.finish({ receipt: error('socket closed') });
         }
-        this.pending.clear();
       });
     });
-    return this.connecting;
+    this.connecting = connecting;
+    return connecting;
   }
 
-  private onData(chunk: string): void {
-    const batch = this.decoder.push(chunk);
+  private onData(socket: net.Socket, decoder: JsonLinesDecoder, chunk: string): void {
+    const batch = decoder.push(chunk);
     for (const value of batch.values) {
+      if (this.socket !== socket) return;
       const frame = value as WireFrame;
       if (typeof frame.id !== 'number') continue;
       if (frame.id === 0) {
         const flight = this.stopFlight;
-        if (!flight) continue;
+        if (!flight || flight.socket !== socket) continue;
         if (frame.receipt?.accepted === true) this.finishStop(flight, true, false);
         else this.finishStop(flight, false, true);
         continue;
       }
       if (frame.event === 'progress' && !frame.receipt) continue;
       const p = this.pending.get(frame.id);
-      if (!p) continue;
+      if (!p || p.socket !== socket) continue;
       if (frame.error) {
         p.finish({ receipt: error(frame.error) });
         continue;

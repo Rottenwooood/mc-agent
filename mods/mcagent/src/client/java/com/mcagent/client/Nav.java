@@ -51,7 +51,7 @@ public final class Nav {
      * @return ordered path of standable nodes, excluding {@code start}; empty if none found.
      */
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
-                                          int range, int maxNodes, double maxDist) {
+                                          int range, int maxNodes, double maxDist, long thinkTimeoutMs) {
         BlockPos s = nearestStandable(level, start, 3);
         if (s == null) {
             return List.of();
@@ -67,8 +67,12 @@ public final class Nav {
         open.add(root);
 
         int expanded = 0;
+        long deadline = System.nanoTime() + Math.max(1, thinkTimeoutMs) * 1_000_000L;
         Node found = null;
         while (!open.isEmpty() && expanded < maxNodes) {
+            if (System.nanoTime() >= deadline) {
+                break;
+            }
             Node cur = open.poll();
             long key = cur.pos.asLong();
             if (closed.contains(key)) {

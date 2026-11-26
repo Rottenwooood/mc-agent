@@ -235,9 +235,6 @@ public final class ControlSocketServer {
 
     private static JsonObject walkArgs(JsonObject args) {
         JsonObject out = args.deepCopy();
-        if (args.has("thinkTimeoutMs")) {
-            out.addProperty("timeoutMs", args.get("thinkTimeoutMs").getAsInt());
-        }
         if (out.has("range") && !out.get("range").isJsonPrimitive()) {
             out.addProperty("range", 1);
         }
