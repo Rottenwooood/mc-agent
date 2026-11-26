@@ -168,14 +168,14 @@ function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext):
   const origin = vec(evalExpr(expr.origin, ctx));
   const grid = evalExpr(expr.grid, ctx);
   if (!origin || !Array.isArray(grid)) return undefined;
-  const out: Array<{ pos: Vec3; spec: unknown }> = [];
+  const out: Array<{ pos: Vec3; spec: unknown; index: number }> = [];
   grid.forEach((plane, y) => {
     if (!Array.isArray(plane)) return;
     plane.forEach((row, z) => {
       if (!Array.isArray(row)) return;
       row.forEach((spec, x) => {
         if (expr.skipNull && (spec === null || spec === undefined)) return;
-        out.push({ pos: [origin[0] + x, origin[1] + y, origin[2] + z], spec });
+        out.push({ pos: [origin[0] + x, origin[1] + y, origin[2] + z], spec, index: out.length });
       });
     });
   });
@@ -194,7 +194,7 @@ function grid2d(expr: Extract<Expr, { op: 'grid2d_expand' }>, ctx: ExprContext):
   const pattern = evalExpr(expr.pattern, ctx);
   if (!origin || typeof facing !== 'string' || !['north', 'east', 'south', 'west'].includes(facing) || !Array.isArray(pattern)) return undefined;
   const basis = cardinalBasis(facing as 'north' | 'east' | 'south' | 'west');
-  const out: Array<{ pos: Vec3; value: unknown; order?: number }> = [];
+  const out: Array<{ pos: Vec3; value: unknown; index: number; order?: number }> = [];
   pattern.forEach((row, v) => {
     if (!Array.isArray(row)) return;
     row.forEach((value, u) => {
@@ -204,7 +204,7 @@ function grid2d(expr: Extract<Expr, { op: 'grid2d_expand' }>, ctx: ExprContext):
         origin[1] + basis.right[1] * u + basis.up[1] * v,
         origin[2] + basis.right[2] * u + basis.up[2] * v,
       ];
-      out.push({ pos, value, ...(typeof value === 'number' ? { order: value } : {}) });
+      out.push({ pos, value, index: out.length, ...(typeof value === 'number' ? { order: value } : {}) });
     });
   });
   if (expr.order === 'numeric') out.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -266,9 +266,18 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       if (q.prop === 'is_hazard') return store.hazards.isHazard(spec);
       return !normalizeId(spec.id).endsWith('air') && !store.hazards.isFluid(spec);
     }
-    case 'crosshair':
-      // The evaluator is synchronous and side-effect free; raycast remains an explicit L1 call.
-      return undefined;
+    case 'crosshair': {
+      // The evaluator is synchronous and side-effect free: it reads the last crosshair-only
+      // raycast fact. A missing or view-invalidated fact is Unknown, not an inferred hit.
+      const ray = store.crosshair;
+      if (!ray || isUnknown(ray)) return undefined;
+      const hit = ray.value.block;
+      if (!hit) return null;
+      const max = q.maxDist === undefined ? undefined : num(evalExpr(q.maxDist, ctx));
+      if (q.maxDist !== undefined && max === undefined) return undefined;
+      if (max !== undefined && hit.dist > max) return null;
+      return { pos: hit.pos, face: hit.face, block: hit.block };
+    }
     case 'inv_count': {
       if (!store.isFresh() || !store.inventory) return undefined;
       const item = evalExpr(q.item, ctx);
@@ -288,12 +297,26 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       return store.isFresh() && store.window ? store.window.value.carried : undefined;
     case 'find_slot': {
       if (!store.isFresh()) return undefined;
-      const item = q.item ? evalExpr(q.item, ctx) : undefined;
-      const pools = q.scope === 'inv'
-        ? (store.inventory?.value ?? []).map((s) => ({ slot: s.invSlot, stack: s }))
-        : (store.window?.value.slots ?? []).map((s) => ({ slot: s.menuSlot, stack: s.stack }));
+      const item = q.item === undefined ? undefined : evalExpr(q.item, ctx);
+      if (q.item !== undefined && typeof item !== 'string') return undefined;
+      const excludeRaw = q.exclude === undefined ? undefined : evalExpr(q.exclude, ctx);
+      if (q.exclude !== undefined && excludeRaw === undefined) return undefined;
+      const excluded = slotSet(excludeRaw);
+      let pools: Array<{ slot: number; stack: { item: string; count: number } | null }>;
+      if (q.scope === 'inv') {
+        if (!store.inventory) return undefined;
+        pools = store.inventory.value.map((s) => ({ slot: s.invSlot, stack: s }));
+      } else {
+        if (!store.window) return undefined;
+        pools = store.window.value.slots
+          .filter((s) => (q.scope === 'window_player' ? s.invIndex !== undefined : s.invIndex === undefined))
+          .map((s) => ({ slot: s.menuSlot, stack: s.stack }));
+      }
       for (const p of pools) {
-        const matches = q.empty === true ? p.stack === null : p.stack !== null && (item === undefined || p.stack.item === normalizeId(String(item)));
+        if (excluded.has(p.slot)) continue;
+        const matches = q.empty === true
+          ? p.stack === null
+          : p.stack !== null && (item === undefined || normalizeId(p.stack.item) === normalizeId(String(item)));
         if (matches) return p.slot;
       }
       return null;
@@ -343,19 +366,34 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     case 'entities': {
       if (!store.isFresh()) return undefined;
       const self = store.self?.value;
+      if (!self) return undefined;
       let out = store.entityList();
       if (q.filter?.hostile !== undefined) {
         const want = evalExpr(q.filter.hostile, ctx);
-        if (want === true) out = out.filter((e) => e.hostile);
-        if (want === false) out = out.filter((e) => !e.hostile);
+        if (typeof want !== 'boolean') return undefined;
+        out = out.filter((e) => e.hostile === want);
       }
       if (q.filter?.type !== undefined) {
         const want = evalExpr(q.filter.type, ctx);
-        if (typeof want === 'string') out = out.filter((e) => e.type === normalizeId(want));
+        if (typeof want !== 'string') return undefined;
+        out = out.filter((e) => e.type === normalizeId(want));
       }
-      if (q.filter?.radius !== undefined && self) {
+      if (q.filter?.radius !== undefined) {
         const r = num(evalExpr(q.filter.radius, ctx));
-        if (r !== undefined) out = out.filter((e) => Math.hypot(e.pos[0] - self.pos[0], e.pos[1] - self.pos[1], e.pos[2] - self.pos[2]) <= r);
+        if (r === undefined) return undefined;
+        out = out.filter((e) => entityDistance(self.pos, e.pos) <= r);
+      }
+      if (q.filter?.inFovDeg !== undefined) {
+        const fov = num(evalExpr(q.filter.inFovDeg, ctx));
+        if (fov === undefined) return undefined;
+        out = out.filter((e) => entityAngle(self, e.pos) <= fov);
+      }
+      const sortBy = q.sortBy ?? 'dist';
+      if (sortBy === 'angle') {
+        out = [...out].sort((a, b) => entityAngle(self, a.pos) - entityAngle(self, b.pos)
+          || entityDistance(self.pos, a.pos) - entityDistance(self.pos, b.pos));
+      } else {
+        out = [...out].sort((a, b) => entityDistance(self.pos, a.pos) - entityDistance(self.pos, b.pos));
       }
       return out;
     }
@@ -376,12 +414,16 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const self = store.self?.value;
       if (!self) return undefined;
       const [x, y, z] = self.feetCell;
+      let unknown = false;
       for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
         const f = store.blockAt([x + dx, y + dy, z + dz]);
-        if (isUnknown(f)) continue;
-        if (store.hazards.isHazard(f.value)) return true;
+        if (isUnknown(f)) {
+          unknown = true;
+          continue;
+        }
+        if (store.hazards.matchesKind(f.value, q.kindFilter ?? 'any')) return true;
       }
-      return false;
+      return unknown ? undefined : false;
     }
     case 'entity_alive': {
       if (!store.isFresh()) return undefined;
@@ -391,6 +433,39 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       return e !== undefined && (e.hp === undefined || e.hp > 0);
     }
   }
+}
+
+function slotSet(raw: unknown): Set<number> {
+  const out = new Set<number>();
+  const add = (value: unknown): void => {
+    if (typeof value === 'number' && Number.isInteger(value)) out.add(value);
+    else if (typeof value === 'string' && value.trim() !== '' && Number.isInteger(Number(value))) out.add(Number(value));
+    else if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      add(record.slot ?? record.invSlot ?? record.menuSlot);
+    }
+  };
+  if (Array.isArray(raw)) for (const item of raw) add(item);
+  else add(raw);
+  return out;
+}
+
+function entityDistance(from: Vec3, to: Vec3): number {
+  return Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+}
+
+/** Minecraft yaw 0 looks +Z; positive pitch looks down. */
+function entityAngle(self: { pos: Vec3; yaw: number; pitch: number }, target: Vec3): number {
+  const dx = target[0] - self.pos[0];
+  const dy = target[1] - self.pos[1];
+  const dz = target[2] - self.pos[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (len === 0) return 0;
+  const yaw = self.yaw * Math.PI / 180;
+  const pitch = self.pitch * Math.PI / 180;
+  const view: Vec3 = [-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+  const dot = (dx * view[0] + dy * view[1] + dz * view[2]) / len;
+  return Math.acos(Math.max(-1, Math.min(1, dot))) * 180 / Math.PI;
 }
 
 function selfField(store: WorldStore, field: SelfField): unknown {

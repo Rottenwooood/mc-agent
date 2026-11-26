@@ -125,7 +125,7 @@ export class ObservationProjector {
     const cells = fact.value.cells.filter((c) => selector(c.spec));
     const base = { detail, tick: fact.value.tick, radius, height: detail === 'voxel' ? height : undefined, extended: fact.value.extended, cells: cells.length };
     if (detail === 'brief') return { value: this._brief(self, cells, base, params.maxChars ?? LOOK_DEFAULTS.briefMaxChars), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
-    if (detail === 'voxel') return { value: this._voxel(self, cells, box, radius, height, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
+    if (detail === 'voxel') return { value: this._voxel(self, cells, fact.value.air ?? [], box, radius, height, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
     return { value: this._standard(self, cells, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
   }
 
@@ -354,9 +354,10 @@ export class ObservationProjector {
 
   // ---- voxel ----
 
-  private _voxel(self: SelfState, cells: ExposedCell[], box: Box, radius: number, height: number, base: Omit<LookResult, 'text'>): LookResult {
+  private _voxel(self: SelfState, cells: ExposedCell[], air: ExposedCell[] = [], box: Box, radius: number, height: number, base: Omit<LookResult, 'text'>): LookResult {
     const byKey = new Map(cells.map((c) => [key(c.pos), c]));
-    const legend: Record<string, string> = { '@': 'self', '#': 'unexposed/unknown (may be solid)', '.': 'air (reserved)' };
+    const airByKey = new Set(air.map((c) => key(c.pos)));
+    const legend: Record<string, string> = { '@': 'self', '#': 'unexposed/unknown', '.': 'air (observed)' };
     const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     const idToLetter = new Map<string, string>();
     const stateOverrides: VoxelStateOverride[] = [];
@@ -375,9 +376,9 @@ export class ObservationProjector {
           }
           const cell = byKey.get(key(pos));
           if (!cell) {
-            // Missing from the exposed shell means air OR unexposed occupancy; the frozen
-            // port cannot distinguish them, so never render it as known air.
-            row += '#';
+            // Only an explicit air cell from the observer is known air; any other missing
+            // cell is unexposed occupancy, never inferred as air.
+            row += airByKey.has(key(pos)) ? '.' : '#';
             continue;
           }
           const id = normalizeId(cell.spec.id);

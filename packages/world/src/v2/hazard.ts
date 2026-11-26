@@ -52,6 +52,26 @@ export class HazardRegistry {
     return spec.fluid !== undefined;
   }
 
+  isLava(spec: BlockSpec): boolean {
+    return normalizeId(spec.id).includes('lava');
+  }
+
+  isFire(spec: BlockSpec): boolean {
+    const id = normalizeId(spec.id);
+    if (id === 'minecraft:fire' || id === 'minecraft:soul_fire' || id.endsWith('campfire')) return true;
+    if (!this.tags) return false;
+    return this.tagSets.get('minecraft:fire')?.has(id) === true
+      || this.tagSets.get('minecraft:campfires')?.has(id) === true;
+  }
+
+  /** HazardRegistry is the single matcher behind hazard_adjacent's kindFilter. */
+  matchesKind(spec: BlockSpec, kind: 'any' | 'lava' | 'fire' | 'fluid' = 'any'): boolean {
+    if (kind === 'fluid') return this.isFluid(spec);
+    if (kind === 'lava') return this.isLava(spec);
+    if (kind === 'fire') return this.isFire(spec);
+    return this.isHazard(spec);
+  }
+
   isHazard(spec: BlockSpec): boolean {
     const id = normalizeId(spec.id);
     if (EXPLICIT_HAZARDS.has(id)) return true;

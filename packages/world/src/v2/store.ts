@@ -87,6 +87,9 @@ export class WorldStore implements ShellSource {
   private latestResetEpoch: number | null = null;
   /** Highest block sequence recorded as evidence, separate from the general frame cursor. */
   private lastBlockSeq = 0;
+  /** The most recent crosshair-only raycast, with the view that produced it. */
+  private crosshairFact: MaybeFact<RaycastResult> | undefined;
+  private crosshairView: { pos: Vec3; yaw: number; pitch: number; dimension: string } | undefined;
 
   constructor(
     private readonly port: WorldPort,
@@ -147,6 +150,17 @@ export class WorldStore implements ShellSource {
 
   get entities(): ReadonlyMap<number, EntityFact> {
     return this.isFresh() ? this.entityMap : EMPTY_ENTITIES;
+  }
+
+  /** Last crosshair raycast, valid only while self position and view are unchanged. */
+  get crosshair(): MaybeFact<RaycastResult> | undefined {
+    const self = this.self?.value;
+    const view = this.crosshairView;
+    if (!self || !view || !this.crosshairFact) return undefined;
+    if (self.dimension !== view.dimension) return undefined;
+    if (self.pos[0] !== view.pos[0] || self.pos[1] !== view.pos[1] || self.pos[2] !== view.pos[2]) return undefined;
+    if (self.yaw !== view.yaw || self.pitch !== view.pitch) return undefined;
+    return this.crosshairFact;
   }
 
   get removedEntities(): ReadonlyMap<number, RemovedEntity> {
@@ -292,6 +306,8 @@ export class WorldStore implements ShellSource {
       : undefined;
     this.entityMap.clear();
     this.removed.clear();
+    this.crosshairFact = undefined;
+    this.crosshairView = undefined;
     for (const entity of snap.entities ?? []) this.entityMap.set(entity.id, entity);
   }
 
@@ -389,6 +405,10 @@ export class WorldStore implements ShellSource {
       const dropped = this.blockLog.shift();
       if (dropped) this.droppedThroughSeq = Math.max(this.droppedThroughSeq, dropped.seq);
     }
+    if (this.crosshairFact && !isUnknown(this.crosshairFact) && this.crosshairFact.value.block?.pos.join(',') === frame.pos.join(',')) {
+      this.crosshairFact = undefined;
+      this.crosshairView = undefined;
+    }
     if (patchShell) this.shells.get(frame.dimension)?.patch(frame.pos);
   }
 
@@ -477,7 +497,7 @@ export class WorldStore implements ShellSource {
   private memoryResult(shell: SurfaceShell, box: Box): MaybeFact<ReadCellsResult> {
     const tick = Math.max(shell.observedTick, this.tick);
     return {
-      value: { tick, cells: shell.cellsIn(box), extended: false, truncated: false },
+      value: { tick, cells: shell.cellsIn(box), air: shell.airIn(box), extended: false, truncated: false },
       source: 'observed',
       observedTick: tick,
       coverage: FACT_COVERAGE,
@@ -496,16 +516,25 @@ export class WorldStore implements ShellSource {
     const cells: ExposedCell[] = res.value.cells
       .filter((c) => !isAirSpec(c.spec) && inBox(c.pos, box))
       .map((c) => ({ ...c, faces: computeFaces(c.pos, present) }));
+    const air: ExposedCell[] = res.value.cells
+      .filter((c) => isAirSpec(c.spec) && inBox(c.pos, box))
+      .map((c) => ({ ...c, faces: [] }));
     return {
-      value: { tick: res.value.tick, cells, extended: true, truncated: res.value.truncated },
+      value: { tick: res.value.tick, cells, air, extended: true, truncated: res.value.truncated },
       source: res.source,
       observedTick: res.observedTick,
       coverage: res.coverage,
     };
   }
 
-  raycast(opts?: { targetPos?: Vec3; face?: string; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
-    return this.port.raycast(opts as never);
+  async raycast(opts?: { targetPos?: Vec3; face?: string; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
+    const fact = await this.port.raycast(opts as never);
+    if (opts?.targetPos === undefined && opts?.face === undefined) {
+      this.crosshairFact = fact;
+      const self = this.self?.value;
+      this.crosshairView = self ? { pos: self.pos, yaw: self.yaw, pitch: self.pitch, dimension: self.dimension } : undefined;
+    }
+    return fact;
   }
 
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>> {

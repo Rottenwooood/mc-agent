@@ -76,6 +76,16 @@ export class SurfaceShell {
     return this.all().filter((c) => inBox(c.pos, box));
   }
 
+  /** Explicit air evidence in the box; absent cells carry no occupancy fact. */
+  airIn(box: Box): ExposedCell[] {
+    const out: ExposedCell[] = [];
+    for (const [k, spec] of this.air) {
+      const pos = k.split(',').map(Number) as [number, number, number];
+      if (inBox(pos, box)) out.push({ pos, spec, faces: [] });
+    }
+    return out;
+  }
+
   contains(pos: Vec3): boolean {
     return this.cells.has(key(pos));
   }

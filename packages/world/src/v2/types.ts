@@ -51,6 +51,8 @@ export interface BlockChangeRecord {
 export interface ReadCellsResult {
   tick: number;
   cells: ExposedCell[];
+  /** Explicit air evidence inside the requested box; missing cells are unknown. */
+  air: ExposedCell[];
   extended: boolean;
   truncated: boolean;
 }

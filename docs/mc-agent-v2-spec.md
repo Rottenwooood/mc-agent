@@ -430,18 +430,18 @@ export type QuerySpec =
   | { kind: 'block'; pos: Expr }            // 返回 BlockSpec | unknown
   | { kind: 'match_block'; pos: Expr; expect: Expr } // 返回 Tri（支持 BlockSpec 部分属性匹配）
   | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' } // 官方碰撞箱 + HazardRegistry
-  | { kind: 'crosshair'; maxDist?: Expr }   // 准星指向方块的 { pos, face, block }
+  | { kind: 'crosshair'; maxDist?: Expr }   // 最近一次准星 raycast 的 { pos, face, block }；位置/视角变化后 Unknown
   | { kind: 'inv_count'; item: Expr }       // 返回 number | unknown
   | { kind: 'inv_slot'; invSlot: Expr }     // 返回 InvItemStack | null | unknown
   | { kind: 'window_slot'; menuSlot: Expr } // 返回 WindowSlot | unknown
   | { kind: 'cursor' }                      // 返回 ItemStackData | null
-  | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr }
+  | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr } // window_container 无 invIndex；window_player 有 invIndex；exclude 为槽位集合
   | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }
   | { kind: 'area_cells'; anchor: Expr; size: Expr; offset?: Expr }
-  // filter 默认 radius 由调用方给出；inFovDeg 由服务端用玩家视角向量与实体坐标算夹角；sortBy: 'angle' 即"离准星夹角最小优先"
+  // filter 默认 radius 由调用方给出；inFovDeg 是与玩家视角轴的夹角上限；sortBy 默认 dist，'angle' 即离准星夹角最小优先
   | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
   | { kind: 'nearest_hostile_dist' }
-  | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' }
+  | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' } // kind 由 HazardRegistry 唯一匹配；邻格未知则 Unknown
   | { kind: 'entity_alive'; entityId: Expr };
 
 export interface GuardSpec {

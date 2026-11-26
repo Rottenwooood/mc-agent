@@ -171,6 +171,7 @@ describe('HazardRegistry', () => {
     source.set(cells);
     await shell.refresh([0, 64, 0]);
     expect(shell.airAt([2, 64, 0])?.id).toBe('minecraft:air');
+    expect(shell.airIn({ min: [-1, 64, 0], max: [2, 64, 0] }).map((c) => c.pos)).toEqual([[2, 64, 0]]);
     expect(shell.get([2, 64, 0])).toBeUndefined();
   });
 

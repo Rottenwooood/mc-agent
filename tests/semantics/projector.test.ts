@@ -20,6 +20,7 @@ function world(): Cell[] {
     { pos: [1, 64, 3], spec: { id: 'minecraft:water', fluid: { amount: 4, falling: false, source: false } } },
     { pos: [2, 64, -2], spec: { id: 'minecraft:crafting_table' } },
     { pos: [1, 64, -1], spec: { id: 'minecraft:oak_stairs', props: { facing: 'north', half: 'bottom' } } },
+    { pos: [0, 65, 0], spec: { id: 'minecraft:air' } },
   ];
   const index = new Map(cells.map((c) => [c.pos.join(','), c]));
   for (const e of extra) index.set(e.pos.join(','), e);
@@ -186,6 +187,12 @@ describe('ObservationProjector', () => {
     expect(voxel.value.text).toContain('facing=north');
     expect(voxel.value.text).toContain('fluid=');
     expect(voxel.value.text).toContain('@');
+    // y=65 includes one explicitly observed air cell at x=0,z=0; missing cells stay unknown.
+    const lines = voxel.value.text.split('\n');
+    const layerStart = lines.indexOf('y=65');
+    expect(layerStart).toBeGreaterThan(0);
+    expect(lines[layerStart + 1]?.[2]).toBe('#');
+    expect(lines[layerStart + 6]?.[7]).toBe('.');
     bus.stop();
     store.stop();
   });
