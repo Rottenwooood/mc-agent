@@ -1,10 +1,12 @@
 package com.mcagent.client;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.block.Blocks;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.List;
@@ -23,7 +25,6 @@ public final class WalkTask extends ControlTask {
         BlockPos target(LocalPlayer p, ClientLevel level);
     }
 
-    private static final int MAX_NODES = 60000;
     private static final double MAX_DIST = 256.0;
 
     private final Minecraft mc;
@@ -32,6 +33,7 @@ public final class WalkTask extends ControlTask {
     private final GoalSource goal;
     private final int range;
     private final long stopAtMs;
+    private final int maxNodes;
 
     private List<BlockPos> path = List.of();
     private int index;
@@ -40,7 +42,7 @@ public final class WalkTask extends ControlTask {
     private int settle;
 
     public WalkTask(Minecraft mc, PlayerActions actions, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, int range, long stopAtMs) {
+                    GoalSource goal, int range, long stopAtMs, int maxNodes) {
         super(label, budgetMs);
         this.mc = mc;
         this.actions = actions;
@@ -48,6 +50,7 @@ public final class WalkTask extends ControlTask {
         this.goal = goal;
         this.range = Math.max(0, range);
         this.stopAtMs = stopAtMs;
+        this.maxNodes = Math.max(1, maxNodes);
     }
 
     @Override
@@ -94,12 +97,15 @@ public final class WalkTask extends ControlTask {
         settle = 0;
 
         if (path.isEmpty() || index >= path.size()) {
-            path = Nav.findPath(level, pblock, target, Math.max(0, range), MAX_NODES, MAX_DIST);
+            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST);
             index = 0;
             nodeTicks = 0;
             if (path.isEmpty()) {
                 input.reset();
-                complete(Wire.rejected("no path to target"));
+                JsonObject receipt = Wire.rejected("no_path: no walkable path to target");
+                JsonObject blocker = findBlocker(level, pblock, target);
+                if (blocker != null) receipt.add("blocker", blocker);
+                complete(receipt);
                 return true;
             }
         }
@@ -129,12 +135,6 @@ public final class WalkTask extends ControlTask {
         }
 
         Aim.look(p, next.getX() + 0.5, next.getY() + 0.5, next.getZ() + 0.5);
-        // Safety: never step into, or fall into, lava/fire/cactus/powder snow.
-        if (hazardAhead(level, next)) {
-            input.reset();
-            complete(Wire.rejected("hazard ahead: refusing to enter lava/fire"));
-            return true;
-        }
         input.move(1.0F, 0.0F);
         // Jump only when standing right at a one-block step up (never bounce from far away).
         input.jumping = p.onGround() && dy > 0.5 && hd < 1.6;
@@ -147,24 +147,37 @@ public final class WalkTask extends ControlTask {
         input.reset();
     }
 
-    /** Hazard cells the body would touch (feet/head) or land on (up to a 3-block fall). */
-    private static boolean hazardAhead(ClientLevel level, BlockPos next) {
-        if (isHazard(level, next) || isHazard(level, next.above())) {
-            return true;
+    /** Best known blocking cell/block when the pure-walk search finds no path. */
+    private static JsonObject findBlocker(ClientLevel level, BlockPos start, BlockPos target) {
+        if (!Nav.standable(level, target)) {
+            return blocker(level, target);
         }
-        for (int dy = 1; dy <= 3; dy++) {
-            if (isHazard(level, next.below(dy))) {
-                return true;
-            }
+        double dx = target.getX() - start.getX();
+        double dy = target.getY() - start.getY();
+        double dz = target.getZ() - start.getZ();
+        int steps = Math.max(1, (int) Math.ceil(Math.sqrt(dx * dx + dy * dy + dz * dz)));
+        for (int i = 1; i <= steps; i++) {
+            double t = i / (double) steps;
+            BlockPos pos = new BlockPos(
+                    (int) Math.floor(start.getX() + dx * t),
+                    (int) Math.floor(start.getY() + dy * t),
+                    (int) Math.floor(start.getZ() + dz * t));
+            if (!Nav.passable(level, pos)) return blocker(level, pos);
+            if (!Nav.passable(level, pos.above())) return blocker(level, pos.above());
         }
-        return false;
+        return null;
     }
 
-    private static boolean isHazard(ClientLevel level, BlockPos pos) {
-        BlockState st = level.getBlockState(pos);
-        return st.is(Blocks.LAVA) || st.is(Blocks.FIRE) || st.is(Blocks.SOUL_FIRE)
-                || st.is(Blocks.MAGMA_BLOCK) || st.is(Blocks.CACTUS)
-                || st.is(Blocks.CAMPFIRE) || st.is(Blocks.SOUL_CAMPFIRE)
-                || st.is(Blocks.POWDER_SNOW);
+    private static JsonObject blocker(ClientLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        JsonObject out = new JsonObject();
+        JsonArray vec = new JsonArray();
+        vec.add(pos.getX());
+        vec.add(pos.getY());
+        vec.add(pos.getZ());
+        out.add("pos", vec);
+        out.addProperty("block", BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+        return out;
     }
+
 }

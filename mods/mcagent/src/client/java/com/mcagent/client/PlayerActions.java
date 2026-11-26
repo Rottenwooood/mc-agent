@@ -24,6 +24,7 @@ import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.world.phys.BlockHitResult;
@@ -106,12 +107,7 @@ public final class PlayerActions {
         return BuiltInRegistries.ITEM.get(new ResourceLocation(n));
     }
 
-    public static String itemName(ItemStack s) {
-        ResourceLocation rl = BuiltInRegistries.ITEM.getKey(s.getItem());
-        return rl == null ? "unknown" : rl.toString();
-    }
-
-private static int invToMenuSlot(int invIndex) {
+    private static int invToMenuSlot(int invIndex) {
         if (invIndex < HOTBAR) {
             return 36 + invIndex;           // hotbar
         }
@@ -186,7 +182,7 @@ private int findInventorySlot(Item item) {
                 // no-op
             }
             try {
-                mc.gameMode.releaseUsingItem(p);
+                if (p.isUsingItem()) mc.gameMode.releaseUsingItem(p);
             } catch (Throwable ignored) {
                 // no-op
             }
@@ -295,9 +291,10 @@ private int findInventorySlot(Item item) {
     public ControlTask gotoTask(JsonObject args) {
         BlockPos goal = readPos(args);
         int range = optInt(args, "range", 1);
+        int maxNodes = Math.max(1, optInt(args, "maxNodes", 60000));
         long timeout = optLong(args, "timeoutMs", 15000);
         return new WalkTask(mc, this, input, "goto", timeout + 2000,
-                (pl, lv) -> goal, range, 0);
+                (pl, lv) -> goal, range, 0, maxNodes);
     }
 
 public ControlTask steerTask(JsonObject args) {
@@ -338,7 +335,7 @@ public ControlTask steerTask(JsonObject args) {
         };
     }
 
-    public ControlTask digTask(JsonObject args) {
+    public ControlTask digTask(JsonObject args, Direction preferredFace) {
         BlockPos pos = readPos(args);
         return new ControlTask("dig", 20000) {
             final Digger digger = new Digger(mc);
@@ -361,8 +358,8 @@ public ControlTask steerTask(JsonObject args) {
                     return true;
                 }
                 digger.setOnBreak(this::noteBroken);
-                digger.goal(pos);
-                if (digger.tick(p, PlayerActions.this)) {
+                digger.goal(pos, preferredFace);
+                if (digger.tick(p)) {
                     if (level.getBlockState(pos).isAir()) {
                         complete(Wire.accepted("dig completed"));
                     } else {
@@ -380,24 +377,6 @@ public ControlTask steerTask(JsonObject args) {
                 digger.stop();
             }
         };
-    }
-
-    void equipBestTool(BlockState st) {
-        LocalPlayer p = mc.player;
-        if (p == null) {
-            return;
-        }
-        if (p.getMainHandItem().isCorrectToolForDrops(st)) {
-            return;
-        }
-        Inventory inv = p.getInventory();
-        for (int i = 0; i < MAIN; i++) {
-            ItemStack s = inv.getItem(i);
-            if (!s.isEmpty() && s.isCorrectToolForDrops(st)) {
-                equipItem(itemName(s), "hand");
-                return;
-            }
-        }
     }
 
 // ---------------------------------------------------------------- v2 BodyPort ops
@@ -426,7 +405,33 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public ControlTask bodyMine(JsonObject args) {
-        return digTask(args);
+        return digTask(args, readFace(args));
+    }
+
+    private static Direction readFace(JsonObject args) {
+        if (!args.has("face") || args.get("face").isJsonNull()) {
+            return null;
+        }
+        if (args.get("face").isJsonPrimitive()) {
+            return Direction.byName(args.get("face").getAsString());
+        }
+        if (args.get("face").isJsonArray()) {
+            JsonArray f = args.getAsJsonArray("face");
+            if (f.size() == 3) {
+                return Direction.fromDelta(f.get(0).getAsInt(), f.get(1).getAsInt(), f.get(2).getAsInt());
+            }
+        }
+        return null;
+    }
+
+    private static void setSneaking(LocalPlayer p, boolean sneak) {
+        if (p.isShiftKeyDown() == sneak) {
+            return;
+        }
+        p.setShiftKeyDown(sneak);
+        p.connection.send(new ServerboundPlayerCommandPacket(
+                p, sneak ? ServerboundPlayerCommandPacket.Action.PRESS_SHIFT_KEY
+                        : ServerboundPlayerCommandPacket.Action.RELEASE_SHIFT_KEY));
     }
 
     public JsonObject bodyUseBlock(JsonObject args) {
@@ -465,7 +470,7 @@ public ControlTask steerTask(JsonObject args) {
         }
         boolean oldSneak = p.isShiftKeyDown();
         if (sneak) {
-            p.setShiftKeyDown(true);
+            setSneaking(p, true);
         }
         try {
             Aim.look(p, hit.x, hit.y, hit.z);
@@ -477,7 +482,7 @@ public ControlTask steerTask(JsonObject args) {
             return Wire.accepted("used block");
         } finally {
             if (sneak) {
-                p.setShiftKeyDown(oldSneak);
+                setSneaking(p, oldSneak);
             }
         }
     }
@@ -492,7 +497,7 @@ public ControlTask steerTask(JsonObject args) {
         boolean sneak = args.has("sneak") && args.get("sneak").getAsBoolean();
         boolean oldSneak = p.isShiftKeyDown();
         if (sneak) {
-            p.setShiftKeyDown(true);
+            setSneaking(p, true);
         }
         try {
             Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
@@ -501,7 +506,7 @@ public ControlTask steerTask(JsonObject args) {
             return Wire.accepted("used entity");
         } finally {
             if (sneak) {
-                p.setShiftKeyDown(oldSneak);
+                setSneaking(p, oldSneak);
             }
         }
     }
@@ -561,14 +566,11 @@ public ControlTask steerTask(JsonObject args) {
                     return true;
                 }
                 if (!started) {
-                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundUseItemPacket(
-                            off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, 0));
+                    mc.gameMode.useItem(p, off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND);
                     started = true;
                 }
                 if (++n >= maxTicks) {
-                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
-                            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM,
-                            BlockPos.ZERO, Direction.DOWN, 0));
+                    releaseUse(p);
                     complete(Wire.accepted("held"));
                     return true;
                 }
@@ -577,14 +579,15 @@ public ControlTask steerTask(JsonObject args) {
 
             @Override
             protected void onCancel() {
-                LocalPlayer p = mc.player;
-                if (p != null && started) {
-                    p.connection.send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
-                            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM,
-                            BlockPos.ZERO, Direction.DOWN, 0));
-                }
+                if (started) releaseUse(mc.player);
             }
         };
+    }
+
+    private void releaseUse(LocalPlayer p) {
+        if (p != null && p.isUsingItem()) {
+            mc.gameMode.releaseUsingItem(p);
+        }
     }
 
     public JsonObject bodyWindowClick(JsonObject args) {

@@ -36,6 +36,7 @@ public final class Digger {
     private BlockPos goal;
     private BlockPos current;
     private Direction face;
+    private Direction preferredFace;
     private boolean started;
     private int ticks;
     private int goalTicks;
@@ -59,12 +60,13 @@ public final class Digger {
         return reason;
     }
 
-    public void goal(BlockPos g) {
-        if (g != null && g.equals(goal)) {
+    public void goal(BlockPos g, Direction preferred) {
+        if (g != null && g.equals(goal) && preferred == preferredFace) {
             return;
         }
         stop();
         goal = g;
+        preferredFace = preferred;
         reason = null;
         goalTicks = 0;
     }
@@ -78,6 +80,7 @@ public final class Digger {
     public void clear() {
         stop();
         goal = null;
+        preferredFace = null;
         reason = null;
         goalTicks = 0;
     }
@@ -100,7 +103,7 @@ public final class Digger {
     }
 
     /** One tick of digging the goal; returns true when the goal is gone or unreachable. */
-    public boolean tick(LocalPlayer p, PlayerActions actions) {
+    public boolean tick(LocalPlayer p) {
         if (goal == null || mc.level == null) {
             return true;
         }
@@ -115,9 +118,6 @@ public final class Digger {
             clear();
             return true;
         }
-        // Re-aim every tick: the player may have been pushed.
-        Aim.look(p, goal.getX() + 0.5, goal.getY() + 0.5, goal.getZ() + 0.5);
-
         Plan plan = plan(p);
         if (plan == null) {
             clear();
@@ -126,6 +126,8 @@ public final class Digger {
             }
             return true;
         }
+        Vec3 hit = faceCenter(goal, plan.face);
+        Aim.look(p, hit.x, hit.y, hit.z);
 
         // Restart the destroy sequence ONLY when the target block/face changed.
         if (current == null || !current.equals(plan.block) || face != plan.face) {
@@ -135,7 +137,6 @@ public final class Digger {
             ticks = 0;
         }
         if (!started) {
-            actions.equipBestTool(mc.level.getBlockState(current));
             mc.gameMode.startDestroyBlock(current, face);
             started = true;
         }
@@ -182,7 +183,12 @@ public final class Digger {
             double d = eye.distanceTo(hit.getLocation());
             if (hp.equals(goal)) {
                 if (d <= reach) {
-                    return new Plan(goal, hit.getDirection());
+                    Direction chosen = preferredFace != null ? preferredFace : hit.getDirection();
+                    if (!faceUsable(p, goal, chosen, reach)) {
+                        reason = "blocked_by: requested face " + chosen.getName();
+                        return null;
+                    }
+                    return new Plan(goal, chosen);
                 }
                 reason = "out_of_reach: " + goal.toShortString();
                 return null;
@@ -193,8 +199,33 @@ public final class Digger {
         }
 
         // Ray missed: goal is non-solid (grass/flower/torch/…) — break it directly.
+        if (preferredFace != null) {
+            if (!faceUsable(p, goal, preferredFace, reach)) {
+                reason = "blocked_by: requested face " + preferredFace.getName();
+                return null;
+            }
+            return new Plan(goal, preferredFace);
+        }
         Direction f = bestExposedFace(p, goal, reach);
         return new Plan(goal, f != null ? f : Direction.UP);
+    }
+
+    private boolean faceUsable(LocalPlayer p, BlockPos pos, Direction d, double reach) {
+        if (d == null) return false;
+        BlockPos n = pos.relative(d);
+        BlockState ns = mc.level.getBlockState(n);
+        if (!ns.getCollisionShape(mc.level, n).isEmpty() || !ns.getFluidState().isEmpty()) return false;
+        Vec3 fc = faceCenter(pos, d);
+        if (p.getEyePosition().distanceTo(fc) > reach) return false;
+        BlockHitResult h = mc.level.clip(new ClipContext(p.getEyePosition(), fc,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
+        return h.getType() == HitResult.Type.MISS || h.getBlockPos().equals(pos);
+    }
+
+    private static Vec3 faceCenter(BlockPos pos, Direction d) {
+        return new Vec3(pos.getX() + 0.5 + d.getStepX() * 0.5,
+                pos.getY() + 0.5 + d.getStepY() * 0.5,
+                pos.getZ() + 0.5 + d.getStepZ() * 0.5);
     }
 
     /** Air-exposed face of {@code pos} whose centre is nearest the eye and has line of sight. */
