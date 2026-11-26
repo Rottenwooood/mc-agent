@@ -1129,4 +1129,44 @@ describe('S15 L2 interaction and furnace regressions', () => {
     await stdlib.invoke('act.work.trade', { entityId: 7, index: 0 });
     expect(kernel.walked).toContainEqual([8, 64, 0]);
   });
+
+  class TransitionKernel extends WalkRecordKernel {
+    override async walk(target: Target): Promise<ActionResult> {
+      const result = await super.walk(target);
+      this.transitionStore.blocks.set('8,64,0', { id: 'minecraft:stone' });
+      return result;
+    }
+    constructor(private readonly transitionStore: FakeStore) { super(transitionStore); }
+  }
+
+  it('re-reads a distant placement target after walking and keeps a now-matching no_op', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('8,64,0', { id: 'minecraft:dirt' });
+    const kernel = new TransitionKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.place', {
+      target: { kind: 'cell', pos: [8, 64, 0] },
+      block: { id: 'minecraft:stone' },
+      replaceExisting: true,
+    });
+    expect(result.effectStatus).toBe('no_op');
+    expect(kernel.walked).toHaveLength(1);
+  });
+
+  it('walks to a 4-block furnace instead of using the 4.5 mine trigger', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }, { invSlot: 1, item: 'minecraft:coal', count: 1 }]);
+    store.blocks.set('4,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new WalkRecordKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    await stdlib.invoke('act.work.smelt_load', { target: { kind: 'cell', pos: [4, 64, 0] }, input: { item: 'minecraft:raw_iron', count: 1 } });
+    expect(kernel.walked).toContainEqual([4, 64, 0]);
+  });
 });

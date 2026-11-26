@@ -41,7 +41,7 @@ async function approach(
   hud: AmbientHud,
   pos: Vec3,
   range = 3.5,
-  trigger = 4.5,
+  trigger = 3.5,
 ): Promise<RawExecutionResult | undefined> {
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
@@ -645,15 +645,26 @@ export async function placeBlock(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const before = ctx.store.blockAt(pos);
+  if (!isUnknown(before)) {
+    if (matchBlockSpec(before.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
+    if (!AIR.has(normalizeId(before.value.id)) && !args.replaceExisting) {
+      return fail(tool, hud, 'precondition_failed', 'target is occupied');
+    }
+  } else if (args.autoApproach === false) {
+    return fail(tool, hud, 'insufficient_evidence', before.reason);
+  }
+  if (args.autoApproach !== false) {
+    const approached = await approach(ctx, tool, hud, pos);
+    if (approached) return approached;
+  }
+  // Approach may move the shell or another actor may change the target; re-read the same
+  // explicit cell before mining or placing.
   const current = ctx.store.blockAt(pos);
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
   if (matchBlockSpec(current.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
   if (!AIR.has(normalizeId(current.value.id)) && !args.replaceExisting) {
     return fail(tool, hud, 'precondition_failed', 'target is occupied');
-  }
-  if (args.autoApproach !== false) {
-    const approached = await approach(ctx, tool, hud, pos);
-    if (approached) return approached;
   }
   if (args.replaceExisting && !AIR.has(normalizeId(current.value.id))) {
     const mined = await ctx.kernel.mine(pos);
@@ -756,7 +767,7 @@ export async function mineBlock(
     }
   }
   if (args.autoApproach !== false) {
-    const approached = await approach(ctx, tool, hud, pos);
+    const approached = await approach(ctx, tool, hud, pos, 3.5, 4.5);
     if (approached) return approached;
   }
   let ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
