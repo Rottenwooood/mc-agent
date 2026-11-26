@@ -72,6 +72,8 @@ export class BodyLease {
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
   private stopAck: { promise: Promise<boolean>; error?: unknown } | null = null;
+  private stopFailure: Error | null = null;
+  private stopGenerationValue = 0;
   private readonly scopeContext = new AsyncLocalStorage<true>();
 
   constructor(private readonly body: BodyPort) {}
@@ -247,6 +249,51 @@ export class BodyLease {
     }
   }
 
+  /** Most recent unconfirmed physical stop; cleared only by a later successful stop. */
+  get lastStopFailure(): Error | null {
+    return this.stopFailure;
+  }
+
+  /** Increments on every explicit user stop; queued reflexes use it to cancel before side effects. */
+  get stopGeneration(): number {
+    return this.stopGenerationValue;
+  }
+
+  /**
+   * Claim only when the body is idle, atomically with respect to other claimants. A busy
+   * body returns undefined; it never preempts a normal action just to run an idle reflex.
+   */
+  async tryRunScoped<T>(
+    priority: LeasePriority,
+    label: string,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T | undefined> {
+    if (this.current && this.scopeContext.getStore() === true) return fn(this.current.controller.signal, this.current.controller);
+    const entry = await this.withTransition(async () => {
+      if (this.current) return undefined;
+      await this.crossBarrier();
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+      const next: LeaseEntry = {
+        id: `lease-${this.nextId++}`,
+        priority,
+        label,
+        controller: new AbortController(),
+        done,
+        resolveDone,
+      };
+      this.current = next;
+      this.notifyIdle(false);
+      return next;
+    });
+    if (!entry) return undefined;
+    try {
+      return await this.scopeContext.run(true, () => fn(entry.controller.signal, entry.controller));
+    } finally {
+      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true); } }
+    }
+  }
+
   get scoped(): boolean {
     return this.scopeContext.getStore() === true && this.current !== null;
   }
@@ -257,6 +304,7 @@ export class BodyLease {
 
   /** User body.motion.stop path: always P0 and always hard-stops the driver. */
   async stop(): Promise<void> {
+    this.stopGenerationValue += 1;
     if (this.current) {
       await this.preempt(0, 'cancelled');
       return;
@@ -269,9 +317,13 @@ export class BodyLease {
     if (this.barrier) return this.barrier;
     const ack: { promise: Promise<boolean>; error?: unknown } = { promise: Promise.resolve(false) };
     ack.promise = this.body.motion.stop().then(
-      () => true,
+      () => {
+        this.stopFailure = null;
+        return true;
+      },
       (error: unknown) => {
         ack.error = error;
+        this.stopFailure = error instanceof Error ? error : new Error('body stop was not acknowledged');
         return false;
       },
     );
@@ -290,6 +342,7 @@ export class BodyLease {
 
   private async stopOnly(): Promise<void> {
     await withTimeout(this.body.motion.stop(), 2000, 'body stop timed out');
+    this.stopFailure = null;
   }
 
   private async crossBarrier(): Promise<void> {

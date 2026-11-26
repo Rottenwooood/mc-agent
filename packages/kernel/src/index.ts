@@ -2,13 +2,18 @@
 
 export { BodyLease, LeaseBusyError } from './lease.js';
 export type { LeaseInfo, LeasePriority, PreemptRecord } from './lease.js';
-export { GuardEngine, baseSafe, DEFAULT_GUARD_CONFIG } from './guards.js';
+export { GuardEngine, DEFAULT_GUARD_CONFIG } from './guards.js';
 export type { GuardConfig, GuardScope, GuardTrip } from './guards.js';
-export { IdleReflex, DEFAULT_REFLEX_CONFIG } from './reflex.js';
-export type { ReflexConfig, ReflexState, ReflexTicket } from './reflex.js';
+export { IdleReflex, DEFAULT_REFLEX_LIMIT } from './reflex.js';
+export type { ReflexOutcome, ReflexState, ReflexTicket } from './reflex.js';
 export { ProgressWatchdog } from './watchdog.js';
 export type { WatchdogMode, WatchdogOptions } from './watchdog.js';
 export { WatcherManager } from './watcher.js';
+export { RuleRuntime } from './rules.js';
+export type { RuleBatch } from './rules.js';
+export { SessionRuleEngine } from './session.js';
+export type { SessionRuleDescription } from './session.js';
+export { DEFAULT_SURVIVAL_RULES } from './survival.js';
 export type { AwaitResult, WatchDescription, WatchPolicy, WatchRegistration } from './watcher.js';
 export { AlertMailbox } from './alerts.js';
 export { evalExpr, evalTri } from './expr.js';

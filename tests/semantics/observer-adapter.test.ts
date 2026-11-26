@@ -87,6 +87,8 @@ function wireSelf(over: Record<string, unknown> = {}): Record<string, unknown> {
     on_ground: true,
     in_lava: false,
     in_water: false,
+    sneaking: false,
+    game_mode: 'survival',
     attack_cooldown: 0.9,
     window_id: 3,
     window_type: 'minecraft:furnace',

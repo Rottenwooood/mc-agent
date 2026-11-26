@@ -126,6 +126,8 @@ export function selfState(over: Partial<import('@mc-agent/schema').SelfState> = 
     onGround: true,
     inLava: false,
     inWater: false,
+    sneaking: false,
+    gameMode: 'survival',
     attackCooldown: 1,
     windowId: 0,
     windowType: 'minecraft:inventory',

@@ -220,6 +220,8 @@ public final class JsonViews {
         o.addProperty("on_ground", p.onGround());
         o.addProperty("in_lava", p.isInLava());
         o.addProperty("in_water", p.isInWater());
+        o.addProperty("sneaking", p.isShiftKeyDown());
+        o.addProperty("game_mode", p.gameMode.getGameModeForPlayer().getName());
         o.addProperty("attack_cooldown", p.getAttackStrengthScale(0.0F));
         o.addProperty("window_id", p.containerMenu.containerId);
         o.addProperty("window_type", windowType(p.containerMenu));

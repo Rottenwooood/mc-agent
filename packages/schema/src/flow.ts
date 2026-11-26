@@ -6,7 +6,7 @@ export type SelfField =
   | 'window_id' | 'held_item' | 'held_durability_left'
   | 'tick' | 'yaw' | 'pitch' | 'facing'
   | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
-  | 'dimension' | 'weather' | 'time_of_day';
+  | 'dimension' | 'weather' | 'time_of_day' | 'effects' | 'sneaking' | 'game_mode';
 
 export type ExprOp =
   | '+' | '-' | '*' | '/' | '%'
@@ -109,8 +109,42 @@ export interface FlowProgram {
   budget?: FlowBudget;
 }
 
-export type WatchSpec =
+/** Only advanced by a fresh self_tick; previous never crosses epoch/dimension/stale. */
+export interface RuleSample {
+  self: import('./self.js').SelfState;
+  serverTick: number;
+}
+
+export type SessionResponse =
+  | { kind: 'notify' }
+  | { kind: 'preempt' }
+  | { kind: 'reflex'; flow: string; params?: Record<string, Expr>; whenBusy: 'notify' | 'preempt' };
+
+/** The executor is injected by the assembly layer; kernel never imports flow. */
+export interface ReflexRequest {
+  flow: string;
+  params: Record<string, unknown>;
+  budget: FlowBudget;
+}
+export type ReflexExecutor = (request: ReflexRequest, signal: AbortSignal) => Promise<import('./result.js').ActionResult>;
+
+export interface SessionWatchSpec {
+  kind: 'session';
+  when: Expr;              // true = dangerous trigger
+  rearm: Expr;             // explicit rearm; may read previous/current RuleSample
+  response: SessionResponse;
+}
+
+export interface SurvivalRuleConfig {
+  id: string;
+  enabled?: boolean;
+  spec: SessionWatchSpec;
+}
+
+export type OrdinaryWatchSpec =
   | { kind: 'predicate'; predicate: Expr }
   | { kind: 'timer'; afterTicks: number | Expr }
   | { kind: 'at_tick'; serverTick: number | Expr }
-  | { kind: 'any_of'; branches: WatchSpec[] };
+  | { kind: 'any_of'; branches: OrdinaryWatchSpec[] };
+
+export type WatchSpec = OrdinaryWatchSpec | SessionWatchSpec;

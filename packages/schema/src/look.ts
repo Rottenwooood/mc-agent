@@ -17,6 +17,23 @@ export interface LookParams {
   maxChars?: number;
 }
 
+/** Display-only preferences; never changes handles, objects or capabilities. */
+export interface ProjectionConfig {
+  background?: TagSelector;
+  categories?: Record<string, TagSelector>;
+  focusWeights?: Record<string, number>;
+  hudRadius?: number;
+  hudDropRadius?: number;
+  hudMaxChars?: number;
+  hudEntityIds?: number[];
+}
+
+export const DEFAULT_PROJECTION_CONFIG: Required<Pick<ProjectionConfig, 'hudRadius' | 'hudDropRadius' | 'hudMaxChars'>> = Object.freeze({
+  hudRadius: 12,
+  hudDropRadius: 8,
+  hudMaxChars: 600,
+});
+
 export const LOOK_DEFAULTS = Object.freeze({
   detail: 'standard' as LookDetail,
   briefRadius: 24,

@@ -99,6 +99,8 @@ export function selfState(s: WireSelf): SelfState {
     onGround: s.on_ground,
     inLava: s.in_lava,
     inWater: s.in_water,
+    sneaking: s.sneaking,
+    gameMode: s.game_mode,
     attackCooldown: s.attack_cooldown,
     windowId: s.window_id,
     windowType: s.window_type,

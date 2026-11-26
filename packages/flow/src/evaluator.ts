@@ -13,7 +13,7 @@ import type {
   StepTraceEntry,
 } from '@mc-agent/schema';
 import { DELAYED_ACTION_ARGS, deltaHasChange, validateFlowParams } from '@mc-agent/schema';
-import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
+import { evalExpr, evalTri, type BodyLease, type GuardEngine, type LeasePriority } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
 import type { RawExecutionResult } from '@mc-agent/stdlib';
@@ -164,7 +164,7 @@ export class FlowEvaluator {
     return this.flows.delete(name);
   }
 
-  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>, initialHud?: AmbientHud): Promise<CompoundActionResult> {
+  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>, initialHud?: AmbientHud, priority: LeasePriority = 3): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;
     this.runQueue = new Promise<void>((resolve) => { release = resolve; });
@@ -172,26 +172,26 @@ export class FlowEvaluator {
     try {
       this.budgetOverride = budget;
       if (initialHud) this.hud = initialHud;
-      return await this.runNow(program, params, report);
+      return await this.runNow(program, params, report, priority);
     } finally {
       this.budgetOverride = undefined;
       release();
     }
   }
 
-  private async runNow(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
+  private async runNow(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', priority: LeasePriority = 3): Promise<CompoundActionResult> {
     const lease = this.opts.lease ?? this.opts.actions.lease;
     if (lease) {
       const name = typeof program === 'string' ? program : program.name ?? 'flow.run';
       this.activeLease = lease;
       try {
-        return await lease.runScoped(3, `flow:${name}`, async (signal) => {
+        return await lease.runScoped(priority, `flow:${name}`, async (signal) => {
           this.activeSignal = signal;
           const budget = this.budgetFor(program);
           const maxWallMs = Math.max(1, budget.maxWallMs);
           const startTick = this.opts.store.serverTick;
           const timer = setTimeout(() => {
-            void lease.preempt(3, 'budget_exceeded', 'flow wall budget').catch(() => {});
+            void lease.preempt(priority, 'budget_exceeded', 'flow wall budget').catch(() => {});
           }, maxWallMs);
           const unsubTicks = this.opts.store.eventBus.on('self_tick', (frame) => {
             if (frame.tick - startTick >= Math.max(1, budget.maxTicks)) {

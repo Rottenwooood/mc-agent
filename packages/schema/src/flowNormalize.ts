@@ -78,7 +78,31 @@ function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
       return { kind: 'at_tick', serverTick: typeof value.serverTick === 'number' ? value.serverTick : normalizeExpr(value.serverTick, `${path}.serverTick`) };
     case 'any_of':
       if (!Array.isArray(value.branches)) throw new ExprNormalizationError(path, 'any_of branches must be an array');
-      return { kind: 'any_of', branches: value.branches.map((branch, i) => normalizeWatchSpec(branch, `${path}.branches[${i}]`)) };
+      return { kind: 'any_of', branches: value.branches.map((branch, i) => {
+        const normalized = normalizeWatchSpec(branch, `${path}.branches[${i}]`);
+        if (normalized.kind === 'session') throw new ExprNormalizationError(path, 'session rule cannot be nested in any_of');
+        return normalized;
+      }) };
+    case 'session': {
+      if (!isRecord(value.response) || typeof value.response.kind !== 'string') throw new ExprNormalizationError(path, 'session response must have a kind');
+      const response = value.response as Record<string, unknown>;
+      const normalizedResponse = response.kind === 'reflex'
+        ? {
+            kind: 'reflex' as const,
+            flow: String(response.flow),
+            ...(response.params && typeof response.params === 'object'
+              ? { params: Object.fromEntries(Object.entries(response.params as Record<string, unknown>).map(([k, v]) => [k, normalizeExpr(v, `${path}.response.params.${k}`)])) }
+              : {}),
+            whenBusy: response.whenBusy === 'notify' ? 'notify' as const : 'preempt' as const,
+          }
+        : { kind: response.kind === 'preempt' ? 'preempt' as const : 'notify' as const };
+      return {
+        kind: 'session',
+        when: normalizeExpr(value.when, `${path}.when`),
+        rearm: normalizeExpr(value.rearm, `${path}.rearm`),
+        response: normalizedResponse,
+      };
+    }
     default:
       throw new ExprNormalizationError(path, `unknown watch kind ${value.kind}`);
   }

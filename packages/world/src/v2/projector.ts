@@ -8,6 +8,7 @@ import type {
   InvItemStack,
   LookParams,
   MaybeFact,
+  ProjectionConfig,
   SelfState,
   TagTable,
   TagSelector,
@@ -30,16 +31,31 @@ import { clampText, directionOf, dist, heldLabel, key, timeOfDay } from './util.
 import { BACKGROUND, FUNCTIONAL, projectObjects } from './objects.js';
 
 export class ObservationProjector {
-  constructor(private readonly store: WorldStore) {}
+  private readonly config: {
+    hudRadius: number;
+    hudDropRadius: number;
+    hudMaxChars: number;
+    hudEntityIds: number[];
+  };
 
-  buildHud(alerts: WatchAlert[] = []): AmbientHud {
+  constructor(private readonly store: WorldStore, config: Partial<ProjectionConfig> = {}) {
+    this.config = {
+      hudRadius: config.hudRadius ?? 12,
+      hudDropRadius: config.hudDropRadius ?? 8,
+      hudMaxChars: config.hudMaxChars ?? 600,
+      hudEntityIds: config.hudEntityIds ?? [],
+    };
+  }
+
+  buildHud(alerts: WatchAlert[] = [], intervention = 0): AmbientHud {
     const self = this.store.self?.value;
     const tick = this.store.serverTick;
-    if (!self) return emptyHud(tick, alerts);
+    if (!self) return emptyHud(tick, alerts, this.version(intervention));
     const threats = this._threats(self).slice(0, 12);
     const dropsNear = this._drops(self).slice(0, 12);
     const hud: AmbientHud = {
       tick,
+      observationVersion: this.version(intervention),
       timeOfDay: timeOfDay(self.dayTime),
       weather: self.weather,
       self: {
@@ -58,7 +74,16 @@ export class ObservationProjector {
       dropsNear,
       alerts: alerts.map((a) => ({ ...a })),
     };
-    return this._fitHud(hud, LOOK_DEFAULTS.hudMaxChars);
+    return this._fitHud(hud, this.config.hudMaxChars);
+  }
+
+  private version(intervention: number): AmbientHud['observationVersion'] {
+    return {
+      epoch: this.store.streamEpoch,
+      seq: this.store.eventSeq,
+      serverTick: this.store.serverTick,
+      intervention,
+    };
   }
 
   async projectLook(params: LookParams = {}): Promise<MaybeFact<LookResult>> {
@@ -101,9 +126,10 @@ export class ObservationProjector {
   // ---- HUD ----
 
   private _threats(self: SelfState): AmbientHud['threats'] {
+    const extra = new Set(this.config.hudEntityIds);
     return this.store
       .entityList()
-      .filter((e) => (e.hostile || e.projectile) && dist(e.pos, self.pos) <= 12)
+      .filter((e) => (e.hostile || e.projectile || extra.has(e.id)) && dist(e.pos, self.pos) <= this.config.hudRadius)
       .map((e) => ({
         id: e.id,
         type: e.type,
@@ -117,7 +143,7 @@ export class ObservationProjector {
   private _drops(self: SelfState): AmbientHud['dropsNear'] {
     return this.store
       .entityList()
-      .filter((e) => e.itemDrop && dist(e.pos, self.pos) <= 8)
+      .filter((e) => e.itemDrop && dist(e.pos, self.pos) <= this.config.hudDropRadius)
       .map((e) => ({
         id: e.id,
         item: e.itemDrop!.item,
@@ -130,20 +156,24 @@ export class ObservationProjector {
 
   /** Keeps the serialized HUD inside the budget by dropping the lowest-priority tail. */
   private _fitHud(hud: AmbientHud, maxChars: number): AmbientHud {
+    // The mailbox record is caller-owned. This HUD copy may be trimmed, but short
+    // alert.data must survive whenever the total stays within budget.
     for (const alert of hud.alerts) {
       if (alert.reason.length > 120) alert.reason = alert.reason.slice(0, 117) + '...';
-      if (alert.data !== undefined) {
-        const data = JSON.stringify(alert.data);
-        if (data.length > 120) alert.reason = `${alert.reason} (data omitted)`.slice(0, 140);
-        delete alert.data;
-      }
     }
     let omitted = 0;
     while (JSON.stringify(hud).length > maxChars) {
       if (hud.threats.length > 0) hud.threats.pop();
       else if (hud.dropsNear.length > 0) hud.dropsNear.pop();
-      else if (hud.alerts.length > 0) hud.alerts.pop();
-      else break;
+      else {
+        const withData = hud.alerts.find((alert) => alert.data !== undefined);
+        if (withData) {
+          delete withData.data;
+          withData.reason = `${withData.reason} (data omitted)`.slice(0, 140);
+        } else if (hud.alerts.length > 0) {
+          hud.alerts.pop();
+        } else break;
+      }
       omitted += 1;
     }
     if (omitted > 0) {
@@ -352,9 +382,10 @@ export class ObservationProjector {
   }
 }
 
-function emptyHud(tick: number, alerts: WatchAlert[]): AmbientHud {
+function emptyHud(tick: number, alerts: WatchAlert[], observationVersion: AmbientHud['observationVersion']): AmbientHud {
   return {
     tick,
+    observationVersion,
     timeOfDay: 'day 06:00',
     weather: 'clear',
     self: {

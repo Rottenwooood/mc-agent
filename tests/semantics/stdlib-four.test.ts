@@ -253,7 +253,7 @@ describe('S14 Flow static validation', () => {
       'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
       'watch.add', 'watch.remove', 'watch.list', 'watch.await',
     ]));
-    expect(Object.keys(STDLIB_FLOWS)).toHaveLength(8);
+    expect(Object.keys(STDLIB_FLOWS)).toHaveLength(9);
     for (const flow of Object.values(STDLIB_FLOWS)) expect(() => validator.validate(flow)).not.toThrow();
   });
 

@@ -16,6 +16,7 @@ export {
   SMELT_PIPELINE,
   PARKOUR_JUMP,
   COMBAT_MELEE,
+  REFLEX_SURVIVAL,
 } from './stdlibFlows.js';
 
 import type { FlowEvaluator } from './evaluator.js';

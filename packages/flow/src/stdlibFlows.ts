@@ -199,6 +199,19 @@ export const COMBAT_MELEE: FlowProgram = {
   }],
 };
 
+export const REFLEX_SURVIVAL: FlowProgram = {
+  name: 'lib.std.reflex_survival',
+  description: 'Bounded survival reflex: hold an available shield; otherwise stay put.',
+  steps: [{
+    op: 'branch',
+    cond: { op: '>', args: [{ query: { kind: 'inv_count', item: 'minecraft:shield' } }, 0] },
+    then: [
+      { op: 'call', action: 'body.hand.hold', args: { hand: 'off', ticks: 10 }, report: 'compact' },
+    ],
+    else: [],
+  }],
+};
+
 export const STDLIB_FLOWS = Object.freeze({
   'lib.std.blueprint3d': BLUEPRINT3D,
   'lib.std.mine_cluster': MINE_CLUSTER,
@@ -208,4 +221,5 @@ export const STDLIB_FLOWS = Object.freeze({
   'lib.std.smelt_pipeline': SMELT_PIPELINE,
   'lib.std.parkour_jump': PARKOUR_JUMP,
   'lib.std.combat_melee': COMBAT_MELEE,
+  'lib.std.reflex_survival': REFLEX_SURVIVAL,
 });

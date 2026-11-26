@@ -1,17 +1,18 @@
 // Background watcher manager (spec §6.1-5): predicate/timer/at_tick/any_of,
 // notify mailbox or P2 preemption. Predicate unknown never fires.
 
-import type { Expr, WatchSpec } from '@mc-agent/schema';
+import type { Expr, OrdinaryWatchSpec } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
-import { evalTri } from './expr.js';
+import { evalExpr, evalTri } from './expr.js';
 import type { BodyLease } from './lease.js';
+import { RuleRuntime } from './rules.js';
 
 export type WatchPolicy = 'notify' | 'preempt';
 
 export interface WatchRegistration {
   id: string;
-  spec: WatchSpec;
+  spec: OrdinaryWatchSpec;
   policy: WatchPolicy;
   once: boolean;
 }
@@ -25,7 +26,7 @@ export interface WatchDescription extends WatchRegistration {
 }
 
 
-function flattenLeaves(spec: WatchSpec): WatchSpec[] {
+function flattenLeaves(spec: OrdinaryWatchSpec): OrdinaryWatchSpec[] {
   if (spec.kind !== 'any_of') return [spec];
   return spec.branches.flatMap((branch) => flattenLeaves(branch));
 }
@@ -44,31 +45,46 @@ export interface AwaitOptions {
 
 export class WatcherManager {
   private readonly watches = new Map<string, WatchDescription>();
-  private readonly unsubs: Array<() => void> = [];
+  private readonly rules: RuleRuntime;
+  private readonly ownsRules: boolean;
+  private unsubscribe?: () => void;
+  private readonly pendingAwaits = new Set<(result: AwaitResult) => void>();
   private started = false;
   private stopped = false;
-  private scheduled = false;
 
   constructor(
     private readonly store: WorldStore,
     private readonly lease: BodyLease,
     private readonly alerts: AlertMailbox,
-  ) {}
+    rules?: RuleRuntime,
+  ) {
+    this.rules = rules ?? new RuleRuntime(store, lease);
+    this.ownsRules = rules === undefined;
+  }
 
   start(): void {
     if (this.started || this.stopped) return;
     this.started = true;
-    for (const kind of ['self_tick', 'block_changed', 'entity_delta', 'inventory_changed', 'window_changed'] as const) {
-      this.unsubs.push(this.store.eventBus.on(kind, () => this.schedule()));
-    }
+    this.unsubscribe = this.rules.onBatch(() => this.evaluate());
+    if (this.ownsRules) this.rules.start();
+    this.evaluate();
   }
 
   stop(): void {
     this.stopped = true;
-    for (const unsub of this.unsubs.splice(0)) unsub();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    const pending = [...this.pendingAwaits];
+    this.pendingAwaits.clear();
+    for (const done of pending) done({ matched: false, ticks: 0, reason: 'cancelled' });
+    if (this.ownsRules) this.rules.stop();
   }
 
-  add(id: string, spec: WatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
+  has(id: string): boolean {
+    return this.watches.has(id);
+  }
+
+  add(id: string, spec: OrdinaryWatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
     if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
     const record: WatchDescription = { id, spec, policy, once, createdAtTick: this.store.serverTick, fired: false };
     // Arm predicate and composite watchers at their current level: a furnace that is
@@ -133,11 +149,13 @@ export class WatcherManager {
       const done = (result: AwaitResult): void => {
         if (settled) return;
         settled = true;
+        this.pendingAwaits.delete(done);
         unsub();
         unsubStale();
         opts.signal?.removeEventListener('abort', onAbort);
         resolve(result);
       };
+      this.pendingAwaits.add(done);
       opts.signal?.addEventListener('abort', onAbort, { once: true });
       unsubStale = this.store.onStaleChange((stale) => {
         if (stale) done({ matched: false, ticks: this.store.serverTick - start, reason: 'insufficient_evidence' });
@@ -165,15 +183,6 @@ export class WatcherManager {
         if (ticks >= maxTicks) done({ matched: false, ticks, reason: 'budget_exceeded' });
       });
       if (this.stopped) done({ matched: false, ticks: 0, reason: 'budget_exceeded' });
-    });
-  }
-
-  private schedule(): void {
-    if (this.scheduled || this.stopped) return;
-    this.scheduled = true;
-    queueMicrotask(() => {
-      this.scheduled = false;
-      this.evaluate();
     });
   }
 
@@ -223,14 +232,19 @@ export class WatcherManager {
     }
   }
 
-  private evaluateSpec(spec: WatchSpec, record: WatchDescription, tick: number): true | false | undefined {
+  private evaluateSpec(spec: OrdinaryWatchSpec, record: WatchDescription, tick: number): true | false | undefined {
     switch (spec.kind) {
       case 'predicate':
         return evalTri(spec.predicate, { store: this.store });
-      case 'timer':
-        return tick >= record.createdAtTick + Math.max(0, Number(spec.afterTicks)) ? true : false;
-      case 'at_tick':
-        return tick >= Number(spec.serverTick) ? true : false;
+      case 'timer': {
+        const raw = typeof spec.afterTicks === 'number' ? spec.afterTicks : evalExpr(spec.afterTicks, { store: this.store });
+        const after = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : undefined;
+        return after !== undefined && tick >= record.createdAtTick + after;
+      }
+      case 'at_tick': {
+        const raw = typeof spec.serverTick === 'number' ? spec.serverTick : evalExpr(spec.serverTick, { store: this.store });
+        return typeof raw === 'number' && Number.isFinite(raw) ? tick >= raw : undefined;
+      }
       case 'any_of': {
         let unknown = false;
         for (const branch of spec.branches) {

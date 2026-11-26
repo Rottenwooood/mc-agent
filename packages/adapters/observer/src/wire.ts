@@ -59,6 +59,8 @@ export interface WireSelf {
   on_ground: boolean;
   in_lava: boolean;
   in_water: boolean;
+  sneaking: boolean;
+  game_mode: 'survival' | 'creative' | 'adventure' | 'spectator';
   attack_cooldown: number;
   window_id: number;
   window_type: string;

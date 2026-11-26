@@ -157,5 +157,5 @@ const validator = new StaticValidator(new Set([
   'watch.add', 'watch.remove', 'watch.list', 'watch.await',
 ]));
 for (const f of Object.values(STDLIB_FLOWS)) validator.validate(f);
-console.log('ok   all eight lib.std flows validate');
+console.log('ok   all lib.std flows validate');
 console.log('S14 PASS');

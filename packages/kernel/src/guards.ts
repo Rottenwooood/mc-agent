@@ -1,28 +1,18 @@
-// Kernel safety baseline plus nested Flow guard scopes (spec §6.1-2).
-// Evaluation is driven only by EventBus frames; unknown trips after three server ticks.
-// The baseline is P0; Flow scopes are P1 and can only tighten the baseline.
+// Scoped safety constraints (spec §6.1-3). Scoped guards use true = safe and are
+// evaluated on the one shared RuleRuntime batch. They can only tighten a Flow scope;
+// there is no global action-name safety floor here.
 
-import type { FailureReason, GuardSpec, SelfState, StreamFrame } from '@mc-agent/schema';
+import type { FailureReason, GuardSpec } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { evalTri } from './expr.js';
 import type { BodyLease, LeasePriority } from './lease.js';
-
-type GuardFrame = Extract<StreamFrame, { kind: 'self_tick' | 'block_changed' | 'entity_delta' }>;
+import { RuleRuntime } from './rules.js';
 
 export interface GuardConfig {
-  /** Base safety floor; Flow guards can only tighten these. */
-  minHp: number;
-  minAirPct: number;
-  forbidLava: boolean;
   unknownTicks: number;
 }
 
-export const DEFAULT_GUARD_CONFIG: GuardConfig = Object.freeze({
-  minHp: 4,
-  minAirPct: 20,
-  forbidLava: true,
-  unknownTicks: 3,
-});
+export const DEFAULT_GUARD_CONFIG: GuardConfig = Object.freeze({ unknownTicks: 3 });
 
 export interface GuardScope {
   id: string;
@@ -49,8 +39,9 @@ export class GuardEngine {
   private readonly unknownTick = new Map<string, number>();
   private readonly tripped = new Set<string>();
   private readonly tripSubscribers = new Set<(trip: GuardTrip) => void>();
-  private readonly unsubs: Array<() => void> = [];
-  private scheduled = false;
+  private readonly rules: RuleRuntime;
+  private readonly ownsRules: boolean;
+  private unsubscribe?: () => void;
   private started = false;
   private stopped = false;
 
@@ -59,26 +50,25 @@ export class GuardEngine {
     private readonly lease: BodyLease,
     private readonly cfg: GuardConfig = DEFAULT_GUARD_CONFIG,
     private readonly onTrip?: (trip: GuardTrip) => void,
-  ) {}
+    rules?: RuleRuntime,
+  ) {
+    this.rules = rules ?? new RuleRuntime(store, lease);
+    this.ownsRules = rules === undefined;
+  }
 
   start(): void {
     if (this.started || this.stopped) return;
     this.started = true;
-    this.unsubs.push(this.store.eventBus.on('self_tick', (f) => this.schedule(f)));
-    this.unsubs.push(this.store.eventBus.on('block_changed', (f) => this.schedule(f)));
-    this.unsubs.push(this.store.eventBus.on('entity_delta', (f) => this.schedule(f)));
-    this.unsubs.push(this.store.onStaleChange((stale) => {
-      if (!stale) return;
-      // A silent/lost observation stream cannot deliver a self_tick for the normal
-      // unknown-tick grace; one central stale deadline stops the body instead.
-      void this.lease.preempt(1, 'insufficient_evidence', 'observation stale').catch(() => {});
-    }));
+    this.unsubscribe = this.rules.onBatch(() => this.evaluate());
+    if (this.ownsRules) this.rules.start();
     this.evaluate();
   }
 
   stop(): void {
     this.stopped = true;
-    for (const unsub of this.unsubs.splice(0)) unsub();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    if (this.ownsRules) this.rules.stop();
   }
 
   /** Observe a guard trip without acquiring the body lease (used by watch.await). */
@@ -112,8 +102,8 @@ export class GuardEngine {
   }
 
   /**
-   * The one readiness + safety gate used by L1 before a normal body action.
-   * `ready:false` means the observation cannot support a body decision at all.
+   * The one readiness + Scoped safety gate used by L1. Session danger is deliberately
+   * not consulted here: a latched survival event must not become a permanent body block.
    */
   safetyCheck(): SafetyCheck {
     if (!this.store.isFresh()) {
@@ -123,11 +113,6 @@ export class GuardEngine {
     if (!self) {
       return { ready: false, safe: false, reason: 'insufficient_evidence', detail: 'self not observed' };
     }
-    if (baseSafe(self, this.cfg) === false) {
-      return { ready: true, safe: false, reason: 'guard_tripped', detail: 'kernel safety baseline' };
-    }
-    // A guard latched by the three-unknown-tick policy must also gate a new holder and
-    // wake a watch.await that never acquired a body lease. A later true sample clears it.
     if (this.tripped.size > 0) {
       return { ready: true, safe: false, reason: 'guard_tripped', detail: [...this.tripped][0] };
     }
@@ -141,19 +126,8 @@ export class GuardEngine {
     return { ready: true, safe: true };
   }
 
-  private schedule(_frame: GuardFrame): void {
-    if (this.scheduled || this.stopped) return;
-    this.scheduled = true;
-    queueMicrotask(() => {
-      this.scheduled = false;
-      this.evaluate();
-    });
-  }
-
   private evaluate(): void {
     if (this.stopped) return;
-    const self = this.store.self?.value;
-    this.observe('kernel.base', self ? baseSafe(self, this.cfg) : undefined, 'trip', 0, 'kernel safety baseline');
     for (const scope of [...this.scopes]) {
       for (const guard of scope.guards) {
         this.observe(
@@ -194,8 +168,7 @@ export class GuardEngine {
   }
 
   private trip(id: string, detail: string, priority: LeasePriority): void {
-    // A persistent unsafe state must also stop a *new* holder on the next frame; the
-    // latch only suppresses duplicate callbacks/alerts, never the preemption.
+    // A persistent unsafe scope must also stop a new holder on the next batch.
     void this.lease.preempt(priority, 'guard_tripped', detail).catch(() => {});
     if (this.tripped.has(id)) return;
     this.tripped.add(id);
@@ -213,11 +186,4 @@ export class GuardEngine {
       }
     }
   }
-}
-
-export function baseSafe(self: SelfState, cfg: GuardConfig): true | false | undefined {
-  if (self.inLava && cfg.forbidLava) return false;
-  if (self.hp <= cfg.minHp) return false;
-  if (self.airPct <= cfg.minAirPct) return false;
-  return true;
 }

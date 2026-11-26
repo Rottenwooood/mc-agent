@@ -6,11 +6,14 @@ import type {
   BodyPort,
   FlowBudget,
   FlowProgram,
+  ProjectionConfig,
+  ReflexExecutor,
+  SurvivalRuleConfig,
   WorldPort,
 } from '@mc-agent/schema';
 import { paramSchemaToJsonSchema } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
-import { KernelRuntime } from '@mc-agent/kernel';
+import { DEFAULT_SURVIVAL_RULES, KernelRuntime } from '@mc-agent/kernel';
 import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS } from '@mc-agent/flow';
 import { ActionLibrary, SkillLibrary } from '@mc-agent/knowledge';
 import { ToolRegistry, type ToolDef } from '@mc-agent/interfaces-mcp';
@@ -28,6 +31,9 @@ export interface ResidentConfig {
   shellHalfHeight?: number;
   freshnessMs?: number;
   flowHardLimit?: Partial<FlowBudget>;
+  survivalRules?: readonly SurvivalRuleConfig[];
+  projection?: ProjectionConfig;
+  reflexHardLimit?: Partial<FlowBudget>;
 }
 
 const object = (
@@ -86,8 +92,15 @@ export class ResidentRuntime {
       ...(config.freshnessMs !== undefined ? { freshnessMs: config.freshnessMs } : {}),
       onError: (e) => console.error('[resident] world error:', String((e as Error)?.message ?? e)),
     });
-    this.projector = new ObservationProjector(this.worldStore);
-    this.kernel = new KernelRuntime({ store: this.worldStore, body: bodyPort, selfName: config.username });
+    this.projector = new ObservationProjector(this.worldStore, config.projection);
+    this.kernel = new KernelRuntime({
+      store: this.worldStore,
+      body: bodyPort,
+      selfName: config.username,
+      projector: this.projector,
+      ...(config.projection ? { projection: config.projection } : {}),
+      ...(config.reflexHardLimit ? { reflexHardLimit: config.reflexHardLimit } : {}),
+    });
     this.invoker = new KernelActionInvoker(this.kernel.l1, this.worldStore);
     this.flow = new FlowEvaluator({
       store: this.worldStore,
@@ -102,6 +115,22 @@ export class ResidentRuntime {
     this.skills = SkillLibrary.load(config.skillsPath);
     this.installStaticTools();
     this.syncDynamicTools();
+    const reflexExecutor: ReflexExecutor = async (request) => {
+      const active = this.library.active(request.flow);
+      if (!active) {
+        return {
+          tool: request.flow,
+          effectStatus: 'unobservable',
+          controlStatus: 'blocked',
+          reason: 'precondition_failed',
+          reasonDetail: `reflex flow is not active: ${request.flow}`,
+          hud: this.hud(),
+        };
+      }
+      return this.kernel.l1.runInternal(() => this.flow.run(active.program, request.params, 'detail', request.budget, this.hud(), 0));
+    };
+    this.kernel.configureReflex(reflexExecutor, (flow) => !!this.library.active(flow) && !!this.flow.get(flow));
+    this.kernel.installSurvivalRules(config.survivalRules ?? DEFAULT_SURVIVAL_RULES);
   }
 
   async start(): Promise<void> {
@@ -123,15 +152,14 @@ export class ResidentRuntime {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    this.kernel.stop();
+    await this.kernel.stop();
     await this.eventBus.stop();
     this.worldStore.stop();
-    await this.bodyPort.motion.stop().catch(() => {});
     await this.bodyPort.session.leave().catch(() => {});
   }
 
   hud(): AmbientHud {
-    return this.projector.buildHud(this.kernel.alerts.drain());
+    return this.projector.buildHud(this.kernel.alerts.drain(), this.kernel.reflex.intervention);
   }
 
   /** Publish only active versions; the signature includes the exact version and spec. */
@@ -156,13 +184,21 @@ export class ResidentRuntime {
   }
 
   async call(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    if (this.stopped) {
+      this.kernel.l1.noteDelivery();
+      return { tool: name, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', reasonDetail: 'resident stopped', hud: this.hud() };
+    }
     const tool = this.registry.get(name);
     if (!tool) {
+      this.kernel.l1.noteDelivery();
       return { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: `unknown tool ${name}`, hud: this.hud() };
     }
     try {
-      return await tool.handler(args);
+      const result = await this.kernel.l1.runExternal(async () => await tool.handler(args));
+      this.kernel.l1.noteDelivery();
+      return result;
     } catch (e) {
+      this.kernel.l1.noteDelivery();
       return {
         tool: name,
         effectStatus: 'unobservable',
@@ -402,6 +438,9 @@ export class ResidentRuntime {
           case 'flow.retire': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
             if (!this.library.get(args.name)) return this.bad(name, `unknown flow ${args.name}`);
+            if (this.kernel.sessionRules.requiredFlows().includes(args.name)) {
+              return this.bad(name, `flow ${args.name} is required by a session rule`);
+            }
             const invalid = this.validateCandidate(this.candidateActive(args.name, undefined));
             if (invalid) return this.bad(name, invalid);
             if (!this.library.retire(args.name, typeof args.reason === 'string' ? args.reason : 'retired')) return this.bad(name, `unknown flow ${args.name}`);

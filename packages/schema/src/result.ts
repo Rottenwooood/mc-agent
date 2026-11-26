@@ -23,6 +23,14 @@ export interface Evidence {
   value?: unknown;
 }
 
+/** Observation version delivered with every HUD; intervention is instance-local. */
+export interface ObservationVersion {
+  epoch: number;
+  seq: number;
+  serverTick: number;
+  intervention: number;
+}
+
 export interface StepTraceEntry {
   phase: string;
   action?: string;
@@ -42,6 +50,7 @@ export interface WatchAlert {
 
 export interface AmbientHud {
   tick: number;
+  observationVersion: ObservationVersion;
   timeOfDay: string;
   weather: 'clear' | 'rain' | 'thunder';
   self: {

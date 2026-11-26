@@ -1,6 +1,7 @@
 // L1 primitives (spec §6.2). Every body-owning call goes through BodyLease;
 // every result carries the HUD and the state delta, including evidence gaps.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   ActionResult,
   BodyPort,
@@ -17,6 +18,7 @@ import type {
   TagSelector,
   Target,
   Vec3,
+  OrdinaryWatchSpec,
   WatchSpec,
   WindowState,
   RecipeQuery,
@@ -28,9 +30,10 @@ import type { AlertMailbox } from './alerts.js';
 import { evalTri } from './expr.js';
 import type { GuardEngine, GuardTrip, SafetyCheck } from './guards.js';
 import { LeaseBusyError, LeaseStepAbortedError, type BodyLease } from './lease.js';
-import type { IdleReflex } from './reflex.js';
+import type { IdleReflex, ReflexTicket } from './reflex.js';
 import { ProgressWatchdog, type WatchdogMode } from './watchdog.js';
 import type { WatcherManager } from './watcher.js';
+import type { SessionRuleEngine, SessionRuleDescription } from './session.js';
 
 export interface L1Deps {
   store: WorldStore;
@@ -39,6 +42,7 @@ export interface L1Deps {
   guards: GuardEngine;
   reflex: IdleReflex;
   watchers: WatcherManager;
+  sessionRules: SessionRuleEngine;
   alerts: AlertMailbox;
   projector: ObservationProjector;
   diff: StateDiffEngine;
@@ -64,8 +68,20 @@ export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
   maxTicks: 1200,
 });
 
-const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn', 'body.window.close', 'body.window.return_cursor']);
-const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn', 'body.window.close', 'body.window.return_cursor']);
+type IntentContext = { checked: boolean };
+function isIntentExempt(tool: string): boolean {
+  return tool.startsWith('obs.')
+    || tool.startsWith('watch.')
+    || tool === 'body.motion.stop'
+    || tool === 'body.session.respawn'
+    || tool.startsWith('body.session.');
+}
+function isLifecycleExempt(tool: string): boolean {
+  return tool === 'body.motion.stop'
+    || tool.startsWith('body.session.')
+    || tool === 'body.window.close'
+    || tool === 'body.window.return_cursor';
+}
 type EffectMode = 'generic' | 'mine' | 'window' | 'close';
 
 class SafetyBlocked extends Error {
@@ -75,7 +91,8 @@ class SafetyBlocked extends Error {
 }
 
 export class L1Kernel {
-  private lastReturnTicket: { epoch: number; pos: Vec3; hp: number };
+  private lastReturnTicket: ReflexTicket;
+  private readonly intentContext = new AsyncLocalStorage<IntentContext>();
   private readonly cfg: L1Config;
 
   constructor(private readonly deps: L1Deps, cfg: Partial<L1Config> = {}) {
@@ -84,6 +101,21 @@ export class L1Kernel {
   }
 
   get selfName(): string | undefined { return this.cfg.selfName; }
+
+  /** One external call may enter the intent gate once; internal Flow/L2 steps inherit it. */
+  async runExternal<T>(fn: () => Promise<T>): Promise<T> {
+    return this.intentContext.run({ checked: false }, fn);
+  }
+
+  /** Reflex/cleanup internals are already authorized by their P0 safety scope. */
+  async runInternal<T>(fn: () => Promise<T>): Promise<T> {
+    return this.intentContext.run({ checked: true }, fn);
+  }
+
+  /** Mark a delivered runtime/self result as having seen the current intervention. */
+  noteDelivery(): void {
+    this.lastReturnTicket = this.deps.reflex.ticket();
+  }
 
   get bodyLease(): BodyLease {
     return this.deps.lease;
@@ -186,6 +218,7 @@ export class L1Kernel {
 
   async stop(): Promise<ActionResult> {
     try {
+      this.deps.reflex.revoke();
       await this.deps.lease.stop();
     } catch (e) {
       return this.fail('body.motion.stop', 'backend_error', String((e as Error)?.message ?? e));
@@ -458,19 +491,37 @@ export class L1Kernel {
 
   // ---- watches ----
 
-  addWatch(id: string, spec: WatchSpec, policy: 'notify' | 'preempt' = 'notify', once = true): ActionResult {
+  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult {
     if (!this.deps.store.isFresh()) return this.fail('watch.add', 'insufficient_evidence', 'observation stale');
-    const record = this.deps.watchers.add(id, spec, policy, once);
-    return this.ok('watch.add', record, true);
+    if (spec.kind === 'session') {
+      if (policy !== undefined || once !== undefined) {
+        return this.fail('watch.add', 'precondition_failed', 'session rules do not accept policy/once');
+      }
+      if (this.deps.watchers.has(id)) return this.fail('watch.add', 'precondition_failed', `watch already exists: ${id}`);
+      try {
+        return this.ok('watch.add', this.deps.sessionRules.add(id, spec), true);
+      } catch (e) {
+        return this.fail('watch.add', 'precondition_failed', String((e as Error)?.message ?? e));
+      }
+    }
+    if (this.deps.sessionRules.has(id)) return this.fail('watch.add', 'precondition_failed', `watch already exists: ${id}`);
+    try {
+      const record = this.deps.watchers.add(id, spec, policy ?? 'notify', once ?? true);
+      return this.ok('watch.add', record, true);
+    } catch (e) {
+      return this.fail('watch.add', 'precondition_failed', String((e as Error)?.message ?? e));
+    }
   }
 
   removeWatch(id?: string): ActionResult {
-    const removed = this.deps.watchers.remove(id);
+    const removed = [...this.deps.watchers.remove(id), ...this.deps.sessionRules.remove(id)];
     return this.ok('watch.remove', { removed }, true);
   }
 
   listWatches(): ActionResult {
-    return this.ok('watch.list', this.deps.watchers.list(), true);
+    const ordinary = this.deps.watchers.list();
+    const sessions: SessionRuleDescription[] = this.deps.sessionRules.list();
+    return this.ok('watch.list', [...ordinary, ...sessions], true);
   }
 
   async awaitWatch(opts: { ids?: string[]; until?: Expr; maxTicks: number; guards?: GuardSpec[] }, signal?: AbortSignal): Promise<ActionResult> {
@@ -522,7 +573,7 @@ export class L1Kernel {
   // ---- result plumbing ----
 
   private hud(): ActionResult['hud'] {
-    return this.deps.projector.buildHud(this.deps.alerts.drain());
+    return this.deps.projector.buildHud(this.deps.alerts.drain(), this.deps.reflex.intervention);
   }
 
   private read(tool: string, fact: MaybeFact<unknown>): ActionResult {
@@ -577,7 +628,14 @@ export class L1Kernel {
   }
 
   private staleCheck(tool: string): ActionResult | null {
-    if (DEFENSIVE.has(tool)) return null;
+    if (isIntentExempt(tool)) return null;
+    const context = this.intentContext.getStore();
+    if (context?.checked) return null;
+    if (this.deps.reflex.current.active) {
+      if (context) context.checked = true;
+      return this.fail(tool, 'precondition_failed', 'body busy: reflex in progress');
+    }
+    if (context) context.checked = true;
     if (!this.deps.reflex.staleSince(this.lastReturnTicket)) return null;
     const hud = this.hud();
     this.markReturn();
@@ -586,13 +644,13 @@ export class L1Kernel {
       effectStatus: 'unobservable',
       controlStatus: 'blocked',
       reason: 'stale_intent',
-      reasonDetail: 'an idle reflex moved the body or lost health since the previous response',
+      reasonDetail: 'a safety intervention occurred after the last delivered HUD',
       hud,
     };
   }
 
   private preflight(tool: string): ActionResult | null {
-    if (SAFETY_EXEMPT.has(tool)) return null;
+    if (isLifecycleExempt(tool)) return null;
     const check = this.deps.guards.safetyCheck();
     if (!check.ready) {
       return this.fail(tool, check.reason ?? 'insufficient_evidence', check.detail ?? 'observation not ready');
@@ -631,7 +689,7 @@ export class L1Kernel {
           return { accepted: false, code: 'cancelled' as const, ...(detail ? { detail } : {}) };
         }
         const check = this.deps.guards.safetyCheck();
-        if (!SAFETY_EXEMPT.has(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
+        if (!isLifecycleExempt(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, {
               stallTicks: this.cfg.stallTicks,
@@ -698,12 +756,16 @@ export class L1Kernel {
       if (untilHit && info.reason === 'cancelled') {
         return { tool, effectStatus: 'pass', controlStatus: 'completed', reasonDetail: 'until satisfied', delta };
       }
+      const stopFailure = this.deps.lease.lastStopFailure;
       return {
         tool,
         effectStatus: 'unobservable',
         controlStatus: info.reason === 'cancelled' ? 'cancelled' : 'interrupted',
         reason: info.reason,
-        ...(info.detail ?? receipt.detail ? { reasonDetail: info.detail ?? receipt.detail } : {}),
+        ...((info.detail ?? receipt.detail) !== undefined || stopFailure
+          ? { reasonDetail: `${info.detail ?? receipt.detail ?? ''}${stopFailure ? `${(info.detail ?? receipt.detail) ? '; ' : ''}stop failed: ${stopFailure.message}` : ''}` }
+          : {}),
+        ...(stopFailure ? { evidence: [{ claim: 'stop_barrier_confirmed', source: 'authoritative' as const, value: false }] } : {}),
         delta,
       };
     }

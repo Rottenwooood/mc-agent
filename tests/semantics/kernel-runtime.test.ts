@@ -8,6 +8,8 @@ import {
   KernelRuntime,
   L1Kernel,
   ProgressWatchdog,
+  RuleRuntime,
+  SessionRuleEngine,
   WatcherManager,
 } from '@mc-agent/kernel';
 import { ObservationProjector, StateDiffEngine } from '@mc-agent/world/v2';
@@ -39,10 +41,11 @@ async function holdP3(lease: BodyLease): Promise<{ aborted: () => boolean; done:
 }
 
 describe('GuardEngine', () => {
-  it('preempts the body through BodyLease when the base safety floor breaks', async () => {
+  it('preempts the body through BodyLease when a Scoped guard is false', async () => {
     const { port, bus, store, body, lease } = await boot();
     const guards = new GuardEngine(store, lease);
     guards.start();
+    guards.pushScope({ id: 'scoped', guards: [{ id: 'high-hp', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 99] } }] });
     const held = await holdP3(lease);
     port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ hp: 2 }) });
     await sleep(50);
@@ -105,7 +108,7 @@ describe('GuardEngine', () => {
     const unknownGuard: GuardSpec = { id: 'crosshair', when: { query: { kind: 'crosshair' } } };
 
     const world = await boot();
-    const guards = new GuardEngine(world.store, world.lease, { minHp: 1, minAirPct: 0, forbidLava: false, unknownTicks: 3 });
+    const guards = new GuardEngine(world.store, world.lease, { unknownTicks: 3 });
     guards.start();
     const remove = guards.pushScope({ id: 'flow', guards: [falseGuard, unknownGuard] });
     const held = await holdP3(world.lease);
@@ -257,77 +260,14 @@ describe('ProgressWatchdog', () => {
   });
 });
 
-describe('IdleReflex', () => {
-  const creeper: EntityFact = {
-    id: 9,
-    type: 'minecraft:creeper',
-    pos: [2, 64, 0],
-    vel: [0, 0, 0],
-    yaw: 0,
-    pitch: 0,
-    hostile: true,
-    projectile: false,
-    onGround: true,
-  };
-
-  it('projects the away direction through the player yaw', async () => {
-    const { port, bus, store, body, lease } = await boot();
-    const reflex = new IdleReflex(store, lease, body, new AlertMailbox());
-    reflex.start();
-    port.frames.push({ kind: 'self_tick', tick: 99, dimension: 'minecraft:overworld', self: selfState({ yaw: 90 }) });
-    await sleep(20);
-    port.frames.push({ kind: 'entity_delta', seq: 1, tick: 101, dimension: 'minecraft:overworld', spawned: [creeper], updated: [], removed: [] });
-    await sleep(50);
-    expect(body.steerControls.at(-1)).toMatchObject({ forward: true });
-    reflex.stop();
-    bus.stop();
-    store.stop();
-  });
-
-  it('maps lateral escape to the local left/right keys', async () => {
-    const { port, bus, store, body, lease } = await boot();
-    const reflex = new IdleReflex(store, lease, body, new AlertMailbox());
-    reflex.start();
-    // Threat due west of a player facing +Z: escaping +X is the local left key.
-    port.frames.push({ kind: 'self_tick', tick: 99, dimension: 'minecraft:overworld', self: selfState({ yaw: 0 }) });
-    await sleep(20);
-    port.frames.push({ kind: 'entity_delta', seq: 1, tick: 101, dimension: 'minecraft:overworld', spawned: [{ ...creeper, id: 9, pos: [-2, 64, 0.5] }], updated: [], removed: [] });
-    await sleep(50);
-    expect(body.steerControls.at(-1)).toMatchObject({ left: true });
-    expect(body.steerControls.at(-1)?.right).toBeUndefined();
-    reflex.stop();
-    bus.stop();
-    store.stop();
-  });
-
-  it('only triggers while idle and records alert plus reflex epoch', async () => {
-    const { port, bus, store, body, lease } = await boot();
-    const alerts = new AlertMailbox();
-    const reflex = new IdleReflex(store, lease, body, alerts);
-    reflex.start();
-    port.frames.push({ kind: 'entity_delta', seq: 1, tick: 101, dimension: 'minecraft:overworld', spawned: [creeper], updated: [], removed: [] });
-    await sleep(50);
-    expect(reflex.current.epoch).toBe(1);
-    expect(body.calls).toContain('steer');
-    expect(alerts.drain().some((a) => a.watchId === '_idle_reflex')).toBe(true);
-
-    const held = await holdP3(lease);
-    port.frames.push({ kind: 'entity_delta', seq: 2, tick: 130, dimension: 'minecraft:overworld', spawned: [creeper], updated: [], removed: [] });
-    await sleep(30);
-    expect(reflex.current.epoch).toBe(1);
-    expect(held.aborted()).toBe(false);
-    reflex.stop();
-    bus.stop();
-    store.stop();
-  });
-});
-
 describe('L1Kernel', () => {
   function l1(world: Awaited<ReturnType<typeof boot>>, selfName = 'Bot') {
     const alerts = new AlertMailbox();
-    const guards = new GuardEngine(world.store, world.lease);
-    const reflex = new IdleReflex(world.store, world.lease, world.body, alerts);
-    const watchers = new WatcherManager(world.store, world.lease, alerts);
+    const rules = new RuleRuntime(world.store, world.lease);
+    const guards = new GuardEngine(world.store, world.lease, undefined, undefined, rules);
+    const reflex = new IdleReflex(world.lease, alerts);
+    const watchers = new WatcherManager(world.store, world.lease, alerts, rules);
+    const sessionRules = new SessionRuleEngine(rules, world.lease, alerts, reflex);
     return new L1Kernel({
       store: world.store,
       body: world.body,
@@ -335,6 +275,7 @@ describe('L1Kernel', () => {
       guards,
       reflex,
       watchers,
+      sessionRules,
       alerts,
       projector: new ObservationProjector(world.store),
       diff: new StateDiffEngine(world.store),
@@ -468,37 +409,6 @@ describe('L1Kernel', () => {
     const ownResult = await own;
     expect(ownResult.effectStatus).toBe('pass');
     world.body.holdOpen = false;
-    world.bus.stop();
-    world.store.stop();
-  });
-
-  it('blocks a non-defensive body action after an idle reflex changed safety state', async () => {
-    const world = await boot();
-    const alerts = new AlertMailbox();
-    const guards = new GuardEngine(world.store, world.lease, { minHp: 1, minAirPct: 0, forbidLava: false, unknownTicks: 3 });
-    const reflex = new IdleReflex(world.store, world.lease, world.body, alerts);
-    const watchers = new WatcherManager(world.store, world.lease, alerts);
-    const kernel = new L1Kernel({
-      store: world.store,
-      body: world.body,
-      lease: world.lease,
-      guards,
-      reflex,
-      watchers,
-      alerts,
-      projector: new ObservationProjector(world.store),
-      diff: new StateDiffEngine(world.store),
-    });
-    reflex.start();
-    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ hp: 2 }) });
-    await sleep(60);
-    expect(reflex.current.epoch).toBe(1);
-    const blocked = await kernel.walk({ kind: 'cell', pos: [4, 64, 0] });
-    expect(blocked.controlStatus).toBe('blocked');
-    expect(blocked.reason).toBe('stale_intent');
-    expect(world.body.calls).not.toContain('walk');
-
-    reflex.stop();
     world.bus.stop();
     world.store.stop();
   });

@@ -37,6 +37,10 @@ export interface SelfState {
   onGround: boolean;
   inLava: boolean;
   inWater: boolean;
+  /** Authoritative server pose; risk policies read it, not the client input. */
+  sneaking: boolean;
+  /** Authoritative server game mode; consumption/planting semantics read it. */
+  gameMode: 'survival' | 'creative' | 'adventure' | 'spectator';
   /** 0..1. */
   attackCooldown: number;
   windowId: number;

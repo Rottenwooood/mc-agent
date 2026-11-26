@@ -89,7 +89,8 @@ runtime.start();
 const look = await runtime.l1.look({ detail: 'brief' });
 if (look.controlStatus !== 'completed' || !look.hud) throw new Error('obs.look failed');
 
-// P1 guard preempts a P3 holder through the single lease entry.
+// P1 Scoped guard preempts a P3 holder through the single lease entry.
+runtime.guards.pushScope({ id: 'smoke', guards: [{ id: 'high-hp', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 99] } }] });
 let p3Aborted = false;
 const held = runtime.lease.acquire(3, 'smoke-hold', async (signal) => {
   await new Promise((resolve) => signal.addEventListener('abort', () => { p3Aborted = true; resolve(); }, { once: true }));
