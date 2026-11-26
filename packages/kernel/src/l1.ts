@@ -27,7 +27,7 @@ import { dist } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
 import { evalTri } from './expr.js';
 import type { GuardEngine, GuardTrip, SafetyCheck } from './guards.js';
-import { LeaseBusyError, type BodyLease } from './lease.js';
+import { LeaseBusyError, LeaseStepAbortedError, type BodyLease } from './lease.js';
 import type { IdleReflex } from './reflex.js';
 import { ProgressWatchdog, type WatchdogMode } from './watchdog.js';
 import type { WatcherManager } from './watcher.js';
@@ -462,6 +462,18 @@ export class L1Kernel {
     };
   }
 
+  private aborted(tool: string, reason: FailureReason, detail: string): ActionResult {
+    this.markReturn();
+    return {
+      tool,
+      effectStatus: 'unobservable',
+      controlStatus: reason === 'cancelled' ? 'cancelled' : 'interrupted',
+      reason,
+      reasonDetail: detail,
+      hud: this.hud(),
+    };
+  }
+
   private markReturn(): void {
     this.lastReturnTicket = this.deps.reflex.ticket();
   }
@@ -513,6 +525,13 @@ export class L1Kernel {
     let abortReason: unknown;
     try {
       const receipt = await this.deps.lease.runStep(priority, label, async (signal, step) => {
+        // A P0 stop can race the barrier crossing. Do not enter the driver (select/click/
+        // use_block do not consume the signal) and keep the original abort reason.
+        if (step.signal.aborted) {
+          abortReason = step.signal.reason;
+          const detail = abortInfo(step.signal.reason)?.detail;
+          return { accepted: false, code: 'cancelled' as const, ...(detail ? { detail } : {}) };
+        }
         const check = this.deps.guards.safetyCheck();
         if (!SAFETY_EXEMPT.has(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
         const detach = mode
@@ -543,6 +562,9 @@ export class L1Kernel {
       }
       if (e instanceof LeaseBusyError) {
         return this.fail(tool, 'precondition_failed', e.message);
+      }
+      if (e instanceof LeaseStepAbortedError) {
+        return this.aborted(tool, e.reason, e.detail ?? 'step aborted before dispatch');
       }
       return this.fail(tool, 'backend_error', String((e as Error)?.message ?? e));
     } finally {

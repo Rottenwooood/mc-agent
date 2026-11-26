@@ -33,6 +33,13 @@ interface LeaseEntry extends LeaseInfo {
   resolveDone: () => void;
 }
 
+export class LeaseStepAbortedError extends Error {
+  constructor(readonly reason: FailureReason, readonly detail?: string) {
+    super(`step aborted before dispatch: ${reason}`);
+    this.name = 'LeaseStepAbortedError';
+  }
+}
+
 export interface LeaseStep {
   readonly signal: AbortSignal;
   readonly controller: AbortController;
@@ -41,6 +48,19 @@ export interface LeaseStep {
    * settles after the stop attempt; a failed stop is surfaced by runStep when the step unwinds.
    */
   cancel(reason: FailureReason, detail?: string): Promise<void>;
+}
+
+function abortFromSignal(signal: AbortSignal): LeaseStepAbortedError {
+  const reason = signal.reason && typeof signal.reason === 'object'
+    ? (signal.reason as { reason?: unknown }).reason
+    : undefined;
+  const detail = signal.reason && typeof signal.reason === 'object'
+    ? (signal.reason as { detail?: unknown }).detail
+    : undefined;
+  return new LeaseStepAbortedError(
+    typeof reason === 'string' ? reason as FailureReason : 'cancelled',
+    typeof detail === 'string' ? detail : undefined,
+  );
 }
 
 export class BodyLease {
@@ -142,6 +162,12 @@ export class BodyLease {
     const relay = (): void => controller.abort(owner.controller.signal.reason);
     if (owner.controller.signal.aborted) relay();
     else owner.controller.signal.addEventListener('abort', relay, { once: true });
+    // The barrier only proves an older stop succeeded; it cannot authorize a step whose
+    // parent scope was revoked while crossing it.
+    if (owner.controller.signal.aborted) {
+      owner.controller.signal.removeEventListener('abort', relay);
+      throw abortFromSignal(owner.controller.signal);
+    }
     let stopRequested: Promise<void> | undefined;
     let stopError: unknown;
     const step: LeaseStep = {

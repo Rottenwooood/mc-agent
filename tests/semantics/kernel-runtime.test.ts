@@ -525,6 +525,33 @@ describe('L1Kernel', () => {
     world.store.stop();
   });
 
+  it('does not dispatch the next step when P0 revokes the scope during barrier crossing', async () => {
+    const world = await boot();
+    const kernel = l1(world);
+    world.body.holdOpen = true;
+    let stopPromise: Promise<void> | undefined;
+    const flow = world.lease.runScoped(3, 'flow:stop-race', async () => {
+      const first = await kernel.steer(
+        { forward: true },
+        100,
+        'generic',
+        { op: '==', args: [{ query: { kind: 'self', field: 'food' } }, 19] },
+      );
+      expect(first.controlStatus).toBe('completed');
+      queueMicrotask(() => { stopPromise = world.lease.stop(); });
+      return kernel.select(0);
+    });
+    await sleep(20);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ food: 19 }) });
+    const result = await flow;
+    if (stopPromise) await stopPromise;
+    expect(result.reason).toBe('cancelled');
+    expect(world.body.calls).not.toContain('select');
+    world.body.holdOpen = false;
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('keeps a rejected stop barrier closed until a later stop succeeds', async () => {
     const world = await boot();
     const kernel = l1(world);
