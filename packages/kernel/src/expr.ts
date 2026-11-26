@@ -423,22 +423,33 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const self = store.self?.value;
       if (!self) return undefined;
       const [x, y, z] = self.feetCell;
-      const center = store.blockAt([x, y, z]);
-      if (isUnknown(center)) return undefined;
-      // The observer only emits air touching an exposed solid. When the self cell is known
-      // open, any non-air neighbour would itself be exposed and present in the shell; an
-      // absent neighbour therefore cannot hide a hazard. It remains unknown globally.
-      const selfOpen = normalizeId(center.value.id).endsWith('air') || center.value.fluid !== undefined;
-      let unknown = false;
+      const unknownPositions: Vec3[] = [];
+      let centerOpen: boolean | undefined;
       for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
-        const f = store.blockAt([x + dx, y + dy, z + dz]);
+        const pos: Vec3 = [x + dx, y + dy, z + dz];
+        const f = store.blockAt(pos);
         if (isUnknown(f)) {
-          if (!selfOpen) unknown = true;
+          unknownPositions.push(pos);
           continue;
         }
+        // Known evidence wins even when the centre cell is still unknown.
         if (store.hazards.matchesKind(f.value, q.kindFilter ?? 'any')) return true;
+        if (dx === 0 && dy === 0 && dz === 0) {
+          centerOpen = normalizeId(f.value.id).endsWith('air') || f.value.fluid !== undefined;
+        }
       }
-      return unknown ? undefined : false;
+      if (unknownPositions.length === 0) return false;
+      if (centerOpen !== true) return undefined;
+      // The observer only emits air touching an exposed solid. When the self cell is known
+      // open, a non-air neighbour would itself be exposed and present in a complete scan.
+      // Only cells inside the actual shell coverage can be excluded this way; elsewhere the
+      // local evidence is still Unknown, never fabricated as air.
+      const shell = store.activeShell;
+      if (!shell?.ready) return undefined;
+      for (const pos of unknownPositions) {
+        if (!shell.covers({ min: pos, max: pos })) return undefined;
+      }
+      return false;
     }
     case 'entity_alive': {
       if (!store.isFresh()) return undefined;

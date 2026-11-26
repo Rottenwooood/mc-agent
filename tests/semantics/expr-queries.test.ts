@@ -81,6 +81,20 @@ describe('QuerySpec observation queries', () => {
     store.stop();
   });
 
+  it('invalidates the crosshair when only eyeHeight changes', async () => {
+    const { port, bus, store } = await boot();
+    port.raycastResult = fact({
+      block: { pos: [1, 64, 0], face: 'west', block: { id: 'minecraft:stone' }, dist: 2 },
+    });
+    await store.raycast({ maxDistance: 4 });
+    expect(evalExpr({ query: { kind: 'crosshair' } }, { store })).not.toBeNull();
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ eyeHeight: 1.27 }) });
+    await sleep();
+    expect(evalExpr({ query: { kind: 'crosshair' } }, { store })).toBeUndefined();
+    bus.stop();
+    store.stop();
+  });
+
   it('filters entities by view angle and sorts by distance or angle', async () => {
     const { port, bus, store } = await boot();
     port.frames.push({

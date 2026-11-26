@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BlockSpec, SnapshotRequest, Vec3, WorldSnapshot } from '@mc-agent/schema';
-import { BodyLease, GuardEngine } from '@mc-agent/kernel';
+import { BodyLease, GuardEngine, evalExpr } from '@mc-agent/kernel';
 import { EventBus, WorldStore } from '@mc-agent/world/v2';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
 import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
@@ -13,14 +13,17 @@ interface Cell { pos: Vec3; spec: BlockSpec }
  * Mimic the observer's real exposed-only shape: a solid floor with exactly one layer of
  * adjacent air. The cell above the player's head is deliberately absent/unknown.
  */
-async function oneLayerWorld(lavaAt?: Vec3) {
+async function oneLayerWorld(opts: { lavaAt?: Vec3; halfHeight?: number; skipCenterAir?: boolean } = {}) {
+  const { lavaAt, halfHeight = 4, skipCenterAir = false } = opts;
   const port = new FakeWorldPort();
   const self = selfState();
   const cells: Cell[] = [];
   for (let x = -2; x <= 2; x += 1) {
     for (let z = -2; z <= 2; z += 1) {
       cells.push({ pos: [x, 63, z], spec: { id: 'minecraft:stone' } });
-      cells.push({ pos: [x, 64, z], spec: { id: 'minecraft:air' } });
+      if (!(skipCenterAir && x === 0 && z === 0)) {
+        cells.push({ pos: [x, 64, z], spec: { id: 'minecraft:air' } });
+      }
     }
   }
   if (lavaAt) {
@@ -40,7 +43,7 @@ async function oneLayerWorld(lavaAt?: Vec3) {
     return fact(emptySnapshot({ serverTick: 100, blocks: blocks as WorldSnapshot['blocks'] }));
   };
   const bus = new EventBus(port, { retryMs: 5 });
-  const store = new WorldStore(port, bus, { shellRadius: 8, shellHalfHeight: 4, freshnessMs: 5000 });
+  const store = new WorldStore(port, bus, { shellRadius: 8, shellHalfHeight: halfHeight, freshnessMs: 5000 });
   await store.bootstrap();
   bus.start();
   return { port, bus, store };
@@ -74,8 +77,22 @@ describe('hazard_adjacent with the observer one-air-layer shape', () => {
     store.stop();
   });
 
+  it('leaves an unknown neighbour outside the actual shell coverage as Unknown', async () => {
+    const { bus, store } = await oneLayerWorld({ halfHeight: 0 });
+    expect(evalExpr({ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, { store })).toBeUndefined();
+    bus.stop();
+    store.stop();
+  });
+
+  it('returns true for a known lava neighbour even when the centre cell is unknown', async () => {
+    const { bus, store } = await oneLayerWorld({ lavaAt: [1, 64, 0], skipCenterAir: true });
+    expect(evalExpr({ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, { store })).toBe(true);
+    bus.stop();
+    store.stop();
+  });
+
   it('still trips on a real adjacent lava cell', async () => {
-    const { port, bus, store } = await oneLayerWorld([1, 64, 0]);
+    const { port, bus, store } = await oneLayerWorld({ lavaAt: [1, 64, 0] });
     const body = new FakeBodyPort();
     const lease = new BodyLease(body);
     const guards = new GuardEngine(store, lease);

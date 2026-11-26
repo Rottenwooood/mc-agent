@@ -30,16 +30,16 @@ import { SurfaceShell, computeFaces } from './surfaceShell.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
 import { expandBox, inBox, isAirSpec, key } from './util.js';
 
-type SelfView = { pos: Vec3; yaw: number; pitch: number; dimension: string };
+type SelfView = { pos: Vec3; yaw: number; pitch: number; eyeHeight: number; dimension: string };
 
 function selfView(self: SelfState): SelfView {
-  return { pos: self.pos, yaw: self.yaw, pitch: self.pitch, dimension: self.dimension };
+  return { pos: self.pos, yaw: self.yaw, pitch: self.pitch, eyeHeight: self.eyeHeight, dimension: self.dimension };
 }
 
 function sameView(a: SelfView, b: SelfView): boolean {
   return a.dimension === b.dimension
     && a.pos[0] === b.pos[0] && a.pos[1] === b.pos[1] && a.pos[2] === b.pos[2]
-    && a.yaw === b.yaw && a.pitch === b.pitch;
+    && a.yaw === b.yaw && a.pitch === b.pitch && a.eyeHeight === b.eyeHeight;
 }
 
 export interface WorldStoreOptions {
