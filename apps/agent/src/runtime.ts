@@ -312,7 +312,9 @@ export class ResidentRuntime {
       inputSchema: object({
         name: { type: 'string' },
         version: { type: 'integer' },
-        program: { type: 'object', additionalProperties: true },
+        ...(name === 'flow.define' || name === 'flow.validate'
+          ? { program: { type: 'object', additionalProperties: true } }
+          : {}),
         params: { type: 'object', additionalProperties: true },
         reason: { type: 'string' },
         report,
@@ -360,20 +362,11 @@ export class ResidentRuntime {
             return this.ok(name, { action: rec, version: version ?? null });
           }
           case 'flow.test': {
-            const inline = this.programFrom(args);
-            const nameArg = typeof args.name === 'string' ? args.name : undefined;
-            if (!inline && !nameArg) return this.bad(name, 'name or program required');
-            let targetName = nameArg ?? inline?.name;
-            if (!targetName) return this.bad(name, 'program.name required');
-            if (inline && inline.name && nameArg && inline.name !== nameArg) {
-              return this.bad(name, 'program.name and name must identify the same archived action');
-            }
+            if ('program' in args) return this.bad(name, 'flow.test uses name/version; use flow.run for an inline program');
+            if (typeof args.name !== 'string') return this.bad(name, 'name required');
             const versionArg = typeof args.version === 'number' ? args.version : undefined;
-            const archived = this.library.version(targetName, versionArg);
-            if (!archived) return this.bad(name, `define ${targetName} before testing it`);
-            if (inline && !sameProgram(archived.program, inline)) {
-              return this.bad(name, 'program differs from the archived version; define a new draft first');
-            }
+            const archived = this.library.version(args.name, versionArg);
+            if (!archived) return this.bad(name, `define ${args.name} before testing it`);
             if (!archived.program.name?.startsWith('lib.agent.')) return this.bad(name, 'flow.test only runs lib.agent.* actions');
             try {
               this.validator().validate(archived.program);
@@ -381,14 +374,14 @@ export class ResidentRuntime {
               return this.bad(name, String((e as Error)?.message ?? e));
             }
             const result = await this.runRecorded(
-              targetName,
+              args.name,
               archived.version,
               archived.program,
               (args.params as Record<string, unknown>) ?? {},
               args.report === 'compact' ? 'compact' : 'detail',
               this.budgetFrom(args),
             );
-            return { ...result, data: { result: result.data ?? null, version: archived.version, gate: this.library.evaluate(targetName, archived.version) } };
+            return { ...result, data: { result: result.data ?? null, version: archived.version, gate: this.library.evaluate(args.name, archived.version) } };
           }
           case 'flow.promote': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
@@ -506,17 +499,6 @@ export class ResidentRuntime {
   private fail(tool: string, detail: string): Record<string, unknown> {
     return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
   }
-}
-
-function sameProgram(a: FlowProgram, b: FlowProgram): boolean {
-  return stableStringify(a) === stableStringify(b);
-}
-
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
 export function createRuntimeFromEnv(): ResidentRuntime {

@@ -10,6 +10,8 @@
 //
 // Exit: 0 = pass, 2 = fail, 64 = usage.
 
+import { blockId, cellBlockId, isAir } from './verifiers/wire.mjs';
+
 const BASE = process.env.MCAGENT_OBSERVER ?? 'http://127.0.0.1:8765';
 const TOKEN = process.env.MCAGENT_OBSERVER_TOKEN;
 const headers = TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {};
@@ -37,7 +39,7 @@ const queryBlocks = async (box) => {
 };
 const blockAt = async (pos) => {
   const cells = await queryBlocks({ min: pos, max: pos });
-  return cells.length ? cells[0].block : 'minecraft:air';
+  return cells.length ? cellBlockId(cells[0]) : 'minecraft:air';
 };
 const itemCount = async (player, item) => {
   const s = await postJson('/snapshot', { scope: { kind: 'egocentric', r: 0 }, want: ['inventory'], player });
@@ -75,7 +77,7 @@ if (cmd === 'collect') {
       epoch: health.event_epoch,
       seq: health.event_seq,
       boxBlocks: cells.length,
-      oreCount: cells.filter((c) => c.block === ore).length,
+      oreCount: cells.filter((c) => cellBlockId(c) === ore).length,
       itemCount: await itemCount(player, item),
     }),
   );
@@ -87,7 +89,7 @@ if (cmd === 'collect') {
   const expected = Number(opt('expected-ore', '0'));
   const before = Number(opt('before-item-count', '0'));
   const cells = await queryBlocks(box);
-  const oreLeft = cells.filter((c) => c.block === ore).length;
+  const oreLeft = cells.filter((c) => cellBlockId(c) === ore).length;
   const after = await itemCount(player, item);
   const delta = after - before;
   const pass = oreLeft === 0 && delta >= expected && expected > 0;
@@ -98,7 +100,7 @@ if (cmd === 'collect') {
   const block = opt('block', 'minecraft:mangrove_planks');
   const vol = (box.max[0] - box.min[0] + 1) * (box.max[1] - box.min[1] + 1) * (box.max[2] - box.min[2] + 1);
   const cells = await queryBlocks(box);
-  const wrong = cells.filter((c) => c.block !== block);
+  const wrong = cells.filter((c) => cellBlockId(c) !== block);
   const pass = cells.length === vol && wrong.length === 0;
   console.log(JSON.stringify({ pass, volume: vol, present: cells.length, wrong: wrong.slice(0, 8) }, null, 2));
   process.exit(pass ? 0 : 2);
@@ -111,11 +113,11 @@ if (cmd === 'collect') {
   const finalBlock = await blockAt(pos);
   const { reset, events } = await allEvents(epoch, since);
   const at = events.filter((e) => e.pos && e.pos[0] === pos[0] && e.pos[1] === pos[1] && e.pos[2] === pos[2]);
-  const externalRemoval = at.find((e) => e.actor !== player && e.after === 'minecraft:air' && e.before === block);
+  const externalRemoval = at.find((e) => e.actor !== player && isAir(blockId(e.after)) && blockId(e.before) === block);
   // The observer mod records placements too, so the repair itself is an independent event:
   // an external actor removed the block, then the player placed the block back.
   const playerReplace = externalRemoval
-    ? at.find((e) => e.seq > externalRemoval.seq && e.actor === player && e.after === block)
+    ? at.find((e) => e.seq > externalRemoval.seq && e.actor === player && blockId(e.after) === block)
     : undefined;
   const pass = !reset && finalBlock === block && !!externalRemoval && !!playerReplace;
   console.log(

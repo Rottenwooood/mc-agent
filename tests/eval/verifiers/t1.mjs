@@ -6,6 +6,8 @@
 //   node t1.mjs --epoch E --since S --before-log-count M --player Bot [--min 3]
 // Exit: 0 = pass, 2 = fail, 64 = usage.
 
+import { isLogRemoval } from './wire.mjs';
+
 const BASE = process.env.MCAGENT_OBSERVER ?? 'http://127.0.0.1:8765';
 const args = process.argv.slice(2);
 const opt = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : d; };
@@ -32,7 +34,7 @@ for (let i = 0; i < 100; i++) {
   seq = p.cursor.seq;
   if (!p.has_more) break;
 }
-const removals = events.filter((e) => e.actor === player && logs.has(e.before) && e.after === 'minecraft:air' && e.seq > since);
+const removals = events.filter((e) => e.seq > since && isLogRemoval(e, player, logs));
 const delta = after - before;
 const pass = removals.length >= min && delta >= min;
 console.log(JSON.stringify({ pass, task: 'T1', log_removals_by_player: removals.length, min, before_log_count: before, after_log_count: after, inventory_delta: delta, removals: removals.slice(0, 6) }, null, 2));

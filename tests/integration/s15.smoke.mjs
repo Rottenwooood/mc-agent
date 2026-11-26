@@ -119,7 +119,7 @@ await runtime.call('flow.define', { program: failing });
 await runtime.call('flow.define', { program: passing });
 for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.binding_b' });
 const mismatch = await runtime.call('flow.test', { name: 'lib.agent.binding_a', program: passing });
-if (mismatch.effectStatus === 'pass') throw new Error('flow.test accepted a program from another archived version');
+if (mismatch.effectStatus === 'pass') throw new Error('flow.test accepted an inline program instead of the archived version');
 const aUses = runtime.library.version('lib.agent.binding_a', 1)?.stats.uses ?? 0;
 if (aUses !== 0) throw new Error('mismatched flow.test polluted evidence');
 const badPromote = await runtime.call('flow.promote', { name: 'lib.agent.binding_a' });

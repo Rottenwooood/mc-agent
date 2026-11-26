@@ -8,6 +8,8 @@
 //
 // Exit codes: 0 = pass, 2 = fail, 64 = usage error.
 
+import { isLogRemoval } from './verifiers/wire.mjs';
+
 const BASE = process.env.MCAGENT_OBSERVER ?? 'http://127.0.0.1:8765';
 const TOKEN = process.env.MCAGENT_OBSERVER_TOKEN;
 const headers = TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {};
@@ -68,9 +70,7 @@ if (cmd === 'collect') {
   const after = await logCount(player);
   const logs = await logsSet();
   const { reset, events } = await allEvents(epoch, since);
-  const removals = events.filter(
-    (e) => e.actor === player && logs.has(e.before) && e.after === 'minecraft:air' && e.seq > since,
-  );
+  const removals = events.filter((e) => e.seq > since && isLogRemoval(e, player, logs));
   const inventoryDelta = after - before;
   const pass = !reset && removals.length >= 1 && inventoryDelta >= 1;
   console.log(
