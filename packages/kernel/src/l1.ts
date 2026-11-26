@@ -349,7 +349,15 @@ export class L1Kernel {
           if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };
         }
       }
-      return this.deps.body.window.close();
+      const receipt = await this.deps.body.window.close();
+      if (!receipt.accepted || win.windowId === 0) return receipt;
+      // A close receipt is not proof that the server returned us to the player menu.
+      // Keep the lease until the authoritative window actually reaches id 0; a new
+      // container opening during this window must not be counted as a successful close.
+      const confirmed = await this.waitForWindow((w) => w?.windowId === 0, 1500);
+      return confirmed
+        ? receipt
+        : { accepted: false, code: 'invalid_window', detail: 'window close not confirmed' };
     }, undefined, undefined, 'close');
   }
 
@@ -710,8 +718,22 @@ export class L1Kernel {
     }
     if (mode === 'close') {
       const after = this.deps.store.window?.value;
-      if (!after || (cp.window && after.windowId !== cp.window.windowId)) {
-        return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+      if (!after || !cp.window) {
+        return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'window state lost after close', delta };
+      }
+      if (after.windowId !== cp.window.windowId) {
+        if (after.windowId === 0) return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+        return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window changed to a new container', delta };
+      }
+      if (cp.window.windowId === 0 && after.windowId === 0) {
+        // Player inventory is already the terminal menu. Cursor cleanup may have
+        // returned a held stack, which is a real change; an empty cursor is a no_op.
+        const moved = delta.inventory.slotDiffs.length > 0
+          || delta.drops.spawned.length > 0
+          || (cp.window.carried !== null && after.carried === null);
+        return moved
+          ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
+          : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
       }
       return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window still open', delta };
     }

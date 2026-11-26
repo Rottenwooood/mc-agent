@@ -71,4 +71,19 @@ describe('planRecipe', () => {
       { item: 'minecraft:stick', need: 2, have: 0 },
     ]);
   });
+
+  it('does not select a smelting recipe for grid crafting', () => {
+    const response: RecipesResponse = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'smelting',
+        result: { item: 'minecraft:iron_ingot', count: 1 },
+        requiresTable: false,
+        ingredients: [{ items: ['minecraft:raw_iron'], count: 1 }],
+        cookingTicks: 200,
+      }],
+    };
+    expect(planRecipe(response, new Map([['minecraft:raw_iron', 4]]), 'minecraft:iron_ingot', 1)).toBeNull();
+  });
+
 });

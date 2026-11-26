@@ -164,6 +164,47 @@ describe('WatcherManager', () => {
     store.stop();
   });
 
+  it('arms a composite watch at its current level so an already-dark furnace does not fire immediately', async () => {
+    const { port, bus, store, lease } = await boot();
+    const alerts = new AlertMailbox();
+    const watchers = new WatcherManager(store, lease, alerts);
+    watchers.start();
+    // Predicate is already true at registration (the "initially dark" furnace case);
+    // the timer is not yet due. The one-shot must wait for a real transition, not fire now.
+    watchers.add('composite', {
+      kind: 'any_of',
+      branches: [
+        { kind: 'timer', afterTicks: 5 },
+        { kind: 'predicate', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'hp' } }, 20] } },
+      ],
+    });
+    await sleep(15);
+    expect(alerts.drain()).toHaveLength(0);
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ hp: 19 }) });
+    await sleep(15);
+    expect(alerts.drain()).toHaveLength(0);
+    port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
+    await sleep(15);
+    expect(alerts.drain().map((a) => a.watchId)).toContain('composite');
+
+    // A timer branch must still expire while the predicate is already true and stays true.
+    watchers.add('timer-composite', {
+      kind: 'any_of',
+      branches: [
+        { kind: 'timer', afterTicks: 2 },
+        { kind: 'predicate', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'hp' } }, 20] } },
+      ],
+    });
+    expect(alerts.drain()).toHaveLength(0);
+    port.frames.push({ kind: 'self_tick', tick: 103, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
+    port.frames.push({ kind: 'self_tick', tick: 104, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
+    await sleep(20);
+    expect(alerts.drain().map((a) => a.watchId)).toContain('timer-composite');
+    watchers.stop();
+    bus.stop();
+    store.stop();
+  });
+
   it('uses P2 preemption for preempt watches and never fires unknown predicates', async () => {
     const { port, bus, store, body, lease } = await boot();
     const alerts = new AlertMailbox();
@@ -798,4 +839,84 @@ describe('KernelRuntime', () => {
     bus.stop();
     store.stop();
   });
+});
+
+describe('S15 batch4 window close', () => {
+  it('reports no_op for an empty player inventory menu and waits for a confirmed container close', async () => {
+    const { port, bus, store, body } = await boot();
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    port.frames.push({
+      kind: 'window_changed', seq: 1, tick: 101,
+      window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+    });
+    await sleep(15);
+    const empty = await runtime.l1.close();
+    expect(empty.effectStatus).toBe('no_op');
+    expect(empty.controlStatus).toBe('completed');
+    expect(store.window?.value.windowId).toBe(0);
+
+    port.frames.push({
+      kind: 'window_changed', seq: 2, tick: 102,
+      window: { windowId: 1, type: 'minecraft:furnace', carried: null, slots: [] },
+    });
+    await sleep(15);
+    body.window.close = async () => {
+      port.frames.push({
+        kind: 'window_changed', seq: 3, tick: 103,
+        window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+      });
+      await sleep(10);
+      return { accepted: true, code: 'ok' };
+    };
+    const closed = await runtime.l1.close();
+    expect(closed.effectStatus).toBe('pass');
+    expect(closed.controlStatus).toBe('completed');
+    expect(store.window?.value.windowId).toBe(0);
+
+    port.frames.push({
+      kind: 'window_changed', seq: 4, tick: 104,
+      window: { windowId: 2, type: 'minecraft:chest', carried: null, slots: [] },
+    });
+    await sleep(15);
+    body.window.close = async () => ({ accepted: true, code: 'ok' });
+    const lost = await runtime.l1.close();
+    expect(lost.effectStatus).not.toBe('pass');
+    expect(lost.reasonDetail).toBe('window close not confirmed');
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
+  it('returns a held player-menu stack and reports the authoritative cursor change', async () => {
+    const { port, bus, store, body } = await boot();
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    const slots = [{ menuSlot: 9, section: 'main' as const, invIndex: 9, stack: null }];
+    port.frames.push({
+      kind: 'window_changed', seq: 10, tick: 110,
+      window: { windowId: 0, type: 'minecraft:inventory', carried: { item: 'minecraft:stone', count: 4 }, slots },
+    });
+    await sleep(15);
+    body.window.click = async (menuSlot) => {
+      if (menuSlot === 9) {
+        port.frames.push({
+          kind: 'window_changed', seq: 11, tick: 111,
+          window: {
+            windowId: 0, type: 'minecraft:inventory', carried: null,
+            slots: [{ menuSlot: 9, section: 'main', invIndex: 9, stack: { item: 'minecraft:stone', count: 4 } }],
+          },
+        });
+        await sleep(10);
+      }
+      return { accepted: true, code: 'ok' };
+    };
+    const result = await runtime.l1.close();
+    expect(result.effectStatus).toBe('pass');
+    expect(store.window?.value.carried).toBeNull();
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
 });

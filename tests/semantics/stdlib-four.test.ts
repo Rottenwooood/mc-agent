@@ -15,7 +15,7 @@ import type {
 } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { StdlibActions, formatReport } from '@mc-agent/stdlib';
-import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+import { BLUEPRINT3D, COMBAT_MELEE, FARM_CYCLE, SMELT_PIPELINE, WOOD_STRIP, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
 import { deltaHasChange } from '@mc-agent/schema';
 import { BodyLease, KernelRuntime } from '@mc-agent/kernel';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
@@ -1492,4 +1492,390 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect(result.reason).toBe('blocked_by_obstacle');
     expect(store.blocks.get('1,64,0')?.id).toBe('minecraft:dirt');
   });
+});
+
+describe('S15 batch4 path budgets', () => {
+  class NavKernel extends FakeKernel {
+    readonly walked: Vec3[] = [];
+    constructor(private readonly navStore: FakeStore, private readonly firstFails = true) { super(navStore); }
+    override async walk(target: Target): Promise<ActionResult> {
+      if (target.kind === 'cell') this.walked.push(target.pos);
+      if (this.firstFails && this.walked.length === 1) return actionFail('body.motion.walk', 'pure walk blocked');
+      return actionOk('body.motion.walk');
+    }
+  }
+
+  function navStore(): FakeStore {
+    const store = new FakeStore([]);
+    for (let x = 0; x <= 5; x += 1) store.blocks.set(`${x},63,0`, { id: 'minecraft:stone' });
+    return store;
+  }
+
+  it('stops inside range instead of entering the target cell', async () => {
+    const store = navStore();
+    const kernel = new NavKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.nav.goto', {
+      target: { kind: 'cell', pos: [3, 64, 0] },
+      range: 1.1,
+      allowMine: true,
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.walked.slice(1)).toContainEqual([1, 64, 0]);
+    expect(kernel.walked.slice(1)).toContainEqual([2, 64, 0]);
+    expect(kernel.walked.slice(1)).not.toContainEqual([3, 64, 0]);
+  });
+
+  it('keeps search depth independent and fails when segments exceed maxSteps', async () => {
+    const store = navStore();
+    const kernel = new NavKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.nav.goto', {
+      target: { kind: 'cell', pos: [3, 64, 0] },
+      range: 0,
+      maxSteps: 1,
+      allowMine: true,
+    });
+    expect(result.effectStatus).not.toBe('pass');
+    expect(result.reason).toBe('no_path');
+  });
+});
+
+describe('S15 batch4 inventory and transfer guards', () => {
+  it('returns no_op with zero clicks when the requested layout already holds', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:stone', count: 2 },
+      { invSlot: 9, item: 'minecraft:stone', count: 2 },
+    ]);
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.distribute', {
+      item: 'minecraft:stone',
+      layout: [{ slot: 0, count: 2 }, { slot: 9, count: 2 }],
+    });
+    expect(result.effectStatus).toBe('no_op');
+    expect(kernel.calls).toHaveLength(0);
+  });
+
+  class CapacityKernel extends FakeKernel {
+    constructor(private readonly capStore: FakeStore) { super(capStore); }
+    override async useBlock(): Promise<ActionResult> {
+      const inv = this.capStore.inventory.value;
+      this.capStore.window.value = {
+        windowId: 1,
+        type: 'minecraft:chest',
+        carried: null,
+        slots: [
+          { menuSlot: 0, section: 'container', stack: { item: 'minecraft:coal', count: 16 } },
+          { menuSlot: 27, section: 'main', invIndex: 9, stack: inv.find((s) => s.invSlot === 9)?.stack ?? null },
+        ],
+      };
+      return actionOk('body.hand.use_block');
+    }
+    override async click(): Promise<ActionResult> {
+      return actionOk('body.window.click');
+    }
+    override async returnCursor(): Promise<ActionResult> {
+      const win = this.capStore.window.value;
+      if (win.carried) {
+        const inv = this.capStore.inventory.value;
+        inv.push({ invSlot: 9, ...win.carried });
+        this.capStore.window.value = { ...win, carried: null };
+      }
+      return actionOk('body.window.return_cursor');
+    }
+  }
+
+  it('does not report a full non-64 destination slot as a successful transfer', async () => {
+    const store = new FakeStore([{ invSlot: 9, item: 'minecraft:coal', count: 1 }]);
+    // Enough floor/target data is not needed: transfer resolves a direct cell.
+    const kernel = new CapacityKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.transfer', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      items: [{ item: 'minecraft:coal', count: 1 }],
+      direction: 'deposit',
+    });
+    expect(result.effectStatus).not.toBe('pass');
+  });
+});
+
+
+describe('S15 batch4 built-in flows', () => {
+  it('asserts the authoritative stripped block instead of trusting the use receipt', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('0,64,0', { id: 'minecraft:oak_log' });
+    (store as unknown as { objectCells: () => unknown[] }).objectCells = () => [{ pos: [0, 64, 0], spec: { id: 'minecraft:oak_log' } }];
+    const invoker: FlowActionInvoker = {
+      names: ['act.inv.equip', 'body.hand.use_block'],
+      has: (name) => name === 'act.inv.equip' || name === 'body.hand.use_block',
+      invoke: async (name) => {
+        if (name === 'body.hand.use_block') store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    flow.define(WOOD_STRIP);
+    const result = await flow.run('lib.std.wood_strip', { handle: 'obj:log:0,64,0:h:f' });
+    expect(result.controlStatus).toBe('completed');
+    expect(store.blocks.get('0,64,0')?.id).toBe('minecraft:stripped_oak_log');
+  });
+
+  it('harvests only mature crops, picks up, and replants the same cell', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 4 }]);
+    store.blocks.set('0,65,0', { id: 'minecraft:wheat', props: { age: '7' } });
+    store.blocks.set('1,65,0', { id: 'minecraft:wheat', props: { age: '2' } });
+    const calls: string[] = [];
+    (store as unknown as { objectCells: () => unknown[] }).objectCells = () => [
+      { pos: [0, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '7' } } },
+      { pos: [1, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '2' } } },
+    ];
+    const invoker: FlowActionInvoker = {
+      names: ['act.farm.harvest', 'act.inv.collect', 'act.farm.plant'],
+      has: (name) => ['act.farm.harvest', 'act.inv.collect', 'act.farm.plant'].includes(name),
+      invoke: async (name, args) => {
+        if (name === 'act.farm.harvest') {
+          const pos = (args.target as { pos: Vec3 }).pos;
+          calls.push(`harvest:${pos.join(',')}`);
+          store.blocks.set(pos.join(','), { id: 'minecraft:air' });
+        } else if (name === 'act.farm.plant') {
+          const pos = (args.target as { pos: Vec3 }).pos;
+          calls.push(`plant:${pos.join(',')}`);
+          store.blocks.set(pos.join(','), { id: 'minecraft:wheat', props: { age: '0' } });
+        } else {
+          calls.push('collect');
+        }
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    flow.define(FARM_CYCLE);
+    const result = await flow.run('lib.std.farm_cycle', { handle: 'obj:crop:0,64,0:h:f' });
+    expect(result.controlStatus).toBe('completed');
+    expect(calls).toEqual(['harvest:0,65,0', 'collect', 'plant:0,64,0']);
+    expect(store.blocks.get('1,65,0')?.props?.age).toBe('2');
+  });
+
+  it('splits both input and fuel totals across furnaces without remainder loss', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:raw_iron', count: 5 },
+      { invSlot: 1, item: 'minecraft:coal', count: 3 },
+    ]);
+    (store as unknown as { inventoryCounts: () => Map<string, number> }).inventoryCounts = () => new Map([
+      ['minecraft:raw_iron', 5],
+      ['minecraft:coal', 3],
+    ]);
+    const loads: Array<{ pos: Vec3; input: number; fuel: number }> = [];
+    const invoker: FlowActionInvoker = {
+      names: ['act.work.smelt_load'],
+      has: (name) => name === 'act.work.smelt_load',
+      invoke: async (name, args) => {
+        const target = args.target as { pos: Vec3 };
+        const input = args.input as { count: number };
+        const fuel = args.fuel as { count: number };
+        loads.push({ pos: target.pos, input: input.count, fuel: fuel.count });
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    flow.define(SMELT_PIPELINE);
+    const result = await flow.run('lib.std.smelt_pipeline', {
+      furnaces: [[0, 64, 0], [2, 64, 0]],
+      input: 'minecraft:raw_iron',
+      fuel: 'minecraft:coal',
+    });
+    expect(result.controlStatus).toBe('completed');
+    expect(loads).toEqual([
+      { pos: [0, 64, 0], input: 3, fuel: 2 },
+      { pos: [2, 64, 0], input: 2, fuel: 1 },
+    ]);
+  });
+
+  it('attacks only after the cooldown threshold is observed', async () => {
+    const store = new FakeStore([]);
+    (store.self.value as unknown as { hp: number }).hp = 20;
+    (store.self.value as unknown as { attackCooldown: number }).attackCooldown = 0;
+    (store as unknown as { entities: Map<number, unknown> }).entities = new Map([[7, { id: 7, type: 'minecraft:zombie', hp: 20 }]]);
+    let attacked = 0;
+    const invoker: FlowActionInvoker = {
+      names: ['body.motion.walk', 'body.hand.attack'],
+      has: (name) => name === 'body.motion.walk' || name === 'body.hand.attack',
+      invoke: async (name) => {
+        if (name === 'body.motion.walk') (store.self.value as unknown as { attackCooldown: number }).attackCooldown = 0.95;
+        if (name === 'body.hand.attack') {
+          attacked += 1;
+          (store as unknown as { entities: Map<number, unknown> }).entities.set(7, { id: 7, type: 'minecraft:zombie', hp: 0 });
+        }
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    flow.define(COMBAT_MELEE);
+    const result = await flow.run('lib.std.combat_melee', { entityId: 7 });
+    expect(result.controlStatus).toBe('completed');
+    expect(attacked).toBe(1);
+  });
+
+
+  class FurnaceKernel extends FakeKernel {
+    constructor(private readonly furnaceStore: FakeStore) { super(furnaceStore); }
+    override async useBlock(): Promise<ActionResult> {
+      const inv = this.furnaceStore.inventory.value;
+      this.furnaceStore.window.value = {
+        windowId: 3, type: 'minecraft:furnace', carried: null,
+        slots: [
+          { menuSlot: 0, section: 'input', stack: null },
+          { menuSlot: 1, section: 'fuel', stack: null },
+          { menuSlot: 2, section: 'output', stack: null },
+          ...inv.map((stack) => ({ menuSlot: stack.invSlot, section: 'main' as const, invIndex: stack.invSlot, stack: { item: stack.item, count: stack.count } })),
+        ],
+      };
+      return actionOk('body.hand.use_block');
+    }
+    override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      const inv = this.furnaceStore.inventory.value;
+      const win = this.furnaceStore.window.value;
+      const player = win.slots.find((s) => s.menuSlot === menuSlot && s.invIndex !== undefined);
+      const slot = win.slots.find((s) => s.menuSlot === menuSlot);
+      const carried = win.carried;
+      const takeFromInv = (invSlot: number) => {
+        const index = inv.findIndex((s) => s.invSlot === invSlot);
+        if (index < 0) return null;
+        const [stack] = inv.splice(index, 1);
+        return { item: stack!.item, count: stack!.count };
+      };
+      if (mode === 'left' && player) {
+        if (carried) {
+          const existing = inv.find((s) => s.invSlot === player.invIndex);
+          if (existing) existing.count += carried.count;
+          else inv.push({ invSlot: player.invIndex!, ...carried });
+          win.carried = null;
+        } else {
+          const stack = takeFromInv(player.invIndex!);
+          if (stack) win.carried = stack;
+        }
+        return actionOk('body.window.click');
+      }
+      if (slot && mode === 'right' && carried) {
+        if (slot.stack && slot.stack.item === carried.item) slot.stack.count += 1;
+        else slot.stack = { item: carried.item, count: 1 };
+        carried.count -= 1;
+        if (carried.count <= 0) win.carried = null;
+        return actionOk('body.window.click');
+      }
+      if (slot && mode === 'left' && carried) {
+        slot.stack = { ...carried };
+        win.carried = null;
+        return actionOk('body.window.click');
+      }
+      return actionOk('body.window.click');
+    }
+  }
+
+  it('fills one furnace input from two 2-count stacks and confirms the count with an empty cursor', async () => {
+    const store = new FakeStore([
+      { invSlot: 9, item: 'minecraft:raw_iron', count: 2 },
+      { invSlot: 10, item: 'minecraft:raw_iron', count: 2 },
+      { invSlot: 11, item: 'minecraft:coal', count: 1 },
+    ]);
+    store.blocks.set('0,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
+    const kernel = new FurnaceKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 4 },
+      fuel: { item: 'minecraft:coal', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+    const input = store.window.value.slots.find((s) => s.menuSlot === 0)?.stack;
+    const fuel = store.window.value.slots.find((s) => s.menuSlot === 1)?.stack;
+    expect(input).toMatchObject({ item: 'minecraft:raw_iron', count: 4 });
+    expect(fuel).toMatchObject({ item: 'minecraft:coal', count: 1 });
+    expect(store.window.value.carried).toBeNull();
+  });
+
+
+  class EnchantKernel extends FakeKernel {
+    constructor(private readonly enchantStore: FakeStore) { super(enchantStore); }
+    override async useBlock(): Promise<ActionResult> {
+      const inv = this.enchantStore.inventory.value;
+      this.enchantStore.window.value = {
+        windowId: 4, type: 'minecraft:enchanting_table', carried: null,
+        enchant: { options: [{ cost: 1 }, { cost: 2 }, { cost: 3 }] },
+        slots: [
+          { menuSlot: 0, section: 'enchant_item', stack: null },
+          { menuSlot: 1, section: 'enchant_lapis', stack: null },
+          ...inv.map((stack) => ({ menuSlot: stack.invSlot, section: 'main' as const, invIndex: stack.invSlot, stack: { item: stack.item, count: stack.count } })),
+        ],
+      };
+      return actionOk('body.hand.use_block');
+    }
+    override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      const inv = this.enchantStore.inventory.value;
+      const win = this.enchantStore.window.value;
+      const player = win.slots.find((s) => s.menuSlot === menuSlot && s.invIndex !== undefined);
+      const slot = win.slots.find((s) => s.menuSlot === menuSlot);
+      const carried = win.carried;
+      if (mode === 'left' && player) {
+        if (carried) {
+          const existing = inv.find((s) => s.invSlot === player.invIndex);
+          if (existing) existing.count += carried.count;
+          else inv.push({ invSlot: player.invIndex!, ...carried });
+          win.carried = null;
+        } else {
+          const index = inv.findIndex((s) => s.invSlot === player.invIndex);
+          if (index >= 0) {
+            const [stack] = inv.splice(index, 1);
+            win.carried = { item: stack!.item, count: stack!.count };
+          }
+        }
+        return actionOk('body.window.click');
+      }
+      if (slot && mode === 'right' && carried) {
+        if (slot.stack && slot.stack.item === carried.item) slot.stack.count += 1;
+        else slot.stack = { item: carried.item, count: 1 };
+        carried.count -= 1;
+        if (carried.count <= 0) win.carried = null;
+        return actionOk('body.window.click');
+      }
+      if (slot && mode === 'left' && carried) {
+        slot.stack = { ...carried };
+        win.carried = null;
+        return actionOk('body.window.click');
+      }
+      return actionOk('body.window.click');
+    }
+    override async button(option: number): Promise<ActionResult> {
+      const win = this.enchantStore.window.value;
+      const lapis = win.slots.find((s) => s.section === 'enchant_lapis')?.stack;
+      const item = win.slots.find((s) => s.section === 'enchant_item')?.stack;
+      if (!lapis || lapis.count < option + 1) return actionFail('body.window.button', 'not enough lapis');
+      lapis.count -= option + 1;
+      if (lapis.count <= 0) lapis.count = 0;
+      if (!item) return actionFail('body.window.button', 'no item');
+      item.meta = { ...(item.meta ?? {}), enchants: { 'minecraft:sharpness': 1 } };
+      // The server applies the result on the next window update.
+      await new Promise((r) => setTimeout(r, 30));
+      return actionOk('body.window.button');
+    }
+  }
+
+  it('loads the selected option lapis and waits for the delayed enchantment metadata', async () => {
+    const store = new FakeStore([
+      { invSlot: 9, item: 'minecraft:diamond_sword', count: 1 },
+      { invSlot: 10, item: 'minecraft:lapis_lazuli', count: 3 },
+    ]);
+    store.blocks.set('0,64,0', { id: 'minecraft:enchanting_table' });
+    const kernel = new EnchantKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.enchant', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      item: 'minecraft:diamond_sword',
+      lapis: 'minecraft:lapis_lazuli',
+      option: 1,
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(store.window.value.slots.find((s) => s.section === 'enchant_lapis')?.stack?.count).toBe(0);
+  });
+
 });

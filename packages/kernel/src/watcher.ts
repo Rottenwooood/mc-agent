@@ -20,6 +20,8 @@ export interface WatchDescription extends WatchRegistration {
   createdAtTick: number;
   fired: boolean;
   lastValue?: true | false | undefined;
+  /** Per-branch levels for composite any_of watches. */
+  lastBranches?: Array<true | false | undefined>;
 }
 
 export interface AwaitResult {
@@ -63,12 +65,15 @@ export class WatcherManager {
   add(id: string, spec: WatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
     if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
     const record: WatchDescription = { id, spec, policy, once, createdAtTick: this.store.serverTick, fired: false };
-    // Arm predicate watchers at their current level: a `lit == false` predicate already
-    // false before ignition must not consume its one-shot before true->false. Timed
-    // watchers stay unarmed so an already-expired timer still fires immediately.
-    record.lastValue = spec.kind === 'timer' || spec.kind === 'at_tick' || spec.kind === 'any_of'
+    // Arm predicate and composite watchers at their current level: a furnace that is
+    // already dark before ignition must not consume its one-shot immediately. Timer and
+    // at_tick watchers stay unarmed so an already-expired timer still fires immediately.
+    record.lastValue = spec.kind === 'timer' || spec.kind === 'at_tick'
       ? undefined
       : this.evaluateSpec(spec, record, this.store.serverTick);
+    if (spec.kind === 'any_of') {
+      record.lastBranches = spec.branches.map((branch) => this.evaluateSpec(branch, record, this.store.serverTick));
+    }
     this.watches.set(id, record);
     this.evaluate();
     return record;
@@ -169,11 +174,24 @@ export class WatcherManager {
     for (const record of [...this.watches.values()]) {
       const value = this.evaluateSpec(record.spec, record, tick);
       if (record.once) {
-        if (record.fired || value !== true) {
-          if (value === false) record.lastValue = false;
-          continue;
+        if (record.fired) continue;
+        if (record.spec.kind === 'any_of') {
+          const levels = record.spec.branches.map((branch) => this.evaluateSpec(branch, record, tick));
+          const rising = levels.some((level, i) => {
+            if (level !== true) return false;
+            const branch = record.spec.kind === 'any_of' ? record.spec.branches[i] : undefined;
+            const timed = branch?.kind === 'timer' || branch?.kind === 'at_tick';
+            return timed ? record.lastBranches?.[i] !== true : record.lastBranches?.[i] === false;
+          });
+          record.lastBranches = levels;
+          if (!rising) continue;
+        } else {
+          if (value !== true) {
+            if (value === false) record.lastValue = false;
+            continue;
+          }
+          if (record.lastValue === true) continue;
         }
-        if (record.lastValue === true) continue;
         record.fired = true;
         this.fire(record, tick);
         this.watches.delete(record.id);

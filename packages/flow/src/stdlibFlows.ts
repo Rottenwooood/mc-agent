@@ -102,8 +102,15 @@ export const FARM_CYCLE: FlowProgram = {
     body: [{
       op: 'branch',
       cond: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { object: { id: 'minecraft:wheat', props: { object: { age: '7' } } } } } },
-      then: [{ op: 'call', action: 'act.farm.harvest', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } } }, report: 'compact' }],
-      else: [{ op: 'call', action: 'act.farm.plant', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } }, seed: { var: 'seed' } }, report: 'compact' }],
+      then: [
+        { op: 'let', name: 'soilPos', value: { op: 'vec_sub', args: [{ var: 'cell.pos' }, { array: [0, 1, 0] }] } },
+        { op: 'call', action: 'act.farm.harvest', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } } }, report: 'compact' },
+        { op: 'call', action: 'act.inv.collect', args: { radius: 4, maxPickups: 8 }, report: 'compact' },
+        { op: 'call', action: 'act.farm.plant', args: { target: { object: { kind: 'cell', pos: { var: 'soilPos' } } }, seed: { var: 'seed' } }, report: 'compact' },
+      ],
+      // Immature crops are deliberately skipped: planting over them would replace a
+      // growing crop and then report a state-changing action for a no-op.
+      else: [],
     }],
   }],
 };
@@ -114,7 +121,11 @@ export const WOOD_STRIP: FlowProgram = {
   steps: [
     { op: 'call', action: 'act.inv.equip', args: { item: { object: { kind: 'any_of', ids: { array: ['minecraft:iron_axe', 'minecraft:diamond_axe', 'minecraft:stone_axe', 'minecraft:wooden_axe'] } } } }, report: 'compact' },
     { op: 'for_each', source: { query: { kind: 'object_cells', handle: { var: 'handle' } } }, as: 'cell', onItemFail: 'continue',
-      body: [{ op: 'call', action: 'body.hand.use_block', args: { pos: { var: 'cell.pos' } }, report: 'compact' }] },
+      body: [
+        { op: 'call', action: 'body.hand.use_block', args: { pos: { var: 'cell.pos' } }, report: 'compact' },
+        { op: 'let', name: 'afterStrip', value: { query: { kind: 'block', pos: { var: 'cell.pos' } } } },
+        { op: 'assert', predicate: { op: 'contains', args: [{ var: 'afterStrip.id' }, 'stripped_'] }, message: 'log was not stripped', onFail: 'abort' },
+      ] },
   ],
 };
 
@@ -125,13 +136,28 @@ export const SMELT_PIPELINE: FlowProgram = {
     input: { kind: 'string', required: true },
     fuel: { kind: 'string', required: true },
   },
-  steps: [{
-    op: 'for_each', source: { var: 'furnaces' }, as: 'furnace', body: [{
-      op: 'call', action: 'act.work.smelt_load',
-      args: { target: { object: { kind: 'cell', pos: { var: 'furnace' } } }, input: { object: { item: { var: 'input' }, count: 1 } }, fuel: { object: { item: { var: 'fuel' }, count: 1 } } },
-      report: 'compact',
-    }],
-  }],
+  steps: [
+    { op: 'let', name: 'n', value: { op: 'len', args: [{ var: 'furnaces' }] } },
+    { op: 'assert', predicate: { op: '>', args: [{ var: 'n' }, 0] }, message: 'at least one furnace is required' },
+    { op: 'let', name: 'inputTotal', value: { query: { kind: 'inv_count', item: { var: 'input' } } } },
+    { op: 'let', name: 'fuelTotal', value: { query: { kind: 'inv_count', item: { var: 'fuel' } } } },
+    { op: 'let', name: 'inputBase', value: { op: 'floor', args: [{ op: '/', args: [{ var: 'inputTotal' }, { var: 'n' }] }] } },
+    { op: 'let', name: 'inputRem', value: { op: '%', args: [{ var: 'inputTotal' }, { var: 'n' }] } },
+    { op: 'let', name: 'fuelBase', value: { op: 'floor', args: [{ op: '/', args: [{ var: 'fuelTotal' }, { var: 'n' }] }] } },
+    { op: 'let', name: 'fuelRem', value: { op: '%', args: [{ var: 'fuelTotal' }, { var: 'n' }] } },
+    { op: 'for_each', source: { var: 'furnaces' }, as: 'furnace', indexAs: 'idx', body: [
+      // base + 1 for the first `remainder` furnaces, else base.
+      { op: 'let', name: 'inputCount', value: { op: '+', args: [{ var: 'inputBase' }, { op: 'min', args: [1, { op: 'max', args: [0, { op: '-', args: [{ var: 'inputRem' }, { var: 'idx' }] }] }] }] } },
+      { op: 'let', name: 'fuelCount', value: { op: '+', args: [{ var: 'fuelBase' }, { op: 'min', args: [1, { op: 'max', args: [0, { op: '-', args: [{ var: 'fuelRem' }, { var: 'idx' }] }] }] }] } },
+      { op: 'branch', cond: { op: '>', args: [{ var: 'inputCount' }, 0] }, then: [
+        { op: 'call', action: 'act.work.smelt_load', args: {
+          target: { object: { kind: 'cell', pos: { var: 'furnace' } } },
+          input: { object: { item: { var: 'input' }, count: { var: 'inputCount' } } },
+          fuel: { object: { item: { var: 'fuel' }, count: { var: 'fuelCount' } } },
+        }, report: 'compact' },
+      ], else: [] },
+    ] },
+  ],
 };
 
 export const PARKOUR_JUMP: FlowProgram = {
@@ -155,6 +181,7 @@ export const COMBAT_MELEE: FlowProgram = {
       op: 'loop', maxIters: 40, until: { op: '==', args: [{ query: { kind: 'entity_alive', entityId: { var: 'entityId' } } }, false] },
       body: [
         { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'entity', id: { var: 'entityId' } } }, range: 2.8 } },
+        { op: 'assert', predicate: { op: '>=', args: [{ query: { kind: 'self', field: 'attack_cooldown' } }, 0.92] }, message: 'attack cooldown is not ready', retries: 10, onFail: 'abort' },
         { op: 'call', action: 'body.hand.attack', args: { entityId: { var: 'entityId' } } },
       ],
     }],

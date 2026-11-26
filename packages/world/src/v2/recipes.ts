@@ -29,7 +29,11 @@ export function planRecipe(
   count = 1,
 ): RecipePlan | null {
   const wanted = normalizeId(item);
-  const candidates = response.recipes.filter((r) => normalizeId(r.result.item) === wanted);
+  // act.work.craft plans grid recipes only. A result item may also have a smelting
+  // recipe whose single ingredient would otherwise be mistaken for a crafting layout.
+  const candidates = response.recipes.filter((r) =>
+    normalizeId(r.result.item) === wanted
+    && (r.kind === 'crafting_shaped' || r.kind === 'crafting_shapeless'));
   if (candidates.length === 0) return null;
   const available = inventoryCounts(inventory);
   const scored = candidates.map((recipe) => {
