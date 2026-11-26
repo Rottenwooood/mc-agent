@@ -1189,11 +1189,31 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect(result.reason).toBe('precondition_failed');
   });
 
+  it('filters by required tier before preferring remaining durability', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 1560, maxDamage: 1561 } },
+      { invSlot: 1, item: 'minecraft:stone_pickaxe', count: 1, meta: { damage: 0, maxDamage: 131 } },
+    ]);
+    store.tags.value.blocks = {
+      'minecraft:mineable/pickaxe': ['minecraft:diamond_ore'],
+      'minecraft:needs_iron_tool': ['minecraft:diamond_ore'],
+    };
+    store.blocks.set('0,64,0', { id: 'minecraft:diamond_ore' });
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.selected).toEqual([0]);
+  });
+
   class RecipeKernel extends FakeKernel {
     query: { item: string; opts?: { includeSmelting?: boolean; byIngredient?: boolean } } | undefined;
     override async recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<ActionResult> {
       this.query = { item, ...(opts ? { opts } : {}) };
-      return actionOk('obs.recipes', { recipes: [{ kind: 'blasting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 37 }], fuelTicks: {} });
+      return actionOk('obs.recipes', { recipes: [
+        { kind: 'smelting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 200 },
+        { kind: 'blasting', result: { item: 'minecraft:iron_ingot', count: 1 }, requiresTable: false, ingredients: [], cookingTicks: 37 },
+      ], fuelTicks: {} });
     }
     constructor(private readonly recipeStore: FakeStore) { super(recipeStore); }
   }

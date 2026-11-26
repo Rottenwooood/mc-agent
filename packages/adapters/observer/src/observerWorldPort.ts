@@ -16,6 +16,7 @@ import type {
   MaybeFact,
   RaycastResult,
   RecipesResponse,
+  RecipeQuery,
   SnapshotRequest,
   StreamFrame,
   TagTable,
@@ -283,7 +284,7 @@ export class ObserverWorldPort implements WorldPort {
     }
   }
 
-  async recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<MaybeFact<RecipesResponse>> {
+  async recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>> {
     try {
       const w = await this.post<WireRecipes>('/recipes', {
         item,

@@ -121,7 +121,7 @@ mc-agent/
 | `/events` | `GET` | 游标拉取 `?epoch=E&seq=S&max=N`（断线补齐用）；每条事件带 `dimension` |
 | `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：`self_tick` 每 tick（20Hz）推送，`block_changed` / `entity_delta` / `inventory_changed` / `window_changed` 有变更即推；变更帧带 `dimension` 与 `(epoch, seq)`（`inventory_changed` / `window_changed` 不含 `dimension`）。独立写线程 + 每连接有界队列，慢连接丢帧并置 `reset_required`，不得占用 `HttpApi` 的请求线程池；支撑 TS 侧实时 `SurfaceShell` 与 `≤150ms`（3 tick）Guard 抢占 |
 | `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；方块命中后把射线终点截到 `BlockHitResult`，再调 `ProjectileUtil.getEntityHitResult(player, from, clippedTo, aabb, filter, distSqr)` 取视线内最近实体（`level.clip` 本身只返回方块）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
-| `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表 |
+| `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean, by_ingredient?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表 |
 
 ---
 
@@ -547,6 +547,11 @@ export interface RecipesResponse {
   fuelTicks: Record<string, number>;
 }
 
+export interface RecipeQuery {
+  includeSmelting?: boolean;
+  byIngredient?: boolean;
+}
+
 export type StreamFrame =
   | { kind: 'self_tick'; tick: number; dimension: string; self: SelfState }
   | { kind: 'block_changed'; seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor: string }
@@ -571,7 +576,7 @@ export interface WorldPort {
   /** 20Hz self_tick + 即时变更帧；实现按 (epoch, seq) 断线重连补帧 */
   stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame>;
   raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>>;
-  recipes(item: string, opts?: { includeSmelting?: boolean }): Promise<MaybeFact<RecipesResponse>>;
+  recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>>;
 }
 
 // ---- B2/B3/B4/B5/B6/B9 值类型 ----

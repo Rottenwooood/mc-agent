@@ -19,6 +19,7 @@ import type {
   Vec3,
   WatchSpec,
   WindowState,
+  RecipeQuery,
 } from '@mc-agent/schema';
 import { invSlotToMenuSlot, isUnknown, normalizeId, receiptCodeToReason } from '@mc-agent/schema';
 import { planRecipe, type ObservationProjector, type StateCheckpoint, type StateDiffEngine, type WorldStore, type WorldDiff } from '@mc-agent/world/v2';
@@ -125,7 +126,7 @@ export class L1Kernel {
     return this.read('obs.raycast', f);
   }
 
-  async recipes(item: string, opts: { includeSmelting?: boolean; byIngredient?: boolean } = {}): Promise<ActionResult> {
+  async recipes(item: string, opts: RecipeQuery = {}): Promise<ActionResult> {
     const f = await this.deps.store.recipes(item, opts);
     if (isUnknown(f)) return this.read('obs.recipes', f);
     const inventory = this.deps.store.inventory?.value ?? [];

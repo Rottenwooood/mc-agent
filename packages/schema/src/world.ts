@@ -70,6 +70,12 @@ export interface RecipesResponse {
   fuelTicks: Record<string, number>;
 }
 
+export interface RecipeQuery {
+  includeSmelting?: boolean;
+  /** Match cooking recipes by input item instead of result; public obs.recipes keeps result semantics. */
+  byIngredient?: boolean;
+}
+
 export type StreamFrame =
   | { kind: 'self_tick'; tick: number; dimension: string; self: SelfState }
   | { kind: 'block_changed'; seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor: string }
@@ -106,5 +112,5 @@ export interface WorldPort {
   /** 20Hz self_tick plus immediate change frames; the implementation reconnects by (epoch, seq). */
   stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame>;
   raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>>;
-  recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<MaybeFact<RecipesResponse>>;
+  recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>>;
 }

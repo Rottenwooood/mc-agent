@@ -607,11 +607,14 @@ export async function equip(
   let candidates = inv.filter((s) => matchItem(s, args.item, ctx));
   if (args.bestForBlock) {
     const hint = toolKindForBlock(ctx, args.bestForBlock);
-    const matched = hint ? [`minecraft:${hint}`] : [];
+    const suffix = hint ? `_${hint}` : undefined;
+    const remaining = (stack: InvItemStack): number =>
+      stack.meta?.maxDamage !== undefined ? stack.meta.maxDamage - (stack.meta.damage ?? 0) : Number.MAX_SAFE_INTEGER;
     candidates = [...candidates].sort((a, b) => {
-      const hintDelta = Number(matched.some((m) => normalizeId(b.item).includes(m.split(':')[1]!)))
-        - Number(matched.some((m) => normalizeId(a.item).includes(m.split(':')[1]!)));
-      return hintDelta || toolRank(b.item) - toolRank(a.item);
+      const hintDelta = suffix
+        ? Number(normalizeId(b.item).endsWith(suffix)) - Number(normalizeId(a.item).endsWith(suffix))
+        : 0;
+      return hintDelta || remaining(b) - remaining(a) || toolRank(b.item) - toolRank(a.item);
     });
   }
   const undamaged = candidates.filter((s) => !(s.meta?.damage !== undefined && s.meta.maxDamage !== undefined && s.meta.damage >= s.meta.maxDamage - 1));
@@ -784,15 +787,22 @@ export async function mineBlock(
     const requiredTier = requiredToolTier(ctx, before.value.id);
     if (kind || requiredTier !== undefined) {
       const toolIds = kind ? TOOL_IDS[kind] : TOOL_IDS.pickaxe;
-      const equipped = await equip(ctx, { item: { kind: 'any_of', ids: toolIds }, dest: 'hand', bestForBlock: before.value.id });
-      if (!succeeded(equipped)) {
+      const eligible = requiredTier === undefined ? toolIds : toolIds.filter((id) => toolRank(id) >= requiredTier);
+      const available = eligible.filter((id) => inventory(ctx).some((stack) => normalizeId(stack.item) === normalizeId(id)));
+      if (available.length === 0) {
         // Axe/shovel/hoe targets remain hand-breakable; pickaxe-class and needs_* blocks
-        // cannot produce their drop without the required tool tier.
-        if (kind === 'pickaxe' || requiredTier !== undefined) return equipped;
-      } else if (requiredTier !== undefined) {
-        const equippedTool = (equipped.data as { equipped?: string } | undefined)?.equipped;
-        if (!equippedTool || toolRank(equippedTool) < requiredTier) {
-          return fail(tool, hud, 'precondition_failed', `requires tool tier >= ${requiredTier} for ${normalizeId(before.value.id)}`);
+        // cannot produce their drop without a suitable tool.
+        if (kind === 'pickaxe' || requiredTier !== undefined) {
+          return fail(tool, hud, 'precondition_failed', `no suitable tool for ${normalizeId(before.value.id)}`);
+        }
+      } else {
+        const equipped = await equip(ctx, { item: { kind: 'any_of', ids: available }, dest: 'hand', bestForBlock: before.value.id });
+        if (!succeeded(equipped)) return equipped;
+        if (requiredTier !== undefined) {
+          const equippedTool = (equipped.data as { equipped?: string } | undefined)?.equipped;
+          if (!equippedTool || toolRank(equippedTool) < requiredTier) {
+            return fail(tool, hud, 'precondition_failed', `requires tool tier >= ${requiredTier} for ${normalizeId(before.value.id)}`);
+          }
         }
       }
     }

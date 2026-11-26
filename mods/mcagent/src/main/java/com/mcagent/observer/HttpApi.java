@@ -588,14 +588,14 @@ public final class HttpApi {
         }
         for (Recipe<?> recipe : manager.getRecipes()) {
             ItemStack result = recipe.getResultItem(s.registryAccess());
-            boolean resultMatches = !result.isEmpty() && normalize(itemId(result)).equals(wanted);
             if (byIngredient) {
-                boolean ingredientMatches = probe != null && recipe instanceof AbstractCookingRecipe cooking
-                        && ingredientMatches(cooking, probe);
-                if (!resultMatches && !ingredientMatches) continue;
-            } else if (!resultMatches) {
+                if (!includeSmelting || probe == null || !(recipe instanceof AbstractCookingRecipe cooking)) continue;
+                if (!ingredientMatches(cooking, probe)) continue;
+                JsonObject cooked = cookingJson(cooking, result);
+                if (cooked != null) recipes.add(cooked);
                 continue;
             }
+            if (result.isEmpty() || !normalize(itemId(result)).equals(wanted)) continue;
             if (recipe instanceof ShapedRecipe shaped) {
                 recipes.add(shapedJson(shaped, result));
             } else if (recipe instanceof ShapelessRecipe shapeless) {
