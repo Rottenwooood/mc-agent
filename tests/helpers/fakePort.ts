@@ -60,6 +60,7 @@ export class FakeWorldPort implements WorldPort {
 
   readonly snapshotRequests: SnapshotRequest[] = [];
   readonly streamCalls: Array<EventCursor | undefined> = [];
+  readonly raycastRequests: Array<{ targetPos?: readonly number[]; face?: string; maxDistance?: number }> = [];
   tagCalls = 0;
   readonly frames = new FrameSource();
 
@@ -86,7 +87,8 @@ export class FakeWorldPort implements WorldPort {
     return this.frames.iterate(signal);
   }
 
-  async raycast(): Promise<MaybeFact<RaycastResult>> {
+  async raycast(opts?: { targetPos?: readonly number[]; face?: string; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
+    this.raycastRequests.push(opts ?? {});
     return this.raycastResult;
   }
 

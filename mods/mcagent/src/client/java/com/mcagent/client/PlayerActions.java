@@ -143,6 +143,14 @@ private int findInventorySlot(Item item) {
         return new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt());
     }
 
+    private static Vec3 readVec3(JsonObject args, String key) {
+        JsonArray a = args.getAsJsonArray(key);
+        if (a == null || a.size() < 3) {
+            return null;
+        }
+        return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
+    }
+
     private static BlockPos readPos(JsonObject args, String key) {
         JsonArray a = args.getAsJsonArray(key);
         if (a == null || a.size() < 3) {
@@ -397,8 +405,13 @@ public ControlTask steerTask(JsonObject args) {
             p.setXRot(target.get("pitch").getAsFloat());
             return Wire.accepted("aimed");
         }
-        BlockPos pos = readPos(target);
-        Aim.look(p, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        // L1 resolves a Target to its cell center before dispatch. An explicit float Vec3
+        // must stay exact; constructing a BlockPos here would round it.
+        Vec3 pos = readVec3(target, "pos");
+        if (pos == null) {
+            return Wire.rejected("aim target has no pos");
+        }
+        Aim.look(p, pos.x, pos.y, pos.z);
         return Wire.accepted("aimed");
     }
 

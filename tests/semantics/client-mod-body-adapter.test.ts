@@ -83,6 +83,15 @@ describe('ClientModBodyAdapter', () => {
   });
 
 
+  it('forwards floating and angle aim inputs without local conversion', async () => {
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    await body.motion.aim({ pos: [1.25, 64.75, 2.5] });
+    await body.motion.aim({ yaw: 1.25, pitch: -0.4 });
+    expect(frames[0]!.args).toEqual({ target: { pos: [1.25, 64.75, 2.5] } });
+    expect(frames[1]!.args).toEqual({ target: { yaw: 1.25, pitch: -0.4 } });
+    await body.close();
+  });
+
   it('waits for the Java stop ack before claiming stop, and settles the old call once', async () => {
     stopAckDelay = 150;
     const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });

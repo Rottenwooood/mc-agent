@@ -149,13 +149,16 @@ export class L1Kernel {
 
   // ---- motion ----
 
-  async aim(target: { yaw: number; pitch: number } | { pos: Vec3 } | Target): Promise<ActionResult> {
+  async aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult> {
     return this.bodyAction('body.motion.aim', 3, 'aim', true, null, async (signal) => {
+      if (isVec3Value(target)) return this.deps.body.motion.aim({ pos: target });
       if ('yaw' in target) return this.deps.body.motion.aim({ yaw: target.yaw, pitch: target.pitch });
-      if ('pos' in target) return this.deps.body.motion.aim({ pos: target.pos });
+      if (!('kind' in target) && 'pos' in target) return this.deps.body.motion.aim({ pos: target.pos });
       const pos = resolveTarget(this.deps.store, target);
       if (!pos) return { accepted: false, code: 'error', detail: 'target not resolved' } as Receipt;
-      return this.deps.body.motion.aim({ pos });
+      // A Target resolves to an integer cell; both drivers receive that cell's center.
+      // A bare Vec3 or explicit { pos: Vec3 } keeps its float coordinates unchanged.
+      return this.deps.body.motion.aim({ pos: [pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5] });
     });
   }
 
@@ -196,11 +199,25 @@ export class L1Kernel {
   }
 
   async mine(pos: Vec3, face?: Face): Promise<ActionResult> {
-    const ray = await this.deps.store.raycast({ targetPos: pos, maxDistance: this.cfg.mineReach });
+    const ray = await this.deps.store.raycast({
+      targetPos: pos,
+      ...(face ? { face } : {}),
+      maxDistance: this.cfg.mineReach,
+    });
     if (isUnknown(ray)) return this.fail('body.hand.mine', 'insufficient_evidence', ray.reason);
     if (!ray.value.block) return this.fail('body.hand.mine', 'out_of_reach', 'target not in raycast');
     if (ray.value.block.pos[0] !== pos[0] || ray.value.block.pos[1] !== pos[1] || ray.value.block.pos[2] !== pos[2]) {
       return this.fail('body.hand.mine', 'blocked_by_obstacle', 'raycast hit another block', [
+        { claim: 'raycast_block', source: 'authoritative', value: ray.value.block },
+      ]);
+    }
+    if (ray.value.clearToTarget === false) {
+      return this.fail('body.hand.mine', 'blocked_by_obstacle', 'authoritative raycast is not clear to target', [
+        { claim: 'raycast_clear', source: 'authoritative', value: false },
+      ]);
+    }
+    if (face && ray.value.block.face !== face) {
+      return this.fail('body.hand.mine', 'blocked_by_obstacle', `raycast face ${ray.value.block.face} is not ${face}`, [
         { claim: 'raycast_block', source: 'authoritative', value: ray.value.block },
       ]);
     }
@@ -758,6 +775,10 @@ function emptyPlayerSlot(win: WindowState): number | undefined {
     if (slot.section === 'main' || slot.section === 'hotbar') return slot.menuSlot;
   }
   return undefined;
+}
+
+function isVec3Value(value: unknown): value is Vec3 {
+  return Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number' && Number.isFinite(n));
 }
 
 function sameCell(a: Vec3, b: Vec3): boolean {

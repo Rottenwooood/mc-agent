@@ -41,6 +41,15 @@ const target = {
   description: 'Target: {kind:"cell",pos:[x,y,z]}, {kind:"block",match:{kind:"block",id:"minecraft:..."},radius?:n}, or {kind:"object",handle:"obj:..."}',
   additionalProperties: true,
 };
+const aimTarget = {
+  description: 'A yaw/pitch pair, an explicit float Vec3, or a Target resolved to its cell center.',
+  oneOf: [
+    vec3,
+    { type: 'object', properties: { yaw: { type: 'number' }, pitch: { type: 'number' } }, required: ['yaw', 'pitch'], additionalProperties: false },
+    { type: 'object', properties: { pos: vec3 }, required: ['pos'], additionalProperties: false },
+    { ...target, required: ['kind'] },
+  ],
+};
 const report = { enum: ['detail', 'compact'], default: 'detail' };
 
 function flowSchema(program: FlowProgram | undefined): Record<string, unknown> {
@@ -174,7 +183,7 @@ export class ResidentRuntime {
       this.actionTool('obs.recipes', 'Read recipes and a crafting plan for one item.', object({ item: { type: 'string' }, includeSmelting: { type: 'boolean' } }, ['item'])),
       this.actionTool('obs.memory', 'Query discovered resources, structures and waypoints.', object({ query: { type: 'string' }, kind: { enum: ['resource', 'structure', 'waypoint', 'terrain'] }, radius: { type: 'number' }, includeStale: { type: 'boolean' } })),
 
-      this.actionTool('body.motion.aim', 'Aim at yaw/pitch or a world position.', object({ target: { type: 'object', additionalProperties: true } }, ['target'])),
+      this.actionTool('body.motion.aim', 'Aim at yaw/pitch, a float Vec3, or a Target.', object({ target: aimTarget }, ['target'])),
       this.actionTool('body.motion.steer', 'Apply movement controls for bounded ticks.', object({ controls: { type: 'object', additionalProperties: true }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true } }, ['controls'])),
       this.actionTool('body.motion.walk', 'Walk to a target without digging or placing.', object({ target, range: { type: 'number', default: 1 } }, ['target'])),
       this.actionTool('body.motion.track', 'Track an entity for bounded ticks.', object({ entityId: { type: 'integer' }, ticks: { type: 'integer', default: 100 }, until: { type: 'object', additionalProperties: true } }, ['entityId'])),

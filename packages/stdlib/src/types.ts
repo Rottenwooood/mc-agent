@@ -25,7 +25,7 @@ export interface StdlibKernel {
   raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
   recipes(item: string, opts?: RecipeQuery): Promise<ActionResult>;
   walk(target: Target, range?: number): Promise<ActionResult>;
-  aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<ActionResult>;
+  aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult>;
   mine(pos: Vec3, face?: Face): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;

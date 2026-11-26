@@ -18,6 +18,7 @@ const ok: Receipt = { accepted: true, code: 'ok' };
 export class FakeBodyPort implements BodyPort {
   readonly calls: string[] = [];
   readonly steerControls: ControlFlags[] = [];
+  readonly mineFaces: Face[] = [];
   stopCalls = 0;
   stopGate: Promise<void> | null = null;
   stopError: Error | null = null;
@@ -61,7 +62,10 @@ export class FakeBodyPort implements BodyPort {
 
   readonly hand: BodyPort['hand'] = {
     select: async (slot: number) => this.done(undefined, 'select'),
-    mine: async (pos: Vec3, face: Face, opts?: AbortOpts) => this.done(opts, 'mine'),
+    mine: async (pos: Vec3, face: Face, opts?: AbortOpts) => {
+      this.mineFaces.push(face);
+      return this.done(opts, 'mine');
+    },
     useBlock: async (pos: Vec3, face: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }) => this.done(undefined, 'useBlock'),
     useEntity: async (entityId: number, opts?: { hand?: Hand; sneak?: boolean }) => this.done(undefined, 'useEntity'),
     attack: async (entityId: number) => this.done(undefined, 'attack'),

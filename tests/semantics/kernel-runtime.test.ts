@@ -334,6 +334,40 @@ describe('L1Kernel', () => {
   });
 
 
+  it('binds the requested mining face to the authoritative raycast and driver', async () => {
+    const world = await boot();
+    const kernel = l1(world);
+    const hit = (face: 'north' | 'east' | 'up', clearToTarget = true) => ({
+      value: { block: { pos: [0, 64, 0] as [number, number, number], face, block: { id: 'minecraft:stone' }, dist: 2 }, clearToTarget },
+      source: 'authoritative' as const,
+      observedTick: 100,
+      coverage: { loaded: true, truncated: false },
+    });
+    world.port.raycastResult = hit('east');
+    await kernel.mine([0, 64, 0], 'east');
+    expect(world.port.raycastRequests.at(-1)).toMatchObject({ targetPos: [0, 64, 0], face: 'east', maxDistance: 4.5 });
+    expect(world.body.mineFaces.at(-1)).toBe('east');
+
+    const before = world.body.mineFaces.length;
+    world.port.raycastResult = hit('east', false);
+    const blocked = await kernel.mine([0, 64, 0], 'east');
+    expect(blocked.reason).toBe('blocked_by_obstacle');
+    expect(world.body.mineFaces).toHaveLength(before);
+
+    world.port.raycastResult = hit('north');
+    const wrongFace = await kernel.mine([0, 64, 0], 'east');
+    expect(wrongFace.reason).toBe('blocked_by_obstacle');
+    expect(world.body.mineFaces).toHaveLength(before);
+
+    world.port.raycastResult = hit('north');
+    await kernel.mine([0, 64, 0]);
+    expect(world.port.raycastRequests.at(-1)).toMatchObject({ targetPos: [0, 64, 0] });
+    expect(world.port.raycastRequests.at(-1)?.face).toBeUndefined();
+    expect(world.body.mineFaces.at(-1)).toBe('north');
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('does not claim an external or unattributed target change as its own mine effect', async () => {
     const world = await boot();
     const kernel = l1(world);

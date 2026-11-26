@@ -57,6 +57,7 @@ const worldPort = {
   async recipes() { return fact({ item: 'minecraft:stone', recipes: [] }); },
 };
 const receipt = { accepted: true, code: 'ok' };
+const aimCalls = [];
 const resetHand = async () => {
   self.mainHand = null;
   syncSelf();
@@ -64,7 +65,7 @@ const resetHand = async () => {
 };
 const bodyPort = {
   motion: {
-    aim: async () => receipt,
+    aim: async (target) => { aimCalls.push(target); return receipt; },
     steer: async () => receipt,
     walk: async (pos) => {
       if (Array.isArray(pos) && pos[0] === 1) {
@@ -115,6 +116,36 @@ if (mineSchema?.properties?.pos?.minItems !== 3 || mineSchema?.properties?.targe
 const useBlockSchema = runtime.registry.get('body.hand.use_block')?.inputSchema;
 if (useBlockSchema?.properties?.pos?.minItems !== 3 || useBlockSchema?.properties?.target) throw new Error('body.hand.use_block does not expose pos:Vec3');
 if (useBlockSchema?.properties?.hitUv?.minItems !== 2 || useBlockSchema?.properties?.hitUv?.maxItems !== 2) throw new Error('hitUv is not 2D');
+const aimSchema = runtime.registry.get('body.motion.aim')?.inputSchema;
+if (!Array.isArray(aimSchema?.properties?.target?.oneOf) || aimSchema.properties.target.oneOf.length < 3) throw new Error('body.motion.aim does not expose three target forms');
+aimCalls.length = 0;
+const aimCell = await runtime.call('body.motion.aim', { target: { kind: 'cell', pos: [1.2, 64.2, 2.8] } });
+if (aimCell.effectStatus !== 'pass' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ pos: [1.5, 64.5, 2.5] })) {
+  throw new Error(`MCP cell aim did not use cell center ${JSON.stringify(aimCalls)}`);
+}
+aimCalls.length = 0;
+const aimFloat = await runtime.call('body.motion.aim', { target: { pos: [1.25, 64.75, 2.5] } });
+if (aimFloat.effectStatus !== 'pass' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ pos: [1.25, 64.75, 2.5] })) {
+  throw new Error(`MCP explicit float aim was rounded ${JSON.stringify(aimCalls)}`);
+}
+aimCalls.length = 0;
+const aimVec = await runtime.call('body.motion.aim', { target: [1.25, 64.75, 2.5] });
+if (aimVec.effectStatus !== 'pass' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ pos: [1.25, 64.75, 2.5] })) {
+  throw new Error(`MCP bare Vec3 aim was rounded ${JSON.stringify(aimCalls)}`);
+}
+aimCalls.length = 0;
+const aimAngles = await runtime.call('body.motion.aim', { target: { yaw: 1.25, pitch: -0.4 } });
+if (aimAngles.effectStatus !== 'pass' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ yaw: 1.25, pitch: -0.4 })) {
+  throw new Error(`MCP yaw/pitch aim changed units ${JSON.stringify(aimCalls)}`);
+}
+aimCalls.length = 0;
+const aimFlow = await runtime.call('flow.run', {
+  program: { name: 'lib.agent.aim-smoke', steps: [{ op: 'call', action: 'body.motion.aim', args: { target: { kind: 'cell', pos: [2.2, 63.3, 4.7] } } }] },
+});
+if (aimFlow.controlStatus !== 'completed' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ pos: [2.5, 63.5, 4.5] })) {
+  throw new Error(`Flow aim did not use cell center ${JSON.stringify(aimCalls)}`);
+}
+
 await resetHand();
 const flow = await runtime.call('flow.run', {
   program: {

@@ -24,6 +24,7 @@ const V = (p: Vec3): any => new (vec3 as any)(p[0], p[1], p[2]);
 const FACE_VEC: Record<Face, Vec3> = {
   north: [0, 0, -1], south: [0, 0, 1], east: [1, 0, 0], west: [-1, 0, 0], up: [0, 1, 0], down: [0, -1, 0],
 };
+const FACE_NUM: Record<Face, number> = { down: 0, up: 1, north: 2, south: 3, west: 4, east: 5 };
 const MODE: Record<ClickMode, { button: number; mode: number }> = {
   left: { button: 0, mode: 0 },
   right: { button: 1, mode: 0 },
@@ -175,6 +176,12 @@ export class MineflayerBodyAdapter implements BodyPort {
             blocker: hit ? { pos: [hit.position.x, hit.position.y, hit.position.z], block: hit.name } : { pos: [target.x, target.y, target.z], block: 'no_hit' },
           };
         }
+        if (hit.face !== FACE_NUM[face]) {
+          return {
+            faceCenter,
+            blocker: { pos: [target.x, target.y, target.z], block: `wrong_face:${String(hit.face)}` },
+          };
+        }
         return { faceCenter };
       };
       let los = checkLos();
@@ -192,7 +199,7 @@ export class MineflayerBodyAdapter implements BodyPort {
         if (los.blocker) {
           return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'LOS changed before dig', blocker: los.blocker };
         }
-        await raceAbort(bot.dig(block), op.signal, () => {
+        await raceAbort(bot.dig(block, true, V(direction)), op.signal, () => {
           try { bot.stopDigging(); } catch { /* ignore */ }
         });
         return op.signal.aborted ? cancelled() : ok();
@@ -213,11 +220,12 @@ export class MineflayerBodyAdapter implements BodyPort {
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
         await bot.lookAt(block.position.offset(center.x, center.y, center.z), true);
+        const cursor = blockCursor(face, uv);
         if (opts?.hand === 'off') {
-          const sent = sendUseBlock(bot, block, face, uv);
+          const sent = sendUseBlock(bot, block, face, cursor);
           if (!sent) return no('error', 'offhand block interaction unsupported by this version');
         } else {
-          await bot.activateBlock(block, V(direction), new (vec3 as any)(uv[0], uv[1], 0.5));
+          await bot.activateBlock(block, V(direction), V(cursor));
         }
         await sleep(50);
         return ok();
@@ -437,10 +445,11 @@ export class MineflayerBodyAdapter implements BodyPort {
   private begin(external?: AbortSignal): { signal: AbortSignal; end: () => void } {
     const internal = new AbortController();
     this.active.add(internal);
-    const signal = anySignal(external, internal.signal);
+    const linked = anySignal(external, internal.signal);
     return {
-      signal,
+      signal: linked.signal,
       end: () => {
+        linked.dispose();
         this.active.delete(internal);
       },
     };
@@ -456,31 +465,53 @@ export class MineflayerBodyAdapter implements BodyPort {
   }
 }
 
-function anySignal(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
-  if (!a) return b;
+function anySignal(a: AbortSignal | undefined, b: AbortSignal): { signal: AbortSignal; dispose: () => void } {
+  if (!a) return { signal: b, dispose: () => {} };
   const ctl = new AbortController();
   const done = (): void => ctl.abort();
-  if (a.aborted || b.aborted) ctl.abort();
+  if (a.aborted || b.aborted) {
+    ctl.abort();
+    return { signal: ctl.signal, dispose: () => {} };
+  }
   a.addEventListener('abort', done, { once: true });
   b.addEventListener('abort', done, { once: true });
-  return ctl.signal;
+  return {
+    signal: ctl.signal,
+    dispose: () => {
+      a.removeEventListener('abort', done);
+      b.removeEventListener('abort', done);
+    },
+  };
 }
 
-function sendUseBlock(bot: any, block: any, face: Face, uv: [number, number]): boolean {
+/** Face-local hitUv -> block-local cursor, matching the ClientMod's BlockHitResult. */
+export function blockCursor(face: Face, uv: [number, number]): [number, number, number] {
+  const [u, v] = uv;
+  switch (face) {
+    case 'up': return [u, 1, v];
+    case 'down': return [u, 0, v];
+    case 'north': return [u, v, 0];
+    case 'south': return [u, v, 1];
+    case 'east': return [1, v, u];
+    case 'west': return [0, v, u];
+  }
+}
+
+function sendUseBlock(bot: any, block: any, face: Face, cursor: [number, number, number]): boolean {
   const dirNum: Record<Face, number> = { down: 0, up: 1, north: 2, south: 3, west: 4, east: 5 };
   const packet: any = { location: block.position, direction: dirNum[face], hand: 1 };
   if (bot.supportFeature('blockPlaceHasHandAndIntCursor')) {
-    packet.cursorX = uv[0] * 16;
-    packet.cursorY = uv[1] * 16;
-    packet.cursorZ = 8;
+    packet.cursorX = Math.floor(cursor[0] * 16);
+    packet.cursorY = Math.floor(cursor[1] * 16);
+    packet.cursorZ = Math.floor(cursor[2] * 16);
   } else if (bot.supportFeature('blockPlaceHasHandAndFloatCursor')) {
-    packet.cursorX = uv[0];
-    packet.cursorY = uv[1];
-    packet.cursorZ = 0.5;
+    packet.cursorX = cursor[0];
+    packet.cursorY = cursor[1];
+    packet.cursorZ = cursor[2];
   } else if (bot.supportFeature('blockPlaceHasInsideBlock')) {
-    packet.cursorX = uv[0];
-    packet.cursorY = uv[1];
-    packet.cursorZ = 0.5;
+    packet.cursorX = cursor[0];
+    packet.cursorY = cursor[1];
+    packet.cursorZ = cursor[2];
     packet.insideBlock = false;
     packet.sequence = 0;
   } else {
