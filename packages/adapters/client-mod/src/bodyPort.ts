@@ -97,11 +97,26 @@ export class ClientModBodyAdapter implements BodyPort {
   };
 
   readonly window: BodyPort['window'] = {
-    click: (menuSlot, mode, hotbar) => this.call('window.click', { menuSlot, mode, ...(hotbar !== undefined ? { hotbar } : {}) }),
-    button: (buttonId) => this.call('window.button', { buttonId }),
-    rename: (text) => this.call('window.rename', { text }),
-    trade: (index) => this.call('window.trade', { index }),
-    close: () => this.call('window.close', {}),
+    click: (menuSlot, mode, hotbar, opts) => this.call('window.click', {
+      menuSlot, mode,
+      ...(hotbar !== undefined ? { hotbar } : {}),
+      ...(opts?.expectedWindowId !== undefined ? { expectedWindowId: opts.expectedWindowId } : {}),
+    }, opts),
+    button: (buttonId, opts) => this.call('window.button', {
+      buttonId,
+      ...(opts?.expectedWindowId !== undefined ? { expectedWindowId: opts.expectedWindowId } : {}),
+    }, opts),
+    rename: (text, opts) => this.call('window.rename', {
+      text,
+      ...(opts?.expectedWindowId !== undefined ? { expectedWindowId: opts.expectedWindowId } : {}),
+    }, opts),
+    trade: (index, opts) => this.call('window.trade', {
+      index,
+      ...(opts?.expectedWindowId !== undefined ? { expectedWindowId: opts.expectedWindowId } : {}),
+    }, opts),
+    close: (opts) => this.call('window.close', {
+      ...(opts?.expectedWindowId !== undefined ? { expectedWindowId: opts.expectedWindowId } : {}),
+    }, opts),
   };
 
   readonly session: BodyPort['session'] = {

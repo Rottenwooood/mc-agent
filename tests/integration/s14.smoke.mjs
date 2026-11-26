@@ -47,7 +47,7 @@ class Kernel {
   recipes() { return Promise.resolve(ok('obs.recipes')); }
   walk() { return Promise.resolve(ok('body.motion.walk')); }
   mine() { return Promise.resolve(ok('body.hand.mine')); }
-  useBlock() { this.store.window.value = { ...this.store.window.value, windowId: 1 }; return Promise.resolve(ok('body.hand.use_block')); }
+  useBlock() { const win = this.store.window.value; const slots = win.slots.some((s) => s.invIndex !== undefined) ? win.slots : [...win.slots, ...this.store.inventory.value.map((stack) => ({ menuSlot: stack.invSlot < 9 ? 36 + stack.invSlot : stack.invSlot, section: 'main', invIndex: stack.invSlot, stack: { item: stack.item, count: stack.count } }))]; this.store.window.value = { ...win, windowId: 1, slots }; return Promise.resolve(ok('body.hand.use_block')); }
   useEntity() { return Promise.resolve(ok('body.hand.use_entity')); }
   select() { return Promise.resolve(ok('body.hand.select')); }
   close() { this.store.window.value = { ...this.store.window.value, windowId: 0 }; return Promise.resolve(ok('body.window.close')); }

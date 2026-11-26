@@ -51,6 +51,27 @@ export interface FlowEvaluatorOptions {
   diff?: StateDiffEngine;
 }
 
+
+const DELAYED_ARGS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  'watch.await': new Set(['until']),
+  'watch.add': new Set(['spec']),
+  'body.motion.steer': new Set(['until']),
+  'body.motion.track': new Set(['until']),
+  'body.hand.hold': new Set(['until']),
+});
+
+function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }): unknown {
+  if (Array.isArray(value)) return value.map((item) => bindLexical(item, ctx));
+  if (!value || typeof value !== 'object') return value;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length === 1 && typeof record.var === 'string') {
+    return evalExpr({ var: record.var }, ctx);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) out[key] = bindLexical(item, ctx);
+  return out;
+}
+
 export class FlowEvaluator {
   private readonly flows = new Map<string, FlowProgram>();
   private readonly validator: StaticValidator;
@@ -292,11 +313,11 @@ export class FlowEvaluator {
       case 'call': {
         const args: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(stmt.args ?? {})) {
-      // watch.await's `until` is a watch expression, not a one-shot argument. Evaluating
-      // it here would freeze the pre-wait cooldown/condition and make the waiter return
-      // immediately or time out on a stale value.
-      args[k] = stmt.action === 'watch.await' && k === 'until'
-        ? v
+      // Some action arguments are delayed expressions owned by a watcher/step loop.
+      // Keep the expression shape and bind only lexical variables now; world queries
+      // continue to be evaluated by the existing tick monitor.
+      args[k] = DELAYED_ARGS[stmt.action]?.has(k)
+        ? bindLexical(v, { store: this.opts.store, vars })
         : evalExpr(v, { store: this.opts.store, vars });
     }
         let result: FlowActionResult;

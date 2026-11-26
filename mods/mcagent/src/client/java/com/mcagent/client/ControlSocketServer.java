@@ -205,7 +205,7 @@ public final class ControlSocketServer {
                     case "window.button" -> inline(id, actions.bodyWindowButton(args), conn);
                     case "window.rename" -> inline(id, actions.bodyWindowRename(args), conn);
                     case "window.trade" -> inline(id, actions.bodyWindowTrade(args), conn);
-                    case "window.close" -> inline(id, actions.closeContainer(), conn);
+                    case "window.close" -> inline(id, actions.closeContainer(args), conn);
                     case "session.state" -> inline(id, actions.bodyState(), conn);
                     case "session.respawn" -> inline(id, actions.respawn(), conn);
                     case "session.chat" -> inline(id, actions.chat(args), conn);

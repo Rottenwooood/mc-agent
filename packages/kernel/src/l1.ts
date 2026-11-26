@@ -264,7 +264,7 @@ export class L1Kernel {
       if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
         return { accepted: false, code: 'invalid_window', detail: 'window changed before click' };
       }
-      return this.deps.body.window.click(menuSlot, mode, hotbar);
+      return this.deps.body.window.click(menuSlot, mode, hotbar, { expectedWindowId, signal });
     },
     undefined, undefined, 'window');
   }
@@ -278,7 +278,7 @@ export class L1Kernel {
       if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
         return { accepted: false, code: 'invalid_window', detail: 'window changed before button' };
       }
-      return this.deps.body.window.button(buttonId);
+      return this.deps.body.window.button(buttonId, { expectedWindowId, signal });
     },
     undefined, undefined, 'window');
   }
@@ -292,7 +292,7 @@ export class L1Kernel {
       if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
         return { accepted: false, code: 'invalid_window', detail: 'window changed before rename' };
       }
-      return this.deps.body.window.rename(text);
+      return this.deps.body.window.rename(text, { expectedWindowId, signal });
     },
     undefined, undefined, 'window');
   }
@@ -306,7 +306,7 @@ export class L1Kernel {
       if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
         return { accepted: false, code: 'invalid_window', detail: 'window changed before trade' };
       }
-      return this.deps.body.window.trade(index);
+      return this.deps.body.window.trade(index, { expectedWindowId, signal });
     },
     undefined, undefined, 'window');
   }
@@ -353,7 +353,7 @@ export class L1Kernel {
         return { accepted: false, code: 'invalid_window', detail: 'cursor target is not a player inventory slot' };
       }
       if (currentSlot.stack !== null) return { accepted: false, code: 'invalid_window', detail: 'cursor target is not empty' };
-      return this.deps.body.window.click(target, 'left');
+      return this.deps.body.window.click(target, 'left', undefined, { expectedWindowId: windowId, signal });
     });
   }
 
@@ -392,7 +392,7 @@ export class L1Kernel {
       }
       if (currentCarried) {
         if (currentEmpty !== undefined) {
-          const clicked = await this.deps.body.window.click(currentEmpty, 'left');
+          const clicked = await this.deps.body.window.click(currentEmpty, 'left', undefined, { expectedWindowId: win.windowId, signal });
           if (!clicked.accepted) return clicked;
           const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500, signal);
           if (!cleared) {
@@ -402,7 +402,7 @@ export class L1Kernel {
           const afterClear = assertIdentity();
           if (afterClear) return afterClear;
         } else if (onCursorFull === 'drop') {
-          const dropped = await this.deps.body.window.click(-999, 'left');
+          const dropped = await this.deps.body.window.click(-999, 'left', undefined, { expectedWindowId: win.windowId, signal });
           if (!dropped.accepted) return dropped;
           const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500, signal);
           if (!cleared) {
@@ -415,7 +415,7 @@ export class L1Kernel {
       }
       const beforePacket = assertIdentity();
       if (beforePacket) return beforePacket;
-      const receipt = await this.deps.body.window.close();
+      const receipt = await this.deps.body.window.close({ expectedWindowId: win.windowId, signal });
       if (!receipt.accepted || win.windowId === 0) return receipt;
       if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'window close cancelled' };
       // A close receipt is not proof that the server returned us to the player menu.

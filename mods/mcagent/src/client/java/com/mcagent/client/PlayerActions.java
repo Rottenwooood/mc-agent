@@ -93,6 +93,16 @@ public final class PlayerActions {
         }
     }
 
+    private Integer expectedWindow(JsonObject args) {
+        return args.has("expectedWindowId") && !args.get("expectedWindowId").isJsonNull()
+            ? args.get("expectedWindowId").getAsInt() : null;
+    }
+
+    private boolean windowMatches(LocalPlayer p, JsonObject args) {
+        Integer expected = expectedWindow(args);
+        return expected == null || p.containerMenu.containerId == expected;
+    }
+
     private LocalPlayer p() {
         LocalPlayer p = mc.player;
         if (p == null || mc.level == null) {
@@ -249,11 +259,12 @@ private int findInventorySlot(Item item) {
         return Wire.accepted("equipped " + name + " -> " + dest);
     }
 
-    public JsonObject closeContainer() {
+    public JsonObject closeContainer(JsonObject args) {
         LocalPlayer p = mc.player;
         if (p == null) {
             return Wire.accepted("no player");
         }
+        if (args != null && !windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
         if (p.containerMenu.containerId != 0) {
             ((PlayerAccessor) p).mcagent$closeContainer();
         }
@@ -612,6 +623,7 @@ public ControlTask steerTask(JsonObject args) {
 
     public JsonObject bodyWindowClick(JsonObject args) {
         LocalPlayer p = p();
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
         int slot = optInt(args, "menuSlot", -1);
         String mode = optStr(args, "mode", "left");
         int button = 0;
@@ -632,12 +644,14 @@ public ControlTask steerTask(JsonObject args) {
 
     public JsonObject bodyWindowButton(JsonObject args) {
         LocalPlayer p = p();
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
         mc.gameMode.handleInventoryButtonClick(p.containerMenu.containerId, optInt(args, "buttonId", 0));
         return Wire.accepted("button clicked");
     }
 
     public JsonObject bodyWindowRename(JsonObject args) {
         LocalPlayer p = p();
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
         if (p.containerMenu.containerId == 0) {
             return Wire.rejected("invalid_window: no open window");
         }
@@ -647,6 +661,7 @@ public ControlTask steerTask(JsonObject args) {
 
     public JsonObject bodyWindowTrade(JsonObject args) {
         LocalPlayer p = p();
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
         if (p.containerMenu.containerId == 0) {
             return Wire.rejected("invalid_window: no open window");
         }

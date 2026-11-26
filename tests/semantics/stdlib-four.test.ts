@@ -89,7 +89,16 @@ class FakeKernel {
   walk(): Promise<ActionResult> { return Promise.resolve(actionOk('body.motion.walk')); }
   mine(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.mine')); }
   useBlock(): Promise<ActionResult> {
-    if (this.store.window.value.windowId === 0) this.store.window.value = { ...this.store.window.value, windowId: 1 };
+    const win = this.store.window.value;
+    const slots = win.slots.some((s) => s.invIndex !== undefined)
+      ? win.slots
+      : [...win.slots, ...this.store.inventory.value.map((stack) => ({
+          menuSlot: stack.invSlot < 9 ? 36 + stack.invSlot : stack.invSlot,
+          section: 'main' as const,
+          invIndex: stack.invSlot,
+          stack: { item: stack.item, count: stack.count },
+        }))];
+    this.store.window.value = { ...win, windowId: win.windowId === 0 ? 1 : win.windowId, slots };
     return Promise.resolve(actionOk('body.hand.use_block'));
   }
   useEntity(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.use_entity')); }
@@ -2075,28 +2084,6 @@ describe('S15 batch4 built-in flows', () => {
     expect(store.window.value.slots.find((s) => s.section === 'input')?.stack?.count).toBe(4);
   });
 
-  it('accepts an already-lit furnace when the requested fuel was already consumed', async () => {
-    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }]);
-    store.blocks.set('0,64,0', { id: 'minecraft:furnace', props: { lit: 'true' } });
-    store.window.value = {
-      windowId: 2, type: 'minecraft:furnace', carried: null,
-      furnace: { litTime: 40, litDuration: 200, cookProgress: 0, cookTotal: 200 },
-      slots: [
-        { menuSlot: 0, section: 'input', stack: null },
-        { menuSlot: 1, section: 'fuel', stack: null },
-        { menuSlot: 2, section: 'output', stack: null },
-      ],
-    };
-    const kernel = new FakeKernel(store);
-    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
-    const result = await stdlib.invoke('act.work.smelt_load', {
-      target: { kind: 'cell', pos: [0, 64, 0] },
-      input: { item: 'minecraft:raw_iron', count: 1 },
-      fuel: { item: 'minecraft:coal', count: 1 },
-    });
-    expect(result.effectStatus).toBe('pass');
-  });
-
   it('passes watch.await until as an unevaluated expression', async () => {
     const store = new FakeStore([]);
     let seen: unknown;
@@ -2110,11 +2097,14 @@ describe('S15 batch4 built-in flows', () => {
     };
     const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
     const result = await flow.run({
-      steps: [{ op: 'call', action: 'watch.await', args: {
-        until: { op: '>=', args: [{ query: { kind: 'self', field: 'attack_cooldown' } }, 0.92] },
-        maxTicks: 5,
-      } }],
+      steps: [
+        { op: 'let', name: 'threshold', value: 0.92 },
+        { op: 'call', action: 'watch.await', args: {
+          until: { op: '>=', args: [{ query: { kind: 'self', field: 'attack_cooldown' } }, { var: 'threshold' }] },
+          maxTicks: 5,
+        } },
+      ],
     });
     expect(result.controlStatus).toBe('completed');
-    expect(seen).toMatchObject({ op: '>=', args: expect.any(Array) });
+    expect(seen).toMatchObject({ op: '>=', args: [expect.any(Object), 0.92] });
   });

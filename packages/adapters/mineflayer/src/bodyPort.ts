@@ -16,6 +16,7 @@ import type {
   Hand,
   Receipt,
   Vec3,
+  WindowOpOpts,
 } from '@mc-agent/schema';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -45,6 +46,16 @@ export interface MineflayerBodyOptions {
 const ok = (detail?: string): Receipt => ({ accepted: true, code: 'ok', ...(detail ? { detail } : {}) });
 const no = (code: NonNullable<Receipt['code']>, detail?: string): Receipt => ({ accepted: false, code, ...(detail ? { detail } : {}) });
 const cancelled = (): Receipt => ({ accepted: true, code: 'cancelled' });
+
+
+function windowGuard(bot: any, opts?: WindowOpOpts): Receipt | null {
+  if (opts?.signal?.aborted) return cancelled();
+  const expected = opts?.expectedWindowId;
+  if (expected !== undefined && bot.currentWindow?.id !== expected) {
+    return no('invalid_window', `window ${bot.currentWindow?.id ?? 'closed'} is not ${expected}`);
+  }
+  return null;
+}
 
 export class MineflayerBodyAdapter implements BodyPort {
   private bot: any = null;
@@ -301,11 +312,15 @@ export class MineflayerBodyAdapter implements BodyPort {
   };
 
   readonly window: BodyPort['window'] = {
-    click: async (menuSlot, mode: ClickMode, hotbar) => {
+    click: async (menuSlot, mode: ClickMode, hotbar, opts) => {
       const bot = this.b();
+      const guard = windowGuard(bot, opts);
+      if (guard) return guard;
       const m = MODE[mode]!;
       try {
         const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
+        const before = windowGuard(bot, opts);
+        if (before) return before;
         await bot.clickWindow(menuSlot, button, m.mode);
         await sleep(50);
         return ok();
@@ -313,30 +328,36 @@ export class MineflayerBodyAdapter implements BodyPort {
         return no('invalid_window', msg(e));
       }
     },
-    button: async (buttonId) => {
+    button: async (buttonId, opts) => {
       const bot = this.b();
+      const guard = windowGuard(bot, opts);
+      if (guard) return guard;
       const win = bot.currentWindow;
       if (!win) return no('invalid_window', 'no open window');
       bot._client.write('click_window_button', { windowId: win.id, buttonId });
       await sleep(50);
       return ok();
     },
-    rename: async (text) => {
+    rename: async (text, opts) => {
       const bot = this.b();
-      if (!bot.currentWindow) return no('invalid_window', 'no open window');
+      const guard = windowGuard(bot, opts);
+      if (guard) return guard;
       bot._client.write('name_item', { name: text });
       await sleep(50);
       return ok();
     },
-    trade: async (index) => {
+    trade: async (index, opts) => {
       const bot = this.b();
-      if (!bot.currentWindow) return no('invalid_window', 'no open window');
+      const guard = windowGuard(bot, opts);
+      if (guard) return guard;
       bot._client.write('select_trade', { slot: index });
       await sleep(50);
       return ok();
     },
-    close: async () => {
+    close: async (opts) => {
       const bot = this.b();
+      const guard = windowGuard(bot, opts);
+      if (guard) return guard;
       try {
         if (bot.currentWindow) await bot.closeWindow(bot.currentWindow);
         return ok();

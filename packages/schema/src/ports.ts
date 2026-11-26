@@ -51,6 +51,11 @@ export interface AbortOpts {
   signal?: AbortSignal;
 }
 
+/** Window actions bind the menu identity they were authorized against at the execution point. */
+export interface WindowOpOpts extends AbortOpts {
+  expectedWindowId?: number;
+}
+
 export interface BodyPort {
   readonly motion: {
     aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<Receipt>;
@@ -74,12 +79,12 @@ export interface BodyPort {
   // 1:1 vanilla container protocol. Ordinary slots wait at most 1 tick; result slots wait for an update or time out.
   // Authoritative confirmation comes from the server window_changed / inventory_changed frames (spec §2.1-6).
   readonly window: {
-    click(menuSlot: number, mode: ClickMode, hotbar?: number): Promise<Receipt>;
-    button(buttonId: number): Promise<Receipt>;
-    rename(text: string): Promise<Receipt>;
-    trade(index: number): Promise<Receipt>;
+    click(menuSlot: number, mode: ClickMode, hotbar?: number, opts?: WindowOpOpts): Promise<Receipt>;
+    button(buttonId: number, opts?: WindowOpOpts): Promise<Receipt>;
+    rename(text: string, opts?: WindowOpOpts): Promise<Receipt>;
+    trade(index: number, opts?: WindowOpOpts): Promise<Receipt>;
     /** Sends the close packet only, zero policy; cursor handling lives in L1 body.window.close. */
-    close(): Promise<Receipt>;
+    close(opts?: WindowOpOpts): Promise<Receipt>;
   };
   readonly session: {
     state(): Promise<BodyState>;
