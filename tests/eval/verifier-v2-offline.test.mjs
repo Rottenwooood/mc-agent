@@ -30,6 +30,9 @@ const server = createServer((req, res) => {
     req.on('end', () => {
       const body = JSON.parse(raw || '{}');
       if (body.want?.includes('inventory')) return send({ inventory: [{ item: 'minecraft:stripped_oak_log', count: 3 }] });
+      if (mode === 't3') {
+        return send({ blocks: [[0, 64, 0], [0, 64, 1], [1, 64, 0], [1, 64, 1]].map((pos) => ({ pos, spec: { id: 'minecraft:mangrove_planks' }, exposed: true })) });
+      }
       return send({ blocks: [{ pos: [1, 64, 1], spec: { id: mode === 'repair' ? 'minecraft:mangrove_planks' : 'minecraft:stripped_oak_log' }, exposed: true }] });
     });
     return;
@@ -60,6 +63,9 @@ describe('v2 verifier wire', () => {
       mode = 'repair';
       const repair = await run('tests/eval/g2-verifier.mjs', ['verify-repair', '--pos', '1,64,1', '--block', 'minecraft:mangrove_planks', '--epoch', '1', '--since', '0', '--player', 'Bot']);
       expect(repair.code, repair.err).toBe(0);
+      mode = 't3';
+      const t3 = await run('tests/eval/verifiers/t3.mjs', ['--box', '0,64,0,1,64,1', '--block', 'minecraft:mangrove_planks']);
+      expect(t3.code, t3.err).toBe(0);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
