@@ -1,23 +1,99 @@
-// Secondary-action library (二级动作库): named, versioned, CALLABLE compositions over the
-// bounded vocabulary, with an online activation gate and version rollback.
+// Versioned L3 action library. It owns the online evidence gate and persistence for
+// FlowPrograms; the resident only assembles and publishes the active versions.
 //
-// Design (approved 2026-10-09): online only — evidence comes from real use, never from an
-// offline seed split. The system enforces the lifecycle; the agent only proposes transitions.
+// Design: online only. A draft is not callable; `flow.test` records real evidence, and
+// `flow.promote` can activate it only after the configured gate. Rollback restores the
+// previous superseded version; retirement removes the active surface without deleting history.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type {
-  ActivationDecision,
-  ActivationThresholds,
-  AttemptOutcome,
-  SecondaryActionAttempt,
-  SecondaryActionDefinitionInput,
-  SecondaryActionHistoryEntry,
-  SecondaryActionRecord,
-  SecondaryActionStats,
-  SecondaryActionVersion,
-  Method,
-} from '@mc-agent/contracts';
+import type { FlowBudget, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
+
+export interface ActivationThresholds {
+  minUses: number;
+  minPassRate: number;
+  recentWindow: number;
+  minRecentPassRate: number;
+}
+
+export type AttemptOutcome = 'pass' | 'fail' | 'unknown';
+export type VersionStatus = 'draft' | 'active' | 'superseded' | 'broken' | 'retired';
+
+export interface ActionAttempt {
+  outcome: AttemptOutcome;
+  at?: string;
+  repair?: boolean;
+  regression?: boolean;
+}
+
+export interface ActionStats {
+  uses: number;
+  pass: number;
+  fail: number;
+  unknown: number;
+  recent: AttemptOutcome[];
+  repairs: number;
+  regressions: number;
+  lastUsedAt: string | null;
+}
+
+export interface ActionDefinitionInput {
+  name: string;
+  description?: string;
+  params?: Record<string, ParamSchema>;
+  preconditions?: FlowProgram['preconditions'];
+  postconditions?: FlowProgram['postconditions'];
+  steps: Stmt[];
+  budget?: FlowBudget;
+}
+
+export interface ActionVersion {
+  version: number;
+  status: VersionStatus;
+  program: FlowProgram;
+  stats: ActionStats;
+}
+
+export interface ActionHistoryEntry {
+  at: string;
+  action: 'define' | 'activate' | 'rollback' | 'retire' | 'test';
+  version: number;
+  reason?: string;
+}
+
+export interface ActionRecord {
+  name: string;
+  description: string;
+  activeVersion: number | null;
+  versions: ActionVersion[];
+  history: ActionHistoryEntry[];
+  rollbackRequired?: { version: number; reason: string; at: string };
+}
+
+export interface ActionSummary {
+  name: string;
+  description: string;
+  activeVersion: number | null;
+  status: VersionStatus;
+  versions: number;
+  uses: number;
+  passRate: number;
+  recentPassRate: number;
+  rollbackRequired: boolean;
+  params: string[];
+}
+
+export interface ActivationDecision {
+  activate: boolean;
+  version: number;
+  reason: string;
+  stats: ActionStats;
+}
+
+export interface ActionLibraryJSON {
+  thresholds: ActivationThresholds;
+  actions: ActionRecord[];
+}
 
 export const DEFAULT_THRESHOLDS: ActivationThresholds = {
   minUses: 3,
@@ -27,8 +103,9 @@ export const DEFAULT_THRESHOLDS: ActivationThresholds = {
 };
 
 const RECENT_CAP = 50;
+const now = (): string => new Date().toISOString();
 
-const emptyStats = (): SecondaryActionStats => ({
+const emptyStats = (): ActionStats => ({
   uses: 0,
   pass: 0,
   fail: 0,
@@ -39,89 +116,101 @@ const emptyStats = (): SecondaryActionStats => ({
   lastUsedAt: null,
 });
 
-const now = (): string => new Date().toISOString();
-
-export interface ActionLibraryJSON {
-  thresholds: ActivationThresholds;
-  actions: SecondaryActionRecord[];
+function recentPassRate(recent: AttemptOutcome[], window: number): number {
+  const w = recent.slice(-window);
+  if (w.length === 0) return 1;
+  return w.filter((o) => o === 'pass').length / w.length;
 }
 
-export interface SecondaryActionSummary {
-  name: string;
-  description: string;
-  activeVersion: number | null;
-  status: string;
-  versions: number;
-  uses: number;
-  passRate: number;
-  recentPassRate: number;
-  rollbackRequired: boolean;
-  params: string[];
-}
-
-/**
- * In-memory, JSON-persisted secondary-action library. Pure w.r.t. the world: the executor
- * records outcomes into it.
- */
 export class ActionLibrary {
-  private readonly actions = new Map<string, SecondaryActionRecord>();
+  private readonly actions = new Map<string, ActionRecord>();
   private readonly thresholds: ActivationThresholds;
   private readonly path?: string;
 
-  constructor(opts: { thresholds?: Partial<ActivationThresholds>; actions?: SecondaryActionRecord[]; path?: string } = {}) {
+  constructor(opts: { thresholds?: Partial<ActivationThresholds>; actions?: ActionRecord[]; path?: string } = {}) {
     this.thresholds = { ...DEFAULT_THRESHOLDS, ...(opts.thresholds ?? {}) };
-    for (const a of opts.actions ?? []) this.actions.set(a.name, a);
-    if (opts.path) this.path = opts.path;
+    for (const rec of opts.actions ?? []) this.actions.set(rec.name, rec);
+    this.path = opts.path;
   }
 
-  // ---- registration ----
-
-  /** Register a new candidate version (status `draft`). Never edits an active version in place. */
-  define(input: SecondaryActionDefinitionInput): SecondaryActionVersion {
+  define(input: ActionDefinitionInput): ActionVersion {
     const existing = this.actions.get(input.name);
-    const version = existing ? existing.versions.length + 1 : 1;
-    const method: Method = {
-      id: `${input.name}@${version}`,
-      version,
+    const version = existing ? Math.max(...existing.versions.map((v) => v.version)) + 1 : 1;
+    const program: FlowProgram = {
       name: input.name,
       description: input.description,
       params: input.params ?? {},
       preconditions: input.preconditions ?? [],
       postconditions: input.postconditions ?? [],
-      invariants: input.invariants ?? [],
       steps: input.steps,
-      failurePolicy: { retry: 'safe_only', repair: 'local_step', onFail: 'hand_back' },
-      provenance: { source: 'llm', created: now() },
+      budget: input.budget,
     };
-    const rec: SecondaryActionRecord =
-      existing ?? { name: input.name, description: input.description ?? '', activeVersion: null, versions: [], history: [] };
+    const rec: ActionRecord = existing ?? {
+      name: input.name,
+      description: input.description ?? '',
+      activeVersion: null,
+      versions: [],
+      history: [],
+    };
     if (input.description) rec.description = input.description;
-    rec.versions.push({ version, method, status: 'draft', stats: emptyStats() });
+    rec.versions.push({ version, status: 'draft', program, stats: emptyStats() });
     rec.history.push({ at: now(), action: 'define', version });
     this.actions.set(input.name, rec);
     this.persist();
     return rec.versions[rec.versions.length - 1]!;
   }
 
-  get(name: string): SecondaryActionRecord | undefined {
+  /** Built-in stdlib flows are active from process start and do not write user evidence. */
+  installBuiltin(program: FlowProgram): ActionVersion {
+    const name = program.name ?? 'lib.std.unnamed';
+    const existing = this.actions.get(name);
+    if (existing?.activeVersion !== null && existing?.activeVersion !== undefined) {
+      return existing.versions.find((v) => v.version === existing.activeVersion)!;
+    }
+    const rec: ActionRecord = existing ?? {
+      name,
+      description: program.description ?? '',
+      activeVersion: null,
+      versions: [],
+      history: [],
+    };
+    const version = rec.versions.length === 0 ? 1 : Math.max(...rec.versions.map((v) => v.version)) + 1;
+    rec.versions.push({ version, status: 'active', program, stats: emptyStats() });
+    rec.activeVersion = version;
+    rec.history.push({ at: now(), action: 'activate', version, reason: 'built-in stdlib' });
+    this.actions.set(name, rec);
+    return rec.versions[rec.versions.length - 1]!;
+  }
+
+  get(name: string): ActionRecord | undefined {
     return this.actions.get(name);
   }
 
-  list(): SecondaryActionRecord[] {
+  list(): ActionRecord[] {
     return [...this.actions.values()];
   }
 
-  version(name: string, version: number): SecondaryActionVersion | undefined {
-    return this.actions.get(name)?.versions.find((v) => v.version === version);
+  version(name: string, version?: number): ActionVersion | undefined {
+    const rec = this.actions.get(name);
+    if (!rec) return undefined;
+    if (version !== undefined) return rec.versions.find((v) => v.version === version);
+    return rec.versions[rec.versions.length - 1];
   }
 
-  active(name: string): SecondaryActionVersion | undefined {
+  active(name: string): ActionVersion | undefined {
     const rec = this.actions.get(name);
     if (!rec || rec.activeVersion === null) return undefined;
     return rec.versions.find((v) => v.version === rec.activeVersion);
   }
 
-  summary(): SecondaryActionSummary[] {
+  activePrograms(): ActionVersion[] {
+    return this.list()
+      .filter((r) => r.activeVersion !== null)
+      .map((r) => r.versions.find((v) => v.version === r.activeVersion)!)
+      .filter(Boolean);
+  }
+
+  summary(): ActionSummary[] {
     return this.list().map((rec) => {
       const active = rec.activeVersion !== null ? rec.versions.find((v) => v.version === rec.activeVersion) : undefined;
       const s = active?.stats;
@@ -135,14 +224,12 @@ export class ActionLibrary {
         passRate: s && s.uses > 0 ? s.pass / s.uses : 0,
         recentPassRate: recentPassRate(s?.recent ?? [], this.thresholds.recentWindow),
         rollbackRequired: !!rec.rollbackRequired,
-        params: Object.keys(active?.method.params ?? {}),
+        params: Object.keys(active?.program.params ?? {}),
       };
     });
   }
 
-  // ---- outcome recording ----
-
-  record(name: string, version: number, attempt: SecondaryActionAttempt): void {
+  record(name: string, version: number, attempt: ActionAttempt): void {
     const v = this.version(name, version);
     if (!v) return;
     const s = v.stats;
@@ -156,8 +243,8 @@ export class ActionLibrary {
     if (attempt.regression) s.regressions += 1;
     s.lastUsedAt = attempt.at ?? now();
 
-    // System marks rollback-required when the ACTIVE version regresses or fails twice in a row.
     const rec = this.actions.get(name)!;
+    rec.history.push({ at: s.lastUsedAt, action: 'test', version, reason: attempt.outcome });
     if (rec.activeVersion === version) {
       const last2 = s.recent.slice(-2);
       if (attempt.regression || (last2.length === 2 && last2.every((o) => o === 'fail'))) {
@@ -171,12 +258,11 @@ export class ActionLibrary {
     this.persist();
   }
 
-  // ---- activation gate (online evidence only) ----
-
-  evaluate(name: string, version: number): ActivationDecision {
+  evaluate(name: string, version?: number): ActivationDecision {
     const v = this.version(name, version);
     const stats = v?.stats ?? emptyStats();
-    if (!v) return { activate: false, version, reason: 'unknown version', stats };
+    const versionNumber = v?.version ?? version ?? 0;
+    if (!v) return { activate: false, version: versionNumber, reason: 'unknown version', stats };
 
     const reasons: string[] = [];
     const rate = stats.uses > 0 ? stats.pass / stats.uses : 0;
@@ -186,37 +272,32 @@ export class ActionLibrary {
     if (stats.recent.length > 0 && recent < this.thresholds.minRecentPassRate) reasons.push(`recent pass rate ${recent.toFixed(2)} < ${this.thresholds.minRecentPassRate}`);
     if (stats.regressions > stats.repairs) reasons.push(`net regressions (${stats.regressions} > ${stats.repairs})`);
 
-    const activate = reasons.length === 0;
     return {
-      activate,
-      version,
-      reason: activate ? `activated: uses ${stats.uses}, pass ${stats.pass}/${stats.uses}, recent ${(recent * 100).toFixed(0)}%` : reasons.join('; '),
+      activate: reasons.length === 0,
+      version: versionNumber,
+      reason: reasons.length === 0 ? `activated: uses ${stats.uses}, pass ${stats.pass}/${stats.uses}, recent ${(recent * 100).toFixed(0)}%` : reasons.join('; '),
       stats,
     };
   }
 
-  /** Evaluate then, if it passes, activate. Previous active version becomes `superseded`. */
-  activate(name: string, version: number): ActivationDecision {
-    const d = this.evaluate(name, version);
-    if (!d.activate) return d;
-    const rec = this.actions.get(name);
+  activate(name: string, version?: number): ActivationDecision {
     const v = this.version(name, version);
-    if (!rec || !v) return { activate: false, version, reason: 'unknown', stats: d.stats };
-    if (rec.activeVersion !== null && rec.activeVersion !== version) {
+    if (!v) return this.evaluate(name, version);
+    const decision = this.evaluate(name, v.version);
+    if (!decision.activate) return decision;
+    const rec = this.actions.get(name)!;
+    if (rec.activeVersion !== null && rec.activeVersion !== v.version) {
       const prev = rec.versions.find((x) => x.version === rec.activeVersion);
       if (prev) prev.status = 'superseded';
     }
     v.status = 'active';
-    rec.activeVersion = version;
+    rec.activeVersion = v.version;
     delete rec.rollbackRequired;
-    rec.history.push({ at: now(), action: 'activate', version, reason: d.reason });
+    rec.history.push({ at: now(), action: 'activate', version: v.version, reason: decision.reason });
     this.persist();
-    return d;
+    return decision;
   }
 
-  // ---- rollback / retirement ----
-
-  /** Active → `broken`; revert to the most recent `superseded` version (or none). */
   rollback(name: string, reason: string): boolean {
     const rec = this.actions.get(name);
     if (!rec) return false;
@@ -251,11 +332,9 @@ export class ActionLibrary {
     return true;
   }
 
-  history(name: string): SecondaryActionHistoryEntry[] {
+  history(name: string): ActionHistoryEntry[] {
     return this.actions.get(name)?.history ?? [];
   }
-
-  // ---- persistence ----
 
   toJSON(): ActionLibraryJSON {
     return { thresholds: this.thresholds, actions: this.list() };
@@ -282,10 +361,4 @@ export class ActionLibrary {
   private persist(): void {
     if (this.path) this.save(this.path);
   }
-}
-
-function recentPassRate(recent: AttemptOutcome[], window: number): number {
-  const w = recent.slice(-window);
-  if (w.length === 0) return 1;
-  return w.filter((o) => o === 'pass').length / w.length;
 }

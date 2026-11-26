@@ -19,6 +19,7 @@
     "@mc-agent/kernel": "workspace:*",
     "@mc-agent/schema": "workspace:*",
     "@mc-agent/world": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.32.1"
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@mc-agent/knowledge": "workspace:*"
   }
 }

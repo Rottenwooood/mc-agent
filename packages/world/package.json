@@ -3,12 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/v2/index.js",
+  "types": "./dist/v2/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "types": "./dist/v2/index.d.ts",
+      "default": "./dist/v2/index.js"
     },
     "./v2": {
       "types": "./dist/v2/index.d.ts",
@@ -16,7 +16,6 @@
     }
   },
   "dependencies": {
-    "@mc-agent/contracts": "workspace:*",
     "@mc-agent/foundation": "workspace:*",
     "@mc-agent/schema": "workspace:*"
   },

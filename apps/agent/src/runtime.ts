@@ -1,18 +1,18 @@
 // The one v2 ResidentRuntime (spec §9.3). It owns every cursor, store, guard scope,
 // watcher, flow and tool registration; no module-level mutable state is used.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
-import { dirname } from 'node:path';
 import type {
   AmbientHud,
   BodyPort,
+  FlowBudget,
   FlowProgram,
   ParamSchema,
   WorldPort,
 } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { KernelRuntime } from '@mc-agent/kernel';
-import { KernelActionInvoker, FlowEvaluator, StaticValidator, registerStdlibFlows } from '@mc-agent/flow';
+import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS } from '@mc-agent/flow';
+import { ActionLibrary, SkillLibrary } from '@mc-agent/knowledge';
 import { ToolRegistry, type ToolDef } from '@mc-agent/interfaces-mcp';
 import { ObserverWorldPort } from '@mc-agent/adapters-observer';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
@@ -24,23 +24,6 @@ export interface ResidentConfig {
   skillsPath: string;
   shellRadius?: number;
   shellHalfHeight?: number;
-}
-
-interface SkillNote {
-  name: string;
-  description: string;
-  tags: string[];
-  text: string;
-  created: string;
-  updated: string;
-}
-
-interface SkillFile {
-  skills: SkillNote[];
-}
-
-interface FlowFile {
-  flows: FlowProgram[];
 }
 
 const object = (
@@ -92,8 +75,8 @@ export class ResidentRuntime {
   readonly flow: FlowEvaluator;
   readonly registry = new ToolRegistry();
   readonly config: ResidentConfig;
-  private readonly flows = new Map<string, FlowProgram>();
-  private readonly skills = new Map<string, SkillNote>();
+  readonly library: ActionLibrary;
+  readonly skills: SkillLibrary;
   private started = false;
   private stopped = false;
   private toolSignature = '';
@@ -120,13 +103,10 @@ export class ResidentRuntime {
       lease: this.kernel.lease,
       hud: this.projector.buildHud(),
     });
-    registerStdlibFlows(this.flow);
-    for (const p of loadFlows(config.actionsPath)) this.flow.define(p);
-    for (const name of this.flow.list()) {
-      const p = this.flow.get(name);
-      if (p) this.flows.set(name, p);
-    }
-    this.loadSkills();
+    this.library = ActionLibrary.load(config.actionsPath);
+    for (const program of Object.values(STDLIB_FLOWS)) this.library.installBuiltin(program);
+    for (const active of this.library.activePrograms()) this.flow.define(active.program);
+    this.skills = SkillLibrary.load(config.skillsPath);
     this.installStaticTools();
     this.syncDynamicTools();
   }
@@ -158,18 +138,24 @@ export class ResidentRuntime {
     return this.projector.buildHud(this.kernel.alerts.drain());
   }
 
-  /** The resident's dynamic tool surface changes when a flow is defined, retired or rolled back. */
+  /** Publish only active versions; the signature includes the exact version and spec. */
   syncDynamicTools(): boolean {
-    const libs = this.flow.list().filter((n: string) => n.startsWith('lib.'));
-    const sig = libs.sort().join(',');
+    const active = this.library.activePrograms().filter((v) => (v.program.name ?? '').startsWith('lib.'));
+    const sig = active
+      .map((v) => `${v.program.name}@${v.version}:${JSON.stringify(v.program)}`)
+      .sort()
+      .join('\n');
     if (sig === this.toolSignature) return false;
+    const activeNames = new Set(active.map((v) => v.program.name!));
     for (const t of this.registry.list()) {
-      if (t.name.startsWith('lib.') && !libs.includes(t.name)) this.registry.unregister(t.name);
+      if (t.name.startsWith('lib.') && !activeNames.has(t.name)) this.registry.unregister(t.name);
     }
-    for (const name of libs) {
-      const p = this.flow.get(name);
-      if (!p) continue;
-      this.registry.register(this.makeLibTool(p));
+    for (const name of this.flow.list()) {
+      if (name.startsWith('lib.') && !activeNames.has(name)) this.flow.remove(name);
+    }
+    for (const v of active) {
+      this.flow.define(v.program);
+      this.registry.register(this.makeLibTool(v.program));
     }
     this.toolSignature = sig;
     return true;
@@ -234,13 +220,13 @@ export class ResidentRuntime {
       ...this.l2Tools(),
       this.flowRunTool(),
       this.flowTool('flow.validate', 'Statically validate a FlowProgram without executing it.'),
-      this.flowTool('flow.define', 'Define and activate a lib.agent.* FlowProgram; the lib tool appears immediately.'),
-      this.flowTool('flow.list', 'List defined FlowProgram names.'),
-      this.flowTool('flow.inspect', 'Return one FlowProgram.'),
-      this.flowTool('flow.test', 'Run one FlowProgram with a bounded test budget.'),
-      this.flowTool('flow.promote', 'Promote a defined FlowProgram (already active in this resident).'),
-      this.flowTool('flow.rollback', 'Retire a FlowProgram from the active lib surface.'),
-      this.flowTool('flow.retire', 'Retire a FlowProgram from the active lib surface.'),
+      this.flowTool('flow.define', 'Define a lib.agent.* FlowProgram as a draft; it is not callable until promoted.'),
+      this.flowTool('flow.list', 'List action-library versions, gates and active versions.'),
+      this.flowTool('flow.inspect', 'Inspect one library action and version.'),
+      this.flowTool('flow.test', 'Run a draft/active FlowProgram and record online evidence.'),
+      this.flowTool('flow.promote', 'Evaluate the gate and promote a draft version.'),
+      this.flowTool('flow.rollback', 'Restore the previous superseded version.'),
+      this.flowTool('flow.retire', 'Retire the active version without deleting history.'),
 
       this.skillTool('skill.write', 'Write or replace a text skill note.', object({ name: { type: 'string' }, description: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, text: { type: 'string' } }, ['name', 'text'])),
       this.skillTool('skill.list', 'List text skill notes.', object({ query: { type: 'string' } })),
@@ -267,40 +253,51 @@ export class ResidentRuntime {
   }
 
   private l2Tools(): ToolDef[] {
-    const names: Array<[string, string]> = [
-      ['act.nav.goto', 'Walk to a semantic target.'],
-      ['act.inv.equip', 'Equip the best tool for a block/item.'],
-      ['act.inv.distribute', 'Distribute items across inventory slots exactly.'],
-      ['act.inv.collect', 'Walk over and collect nearby drops.'],
-      ['act.inv.transfer', 'Deposit/withdraw between inventory and a container.'],
-      ['act.block.mine', 'Mine one target block with the best tool and collect its drop.'],
-      ['act.block.place', 'Place a block at a target cell.'],
-      ['act.work.craft', 'Craft a recipe, opening a table when required.'],
-      ['act.work.smelt_load', 'Load a furnace with input and fuel and register a watch.'],
-      ['act.work.smelt_take', 'Take furnace output and optionally refuel.'],
-      ['act.work.enchant', 'Enchant at an enchanting table.'],
-      ['act.work.anvil', 'Combine/rename at an anvil.'],
-      ['act.work.trade', 'Execute a villager trade.'],
-      ['act.farm.till', 'Till a soil target.'],
-      ['act.farm.plant', 'Plant a seed on a soil target.'],
-      ['act.farm.harvest', 'Harvest a mature crop.'],
+    const item = { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] };
+    const itemStack = object({ item: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 64 }, metaFilter: { type: 'object', additionalProperties: true } }, ['item']);
+    const tools: Array<[string, string, Record<string, unknown>]> = [
+      ['act.nav.goto', 'Walk to a semantic target.', object({ target, range: { type: 'number' }, allowMine: { type: 'boolean' }, allowBridge: { type: 'boolean' }, maxSteps: { type: 'integer' }, report }, ['target'])],
+      ['act.inv.equip', 'Equip the best tool for a block/item.', object({ item, dest: { enum: ['hand', 'offhand', 'head', 'chest', 'legs', 'feet'] }, bestForBlock: { type: 'string' }, report }, ['item'])],
+      ['act.inv.distribute', 'Distribute items across inventory slots exactly.', object({ item: { type: 'string' }, layout: { type: 'array', minItems: 1, items: object({ slot: { type: 'integer', minimum: 0, maximum: 35 }, count: { type: 'integer', minimum: 0, maximum: 64 } }, ['slot', 'count']) }, clearOthers: { type: 'boolean' }, report }, ['item', 'layout'])],
+      ['act.inv.collect', 'Walk over and collect nearby drops.', object({ radius: { type: 'number' }, filter: { type: 'string' }, maxPickups: { type: 'integer' }, report })],
+      ['act.inv.transfer', 'Deposit/withdraw between inventory and a container.', object({ target, items: { type: 'array', minItems: 1, items: itemStack }, direction: { enum: ['deposit', 'withdraw'] }, report }, ['target', 'items', 'direction'])],
+      ['act.block.mine', 'Mine one target block with the best tool and collect its drop.', object({ target, autoApproach: { type: 'boolean' }, allowModifyApproach: { type: 'boolean' }, breakThrough: { type: 'boolean' }, equipBest: { type: 'boolean' }, report }, ['target'])],
+      ['act.block.place', 'Place a block at a target cell.', object({ target, block: { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] }, autoApproach: { type: 'boolean' }, replaceExisting: { type: 'boolean' }, report }, ['target', 'block'])],
+      ['act.work.craft', 'Craft a recipe, opening a table when required.', object({ item: { type: 'string' }, count: { type: 'integer', minimum: 1 }, table: target, autoPlaceTable: { type: 'boolean' }, report }, ['item'])],
+      ['act.work.smelt_load', 'Load a furnace with input and fuel and register a watch.', object({ target, input: itemStack, fuel: itemStack, watchId: { type: 'string' }, report }, ['target'])],
+      ['act.work.smelt_take', 'Take furnace output and optionally refuel.', object({ target, takeOutput: { type: 'boolean' }, takeInput: { type: 'boolean' }, takeFuel: { type: 'boolean' }, report }, ['target'])],
+      ['act.work.enchant', 'Enchant at an enchanting table.', object({ target, item: { type: 'string' }, lapis: { type: 'string' }, option: { type: 'integer' }, report }, ['target'])],
+      ['act.work.anvil', 'Combine/rename at an anvil.', object({ target, item: { type: 'string' }, material: { type: 'string' }, name: { type: 'string' }, count: { type: 'integer' }, report }, ['target'])],
+      ['act.work.trade', 'Execute a villager trade.', object({ target, entityId: { type: 'integer' }, index: { type: 'integer' }, report }, ['index'])],
+      ['act.farm.till', 'Till a soil target.', object({ target, report }, ['target'])],
+      ['act.farm.plant', 'Plant a seed on a soil target.', object({ target, seed: { type: 'string' }, report }, ['target', 'seed'])],
+      ['act.farm.harvest', 'Harvest a mature crop.', object({ target, report }, ['target'])],
     ];
-    return names.map(([name, description]) => this.actionTool(name, description, object({ target, report, item: { type: 'string' }, block: { type: 'string' }, input: { type: 'object', additionalProperties: true }, fuel: { type: 'object', additionalProperties: true }, watchId: { type: 'string' }, recipe: { type: 'object', additionalProperties: true }, takeOutput: { type: 'boolean' }, slots: { type: 'array', items: { type: 'object', additionalProperties: true } }, radius: { type: 'number' }, count: { type: 'integer' }, action: { enum: ['deposit', 'withdraw'] }, container: target, maxPickups: { type: 'integer' }, table: target, autoPlaceTable: { type: 'boolean' }, enchant: { type: 'string' }, level: { type: 'integer' }, name: { type: 'string' }, material: { type: 'string' }, index: { type: 'integer' }, crop: { type: 'string' } })));
+    return tools.map(([name, description, inputSchema]) => this.actionTool(name, description, inputSchema));
   }
 
   private flowRunTool(): ToolDef {
     return {
       name: 'flow.run',
       title: 'flow.run',
-      description: 'Run a defined FlowProgram by name or inline program with params.',
-      inputSchema: object({ name: { type: 'string' }, program: { type: 'object', additionalProperties: true }, params: { type: 'object', additionalProperties: true }, report, budget: { type: 'object', additionalProperties: true } }, []),
+      description: 'Run an active library FlowProgram by name, or an inline program with an explicit budget.',
+      inputSchema: object({
+        name: { type: 'string' },
+        program: { type: 'object', additionalProperties: true },
+        params: { type: 'object', additionalProperties: true },
+        report,
+        budget: this.budgetSchema(),
+      }, []),
       handler: async (args) => {
         const params = (args.params as Record<string, unknown> | undefined) ?? {};
+        const budget = this.budgetFrom(args);
         if (args.program && typeof args.program === 'object') {
-          return this.flow.run(args.program as FlowProgram, params, args.report === 'compact' ? 'compact' : 'detail');
+          return this.flow.run(args.program as FlowProgram, params, args.report === 'compact' ? 'compact' : 'detail', budget);
         }
         if (typeof args.name !== 'string') return this.bad('flow.run', 'name or program required');
-        return this.flow.run(args.name, params, args.report === 'compact' ? 'compact' : 'detail');
+        const active = this.library.active(args.name);
+        if (!active) return this.bad('flow.run', `flow ${args.name} has no active version`);
+        return this.flow.run(active.program, params, args.report === 'compact' ? 'compact' : 'detail', budget);
       },
     };
   }
@@ -310,7 +307,15 @@ export class ResidentRuntime {
       name,
       title: name,
       description,
-      inputSchema: object({ name: { type: 'string' }, program: { type: 'object', additionalProperties: true }, params: { type: 'object', additionalProperties: true }, report, budget: { type: 'object', additionalProperties: true } }),
+      inputSchema: object({
+        name: { type: 'string' },
+        version: { type: 'integer' },
+        program: { type: 'object', additionalProperties: true },
+        params: { type: 'object', additionalProperties: true },
+        reason: { type: 'string' },
+        report,
+        budget: this.budgetSchema(),
+      }),
       handler: async (args) => {
         switch (name) {
           case 'flow.validate': {
@@ -326,38 +331,81 @@ export class ResidentRuntime {
           case 'flow.define': {
             const program = this.programFrom(args);
             if (!program) return this.bad(name, 'program required');
+            if (!program.name?.startsWith('lib.agent.')) return this.bad(name, 'program name must start with lib.agent.');
             try {
-              this.flow.define(program);
-              if (program.name) this.flows.set(program.name, program);
-              return this.ok(name, { name: program.name ?? null, active: true });
+              this.validator().validate(program);
+              const v = this.library.define({
+                name: program.name,
+                description: program.description,
+                params: program.params,
+                preconditions: program.preconditions,
+                postconditions: program.postconditions,
+                steps: program.steps,
+                budget: program.budget,
+              });
+              return this.ok(name, { name: program.name, version: v.version, status: v.status });
             } catch (e) {
               return this.bad(name, String((e as Error)?.message ?? e));
             }
           }
           case 'flow.list':
-            return this.ok(name, { flows: this.flow.list() });
+            return this.ok(name, { actions: this.library.summary() });
           case 'flow.inspect': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
-            const p = this.flow.get(args.name);
-            return p ? this.ok(name, p) : this.bad(name, `unknown flow ${args.name}`);
+            const rec = this.library.get(args.name);
+            if (!rec) return this.bad(name, `unknown flow ${args.name}`);
+            const version = typeof args.version === 'number' ? this.library.version(args.name, args.version) : this.library.active(args.name) ?? this.library.version(args.name);
+            return this.ok(name, { action: rec, version: version ?? null });
           }
           case 'flow.test': {
-            const program = this.programFrom(args);
-            if (program) {
-              try { this.validator().validate(program); } catch (e) { return this.bad(name, String((e as Error)?.message ?? e)); }
-              return this.flow.run(program, (args.params as Record<string, unknown>) ?? {}, args.report === 'compact' ? 'compact' : 'detail');
+            const inline = this.programFrom(args);
+            const targetName = typeof args.name === 'string' ? args.name : inline?.name;
+            if (!targetName) return this.bad(name, 'name or program.name required');
+            let program = inline;
+            let version = typeof args.version === 'number' ? args.version : undefined;
+            if (!program) {
+              const v = this.library.version(targetName, version);
+              if (!v) return this.bad(name, `unknown flow ${targetName}`);
+              program = v.program;
+              version = v.version;
             }
-            if (typeof args.name !== 'string') return this.bad(name, 'name or program required');
-            return this.flow.run(args.name, (args.params as Record<string, unknown>) ?? {}, args.report === 'compact' ? 'compact' : 'detail');
+            if (!program) return this.bad(name, 'unknown flow');
+            if (!program.name?.startsWith('lib.agent.')) return this.bad(name, 'flow.test only runs lib.agent.* drafts');
+            try {
+              this.validator().validate(program);
+            } catch (e) {
+              return this.bad(name, String((e as Error)?.message ?? e));
+            }
+            if (!version) {
+              const latest = this.library.version(targetName);
+              if (latest) version = latest.version;
+              else return this.bad(name, 'define the draft before testing it');
+            }
+            if (version === undefined) return this.bad(name, 'define the draft before testing it');
+            const result = await this.flow.run(program, (args.params as Record<string, unknown>) ?? {}, args.report === 'compact' ? 'compact' : 'detail', this.budgetFrom(args));
+            const outcome = result.effectStatus === 'pass' || result.effectStatus === 'no_op' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
+            this.library.record(targetName, version, { outcome });
+            return { ...result, data: { result: result.data ?? null, version, gate: this.library.evaluate(targetName, version) } };
           }
-          case 'flow.promote':
-            return this.ok(name, { promoted: true, name: args.name ?? null });
-          case 'flow.rollback':
+          case 'flow.promote': {
+            if (typeof args.name !== 'string') return this.bad(name, 'name required');
+            const version = typeof args.version === 'number' ? args.version : undefined;
+            const decision = this.library.activate(args.name, version);
+            if (!decision.activate) return this.fail(name, decision.reason);
+            this.syncDynamicTools();
+            return this.ok(name, { name: args.name, version: decision.version, gate: decision });
+          }
+          case 'flow.rollback': {
+            if (typeof args.name !== 'string') return this.bad(name, 'name required');
+            if (!this.library.rollback(args.name, typeof args.reason === 'string' ? args.reason : 'rollback requested')) return this.bad(name, `unknown flow ${args.name}`);
+            this.syncDynamicTools();
+            return this.ok(name, { name: args.name, activeVersion: this.library.active(args.name)?.version ?? null });
+          }
           case 'flow.retire': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
-            const existed = this.flows.delete(args.name);
-            this.flow.remove(args.name);
-            return existed ? this.ok(name, { removed: args.name }) : this.bad(name, `unknown flow ${args.name}`);
+            if (!this.library.retire(args.name, typeof args.reason === 'string' ? args.reason : 'retired')) return this.bad(name, `unknown flow ${args.name}`);
+            this.syncDynamicTools();
+            return this.ok(name, { name: args.name, activeVersion: null });
           }
           default:
             return this.bad(name, 'unknown flow tool');
@@ -371,26 +419,19 @@ export class ResidentRuntime {
       name, title: name, description, inputSchema,
       handler: async (args) => {
         if (name === 'skill.write') {
-          const now = new Date().toISOString();
-          const existing = this.skills.get(String(args.name));
-          const note: SkillNote = {
-            name: String(args.name),
-            description: String(args.description ?? existing?.description ?? ''),
-            tags: Array.isArray(args.tags) ? args.tags.map(String) : existing?.tags ?? [],
+          const note = this.skills.write({
+            name: String(args.name ?? ''),
+            description: args.description !== undefined ? String(args.description) : undefined,
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
             text: String(args.text ?? ''),
-            created: existing?.created ?? now,
-            updated: now,
-          };
-          this.skills.set(note.name, note);
-          this.persistSkills();
+          });
           return this.ok(name, note);
         }
         if (name === 'skill.read') {
-          const note = this.readSkill(args);
+          const note = this.skills.get(String(args.name ?? ''));
           return note ? this.ok(name, note) : this.bad(name, `unknown skill ${String(args.name ?? '')}`);
         }
-        const q = String(args.query ?? '').toLowerCase();
-        const notes = [...this.skills.values()].filter((n) => !q || `${n.name}\n${n.description}\n${n.tags.join(' ')}\n${n.text}`.toLowerCase().includes(q));
+        const notes = this.skills.search(String(args.query ?? ''));
         return this.ok(name, { count: notes.length, skills: notes });
       },
     };
@@ -408,7 +449,7 @@ export class ResidentRuntime {
   }
 
   private validator(): StaticValidator {
-    return new StaticValidator(new Set([...this.invoker.names, ...this.flow.list()]));
+    return new StaticValidator(new Set([...this.invoker.names, ...this.library.list().map((a) => a.name)]));
   }
 
   private programFrom(args: Record<string, unknown>): FlowProgram | null {
@@ -416,6 +457,25 @@ export class ResidentRuntime {
     if (!value || typeof value !== 'object') return null;
     const p = value as FlowProgram;
     return Array.isArray(p.steps) ? p : null;
+  }
+
+  private budgetSchema(): Record<string, unknown> {
+    return object({
+      maxSteps: { type: 'integer', minimum: 1 },
+      maxTicks: { type: 'integer', minimum: 1 },
+      maxWallMs: { type: 'integer', minimum: 1 },
+    });
+  }
+
+  private budgetFrom(args: Record<string, unknown>): Partial<FlowBudget> | undefined {
+    const raw = args.budget;
+    if (!raw || typeof raw !== 'object') return undefined;
+    const b = raw as Record<string, unknown>;
+    const out: Partial<FlowBudget> = {};
+    if (typeof b.maxSteps === 'number') out.maxSteps = b.maxSteps;
+    if (typeof b.maxTicks === 'number') out.maxTicks = b.maxTicks;
+    if (typeof b.maxWallMs === 'number') out.maxWallMs = b.maxWallMs;
+    return Object.keys(out).length > 0 ? out : undefined;
   }
 
   private ok(tool: string, data: unknown): Record<string, unknown> {
@@ -426,23 +486,8 @@ export class ResidentRuntime {
     return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
   }
 
-  private loadSkills(): void {
-    try {
-      const raw = JSON.parse(readFileSync(this.config.skillsPath, 'utf8')) as SkillFile;
-      for (const s of raw.skills ?? []) this.skills.set(s.name, s);
-    } catch {
-      /* an absent skill file is an empty library */
-    }
-  }
-
-  private persistSkills(): void {
-    mkdirSync(dirname(this.config.skillsPath), { recursive: true });
-    writeFileSync(this.config.skillsPath, JSON.stringify({ skills: [...this.skills.values()] }, null, 2));
-  }
-
-  private readSkill(args: Record<string, unknown>): unknown {
-    const name = String(args.name ?? '');
-    return this.skills.get(name) ?? null;
+  private fail(tool: string, detail: string): Record<string, unknown> {
+    return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail };
   }
 }
 
@@ -463,14 +508,3 @@ export function residentConfigFromEnv(): ResidentConfig {
     skillsPath: process.env.MCAGENT_SKILLS ?? `${process.cwd()}/.mc-agent/skills.json`,
   };
 }
-
-export function loadFlows(path: string): FlowProgram[] {
-  if (!existsSync(path)) return [];
-  try {
-    const raw = JSON.parse(readFileSync(path, 'utf8')) as FlowFile | FlowProgram[];
-    return Array.isArray(raw) ? raw : raw.flows ?? [];
-  } catch {
-    return [];
-  }
-}
-

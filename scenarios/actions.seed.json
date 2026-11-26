@@ -1,61 +1,125 @@
 {
-  "flows": [
+  "thresholds": {
+    "minUses": 3,
+    "minPassRate": 0.6,
+    "recentWindow": 5,
+    "minRecentPassRate": 0.6
+  },
+  "actions": [
     {
       "name": "lib.agent.mine_object",
       "description": "Mine every block of an OBJECT (a vein/tree) and collect the drops.",
-      "params": {
-        "handle": {
-          "kind": "string",
-          "description": "obj:... handle from obs.look / obs.memory",
-          "required": true
+      "activeVersion": 1,
+      "versions": [
+        {
+          "version": 1,
+          "status": "active",
+          "program": {
+            "name": "lib.agent.mine_object",
+            "description": "Mine every block of an OBJECT (a vein/tree) and collect the drops.",
+            "params": {
+              "handle": {
+                "kind": "string",
+                "description": "obj:... handle from obs.look / obs.memory",
+                "required": true
+              }
+            },
+            "steps": [
+              {
+                "op": "for_each",
+                "source": { "query": { "kind": "object_cells", "handle": { "var": "handle" } } },
+                "as": "c",
+                "body": [
+                  {
+                    "op": "call",
+                    "action": "act.block.mine",
+                    "args": { "target": { "kind": "cell", "pos": { "var": "c" } } }
+                  }
+                ]
+              },
+              {
+                "op": "call",
+                "action": "act.inv.collect",
+                "args": { "radius": 8 }
+              }
+            ]
+          },
+          "stats": {
+            "uses": 0,
+            "pass": 0,
+            "fail": 0,
+            "unknown": 0,
+            "recent": [],
+            "repairs": 0,
+            "regressions": 0,
+            "lastUsedAt": null
+          }
         }
-      },
-      "steps": [
+      ],
+      "history": [
         {
-          "op": "for_each",
-          "source": { "query": { "kind": "object_cells", "handle": { "var": "handle" } } },
-          "as": "c",
-          "body": [
-            {
-              "op": "call",
-              "action": "act.block.mine",
-              "args": { "target": { "kind": "cell", "pos": { "var": "c" } } }
-            }
-          ]
-        },
-        {
-          "op": "call",
-          "action": "act.inv.collect",
-          "args": { "radius": 8 }
+          "at": "2026-11-26T00:00:00.000Z",
+          "action": "activate",
+          "version": 1,
+          "reason": "seed"
         }
       ]
     },
     {
       "name": "lib.agent.mine_block",
       "description": "Mine the nearest block of an id and collect the drop.",
-      "params": {
-        "block": {
-          "kind": "string",
-          "description": "block id, e.g. minecraft:iron_ore",
-          "required": true
-        }
-      },
-      "steps": [
+      "activeVersion": 1,
+      "versions": [
         {
-          "op": "call",
-          "action": "act.block.mine",
-          "args": {
-            "target": {
-              "kind": "block",
-              "block": { "var": "block" },
-              "within": 24
-            }
+          "version": 1,
+          "status": "active",
+          "program": {
+            "name": "lib.agent.mine_block",
+            "description": "Mine the nearest block of an id and collect the drop.",
+            "params": {
+              "block": {
+                "kind": "string",
+                "description": "block id, e.g. minecraft:iron_ore",
+                "required": true
+              }
+            },
+            "steps": [
+              {
+                "op": "call",
+                "action": "act.block.mine",
+                "args": {
+                  "target": {
+                    "kind": "block",
+                    "block": { "var": "block" },
+                    "within": 24
+                  }
+                }
+              },
+              {
+                "op": "call",
+                "action": "act.inv.collect",
+                "args": { "radius": 8 }
+              }
+            ]
+          },
+          "stats": {
+            "uses": 0,
+            "pass": 0,
+            "fail": 0,
+            "unknown": 0,
+            "recent": [],
+            "repairs": 0,
+            "regressions": 0,
+            "lastUsedAt": null
           }
-        },
+        }
+      ],
+      "history": [
         {
-          "op": "call",
-          "action": "act.inv.collect",
-          "args": { "radius": 8 }
+          "at": "2026-11-26T00:00:00.000Z",
+          "action": "activate",
+          "version": 1,
+          "reason": "seed"
         }
       ]
     }

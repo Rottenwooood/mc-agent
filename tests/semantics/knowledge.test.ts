@@ -1,65 +1,51 @@
 import { describe, it, expect } from 'vitest';
 import { ActionLibrary, SkillLibrary, DEFAULT_THRESHOLDS } from '@mc-agent/knowledge';
-import type { SecondaryActionDefinitionInput } from '@mc-agent/contracts';
+import type { ActionDefinitionInput } from '@mc-agent/knowledge';
 
-const def = (name: string): SecondaryActionDefinitionInput => ({ name, steps: [] });
+const def = (name: string): ActionDefinitionInput => ({
+  name,
+  steps: [{ op: 'call', action: 'obs.inventory', args: {} }],
+});
 const pass = { outcome: 'pass' as const };
 const fail = { outcome: 'fail' as const };
 
 describe('ActionLibrary: online activation gate', () => {
   it('defines drafts and does not activate them', () => {
     const lib = new ActionLibrary();
-    const v = lib.define(def('get_wood'));
+    const v = lib.define(def('lib.agent.get_wood'));
     expect(v.version).toBe(1);
     expect(v.status).toBe('draft');
-    expect(lib.active('get_wood')).toBeUndefined();
+    expect(lib.active('lib.agent.get_wood')).toBeUndefined();
   });
 
   it('activates only after enough real uses with a good pass rate', () => {
     const lib = new ActionLibrary();
-    lib.define(def('get_wood'));
-    lib.record('get_wood', 1, pass);
-    expect(lib.evaluate('get_wood', 1).activate).toBe(false); // uses < minUses
-    lib.record('get_wood', 1, pass);
-    lib.record('get_wood', 1, pass);
-    const d = lib.activate('get_wood', 1);
+    lib.define(def('lib.agent.get_wood'));
+    lib.record('lib.agent.get_wood', 1, pass);
+    expect(lib.evaluate('lib.agent.get_wood', 1).activate).toBe(false);
+    lib.record('lib.agent.get_wood', 1, pass);
+    lib.record('lib.agent.get_wood', 1, pass);
+    const d = lib.activate('lib.agent.get_wood', 1);
     expect(d.activate).toBe(true);
-    expect(lib.active('get_wood')?.version).toBe(1);
-    expect(lib.active('get_wood')?.status).toBe('active');
+    expect(lib.active('lib.agent.get_wood')?.version).toBe(1);
+    expect(lib.active('lib.agent.get_wood')?.status).toBe('active');
   });
 
-  it('rejects a low pass rate', () => {
+  it('rejects a low pass rate and a degraded recent window', () => {
     const lib = new ActionLibrary({ thresholds: { minUses: 3, minPassRate: 0.9, recentWindow: 5, minRecentPassRate: 0.5 } });
-    lib.define(def('x'));
-    lib.record('x', 1, pass);
-    lib.record('x', 1, fail);
-    lib.record('x', 1, fail);
-    expect(lib.evaluate('x', 1).activate).toBe(false);
-  });
+    lib.define(def('lib.agent.x'));
+    lib.record('lib.agent.x', 1, pass);
+    lib.record('lib.agent.x', 1, fail);
+    lib.record('lib.agent.x', 1, fail);
+    expect(lib.evaluate('lib.agent.x', 1).activate).toBe(false);
 
-  it('rejects a recent-window degradation even with a good lifetime rate', () => {
-    const lib = new ActionLibrary();
-    lib.define(def('y'));
-    for (let i = 0; i < 5; i++) lib.record('y', 1, pass);
-    // recent window now degrades
-    lib.record('y', 1, fail);
-    lib.record('y', 1, fail);
-    lib.record('y', 1, fail);
-    expect(lib.evaluate('y', 1).activate).toBe(false);
-  });
-
-  it('counts interventional net-effect and blocks net-negative versions', () => {
-    const lib = new ActionLibrary();
-    lib.define(def('repair'));
-    lib.record('repair', 1, { ...pass, repair: true });
-    lib.record('repair', 1, { ...pass });
-    lib.record('repair', 1, { ...fail, regression: true });
-    const s = lib.version('repair', 1)!.stats;
-    expect(s.repairs).toBe(1);
-    expect(s.regressions).toBe(1);
-    expect(lib.evaluate('repair', 1).activate).toBe(true); // 1 regression <= 1 repair
-    lib.record('repair', 1, { ...fail, regression: true });
-    expect(lib.evaluate('repair', 1).activate).toBe(false); // now net-negative
+    const recent = new ActionLibrary();
+    recent.define(def('lib.agent.y'));
+    for (let i = 0; i < 5; i++) recent.record('lib.agent.y', 1, pass);
+    recent.record('lib.agent.y', 1, fail);
+    recent.record('lib.agent.y', 1, fail);
+    recent.record('lib.agent.y', 1, fail);
+    expect(recent.evaluate('lib.agent.y', 1).activate).toBe(false);
   });
 });
 
@@ -71,44 +57,43 @@ describe('ActionLibrary: rollback lifecycle', () => {
 
   it('supersedes the previous active and rolls back to it', () => {
     const lib = new ActionLibrary();
-    lib.define(def('build'));
-    activate(lib, 'build', 1);
-    lib.define(def('build'));
-    activate(lib, 'build', 2);
-    expect(lib.active('build')?.version).toBe(2);
-    expect(lib.version('build', 1)!.status).toBe('superseded');
+    lib.define(def('lib.agent.build'));
+    activate(lib, 'lib.agent.build', 1);
+    lib.define(def('lib.agent.build'));
+    activate(lib, 'lib.agent.build', 2);
+    expect(lib.active('lib.agent.build')?.version).toBe(2);
+    expect(lib.version('lib.agent.build', 1)!.status).toBe('superseded');
 
-    lib.rollback('build', 'held-out regression');
-    expect(lib.active('build')?.version).toBe(1);
-    expect(lib.version('build', 2)!.status).toBe('broken');
+    lib.rollback('lib.agent.build', 'held-out regression');
+    expect(lib.active('lib.agent.build')?.version).toBe(1);
+    expect(lib.version('lib.agent.build', 2)!.status).toBe('broken');
   });
 
-  it('marks rollbackRequired on a regression or two consecutive failures of the active version', () => {
+  it('marks rollbackRequired on a regression or two consecutive failures', () => {
     const lib = new ActionLibrary();
-    lib.define(def('mine'));
-    activate(lib, 'mine', 1);
-    lib.record('mine', 1, { ...fail, regression: true });
-    expect(lib.get('mine')!.rollbackRequired?.version).toBe(1);
+    lib.define(def('lib.agent.mine'));
+    activate(lib, 'lib.agent.mine', 1);
+    lib.record('lib.agent.mine', 1, { ...fail, regression: true });
+    expect(lib.get('lib.agent.mine')!.rollbackRequired?.version).toBe(1);
+    lib.rollback('lib.agent.mine', 'regression');
+    expect(lib.get('lib.agent.mine')!.rollbackRequired).toBeUndefined();
 
-    // cleared by rollback
-    lib.rollback('mine', 'regression');
-    expect(lib.get('mine')!.rollbackRequired).toBeUndefined();
-
-    // consecutive failures also trigger it
-    lib.define(def('mine'));
-    activate(lib, 'mine', 2);
-    lib.record('mine', 2, fail);
-    lib.record('mine', 2, fail);
-    expect(lib.get('mine')!.rollbackRequired?.reason).toContain('consecutive');
+    lib.define(def('lib.agent.mine'));
+    activate(lib, 'lib.agent.mine', 2);
+    lib.record('lib.agent.mine', 2, fail);
+    lib.record('lib.agent.mine', 2, fail);
+    expect(lib.get('lib.agent.mine')!.rollbackRequired?.reason).toContain('consecutive');
   });
 
-  it('round-trips through JSON', () => {
+  it('round-trips through JSON and keeps only active programs publishable', () => {
     const lib = new ActionLibrary();
-    lib.define(def('get_wood'));
-    activate(lib, 'get_wood', 1);
+    lib.define(def('lib.agent.get_wood'));
+    activate(lib, 'lib.agent.get_wood', 1);
+    lib.define(def('lib.agent.get_wood'));
     const restored = ActionLibrary.fromJSON(lib.toJSON());
-    expect(restored.active('get_wood')?.version).toBe(1);
-    expect(restored.active('get_wood')?.status).toBe('active');
+    expect(restored.active('lib.agent.get_wood')?.version).toBe(1);
+    expect(restored.activePrograms().map((v) => v.program.name)).toEqual(['lib.agent.get_wood']);
+    expect(restored.version('lib.agent.get_wood')?.status).toBe('draft');
   });
 
   it('uses sane defaults', () => {

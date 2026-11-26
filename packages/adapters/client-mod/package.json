@@ -12,7 +12,6 @@
     }
   },
   "dependencies": {
-    "@mc-agent/contracts": "workspace:*",
     "@mc-agent/foundation": "workspace:*",
     "@mc-agent/schema": "workspace:*"
   },

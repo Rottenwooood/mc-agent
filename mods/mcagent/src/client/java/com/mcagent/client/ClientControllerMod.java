@@ -9,8 +9,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Client entrypoint: turns the local player of a real Minecraft client into a controllable body
- * behind the same ControlPort primitive set (docs/client-controller.md). Starts the local control
- * HTTP API and drives the tick scheduler.
+ * behind the v2 thin BodyPort primitive set. Starts the local control socket and drives the tick scheduler.
  */
 public class ClientControllerMod implements ClientModInitializer {
 
@@ -52,14 +51,11 @@ public class ClientControllerMod implements ClientModInitializer {
     private void start(Minecraft client) {
         ControlledInput input = new ControlledInput();
         actions = new PlayerActions(client, input);
-        ClientReads reads = new ClientReads(client);
         dispatcher = new ControlDispatcher(client);
         socket = new ControlSocketServer(controlPort(), client, dispatcher, actions);
         socket.start();
-        // Legacy ControlPort still has a real caller until the app layer migrates; keep it on 8767.
-        ControlHttp.start(controlPort() + 1, client, dispatcher, actions, reads);
-        LOGGER.info("[mcagent] client controller ready (mod {}, BodyPort socket {}, legacy HTTP {})",
-                MOD_VERSION, socket.address(), ControlHttp.address());
+        LOGGER.info("[mcagent] client controller ready (mod {}, BodyPort socket {})",
+                MOD_VERSION, socket.address());
     }
 
     private static int controlPort() {

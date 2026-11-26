@@ -1079,38 +1079,6 @@ public final class PlayerActions {
         return -1;
     }
 
-    public ControlTask craftTask(JsonObject args) {
-        String item = optStr(args, "item", null);
-        int count = Math.max(1, optInt(args, "count", 1));
-        BlockPos table = readPos(args, "tablePos");
-        return new ProductionTasks.CraftTask(mc, this, item, count, table);
-    }
-
-    public ControlTask smeltTask(JsonObject args) {
-        return new ProductionTasks.SmeltTask(mc, this, optStr(args, "item", null),
-                Math.max(1, optInt(args, "count", 1)), optStr(args, "fuel", null),
-                args.has("pos") ? readPos(args) : null);
-    }
-
-    public ControlTask enchantTask(JsonObject args) {
-        return new ProductionTasks.EnchantTask(mc, this, optStr(args, "item", null),
-                optInt(args, "choice", 0), args.has("pos") ? readPos(args) : null);
-    }
-
-    public ControlTask anvilTask(JsonObject args) {
-        return new ProductionTasks.AnvilTask(mc, this, optStr(args, "item1", null), optStr(args, "item2", null),
-                optStr(args, "name", null));
-    }
-
-    public ControlTask tradeTask(JsonObject args) {
-        return new ProductionTasks.TradeTask(mc, this, args.get("entityId").getAsInt(),
-                optInt(args, "index", 0), Math.max(1, optInt(args, "times", 1)));
-    }
-
-    public ControlTask containerContentsTask(JsonObject args) {
-        return new ProductionTasks.ContainerReadTask(mc, this, readPos(args));
-    }
-
     // package-private helpers used by task classes
     AbstractContainerMenu menu() {
         return mc.player == null ? null : mc.player.containerMenu;

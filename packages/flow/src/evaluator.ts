@@ -52,6 +52,7 @@ export class FlowEvaluator {
   private cancelled = false;
   private activeSignal: AbortSignal = new AbortController().signal;
   private activeLease?: BodyLease;
+  private budgetOverride?: Partial<FlowBudget>;
   private runQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: FlowEvaluatorOptions) {
@@ -79,14 +80,16 @@ export class FlowEvaluator {
     return this.flows.delete(name);
   }
 
-  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
+  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;
     this.runQueue = new Promise<void>((resolve) => { release = resolve; });
     await prev.catch(() => {});
     try {
+      this.budgetOverride = budget;
       return await this.runNow(program, params, report);
     } finally {
+      this.budgetOverride = undefined;
       release();
     }
   }
@@ -127,7 +130,7 @@ export class FlowEvaluator {
 
   private budgetFor(program: FlowProgram | string): Required<FlowBudget> {
     const prog = typeof program === 'string' ? this.flows.get(program) : program;
-    return { ...DEFAULT_FLOW_BUDGET, ...(this.opts.budget ?? {}), ...(prog?.budget ?? {}) };
+    return { ...DEFAULT_FLOW_BUDGET, ...(this.opts.budget ?? {}), ...(this.budgetOverride ?? {}), ...(prog?.budget ?? {}) };
   }
 
   private async runInternal(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {

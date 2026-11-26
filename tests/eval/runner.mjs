@@ -65,7 +65,11 @@ function mcpCall(name, a = {}, ms = 120000) {
     })().catch(reject);
   });
 }
-async function botPos() { const s = await mcpCall('obs__look', { detail: 'brief' }, 15000); return s.hud?.self?.pos; }
+async function botPos() {
+  const s = await mcpCall('obs__look', { detail: 'brief' }, 15000);
+  if (s?.effectStatus !== 'pass' || !Array.isArray(s?.hud?.self?.pos)) throw new Error('observation not ready');
+  return s.hud.self.pos;
+}
 
 /** Start the resident and wait for its socket, retrying on a transient bot-connect failure. */
 async function startResidentReady() {

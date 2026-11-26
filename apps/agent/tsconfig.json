@@ -5,17 +5,42 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": ["src"],
+  "include": [
+    "src"
+  ],
   "references": [
-    { "path": "../../packages/schema" },
-    { "path": "../../packages/foundation" },
-    { "path": "../../packages/world" },
-    { "path": "../../packages/kernel" },
-    { "path": "../../packages/stdlib" },
-    { "path": "../../packages/flow" },
-    { "path": "../../packages/interfaces/mcp" },
-    { "path": "../../packages/adapters/observer" },
-    { "path": "../../packages/adapters/mineflayer" },
-    { "path": "../../packages/adapters/client-mod" }
+    {
+      "path": "../../packages/schema"
+    },
+    {
+      "path": "../../packages/foundation"
+    },
+    {
+      "path": "../../packages/knowledge"
+    },
+    {
+      "path": "../../packages/world"
+    },
+    {
+      "path": "../../packages/kernel"
+    },
+    {
+      "path": "../../packages/stdlib"
+    },
+    {
+      "path": "../../packages/flow"
+    },
+    {
+      "path": "../../packages/interfaces/mcp"
+    },
+    {
+      "path": "../../packages/adapters/observer"
+    },
+    {
+      "path": "../../packages/adapters/mineflayer"
+    },
+    {
+      "path": "../../packages/adapters/client-mod"
+    }
   ]
 }

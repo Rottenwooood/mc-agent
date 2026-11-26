@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Build + install the mcagent mod into the Fabric client profile, then launch the real client
-# (auto-connecting to the dev server). Only the ControlPort backend changes; the agent then runs
+# (auto-connecting to the dev server). Only the BodyPort backend changes; the agent then runs
 # with MCAGENT_CONTROL=client-mod.
 #
 #   tools/client-up.sh                 # build, install, launch, connect to 127.0.0.1:25565

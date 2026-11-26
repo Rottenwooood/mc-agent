@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@mc-agent/contracts": "workspace:*"
+    "@mc-agent/schema": "workspace:*"
   },
   "scripts": {
     "build": "tsc -b"

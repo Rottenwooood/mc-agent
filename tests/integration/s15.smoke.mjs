@@ -1,5 +1,6 @@
 // S15 smoke: v2 ResidentRuntime assembles the seven-root MCP surface and answers
 // real look/inventory/flow calls over an injected WorldPort/BodyPort pair.
+import { rmSync } from 'node:fs';
 import { ResidentRuntime } from '../../apps/agent/dist/runtime.js';
 import { toMcpName } from '../../packages/interfaces/mcp/dist/index.js';
 
@@ -40,8 +41,12 @@ const bodyPort = {
   },
 };
 
+const actionsPath = `/tmp/opencode/s15-smoke-actions-${process.pid}.json`;
+const skillsPath = `/tmp/opencode/s15-smoke-skills-${process.pid}.json`;
+rmSync(actionsPath, { force: true });
+rmSync(skillsPath, { force: true });
 const runtime = new ResidentRuntime(worldPort, bodyPort, {
-  username: 'SmokeBot', actionsPath: '.mc-agent/actions.json', skillsPath: '/tmp/opencode/s15-smoke-skills.json',
+  username: 'SmokeBot', actionsPath, skillsPath,
 });
 await runtime.start();
 const names = runtime.registry.list().map((t) => t.name);
@@ -63,5 +68,31 @@ const flow = await runtime.call('flow.run', {
   },
 });
 if (flow.effectStatus !== 'pass') throw new Error(`flow.run ${JSON.stringify(flow)}`);
+
+// Drafts are invisible until the online gate promotes them; a same-name version update must
+// republish the exact active schema.
+const draft = { name: 'lib.agent.lifecycle', params: { foo: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] };
+const defined = await runtime.call('flow.define', { program: draft });
+if (defined.data?.status !== 'draft') throw new Error(`draft ${JSON.stringify(defined)}`);
+if (runtime.registry.has('lib.agent.lifecycle')) throw new Error('draft was published');
+for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'x' } });
+const promoted = await runtime.call('flow.promote', { name: 'lib.agent.lifecycle' });
+if (promoted.effectStatus !== 'pass') throw new Error(`promote ${JSON.stringify(promoted)}`);
+const firstSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
+if (!firstSchema?.properties?.foo) throw new Error('active schema missing foo');
+const v2 = { ...draft, params: { bar: { kind: 'string', required: true } } };
+await runtime.call('flow.define', { program: v2 });
+for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.lifecycle', version: 2, params: { bar: 'y' } });
+await runtime.call('flow.promote', { name: 'lib.agent.lifecycle', version: 2 });
+const secondSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
+if (!secondSchema?.properties?.bar || secondSchema?.properties?.foo) throw new Error('same-name schema was not republished');
+const budgeted = await runtime.call('flow.run', {
+  program: { name: 'lib.agent.budget', steps: [
+    { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
+    { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
+  ] },
+  budget: { maxSteps: 1 },
+});
+if (budgeted.reason !== 'budget_exceeded') throw new Error(`budget was not applied ${JSON.stringify(budgeted)}`);
 await runtime.stop();
 console.log('S15 PASS', JSON.stringify({ tools: names.length, mcpNames: mcpNames.slice(0, 8), look: look.data?.detail, flow: flow.effectStatus }));

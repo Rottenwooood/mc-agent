@@ -5,9 +5,6 @@
       "path": "packages/schema"
     },
     {
-      "path": "packages/contracts"
-    },
-    {
       "path": "packages/foundation"
     },
     {
@@ -17,19 +14,10 @@
       "path": "packages/kernel"
     },
     {
-      "path": "packages/execution"
-    },
-    {
       "path": "packages/knowledge"
     },
     {
-      "path": "packages/tasks"
-    },
-    {
       "path": "packages/adapters/observer"
-    },
-    {
-      "path": "packages/adapters/telemetry"
     },
     {
       "path": "packages/adapters/mineflayer"

@@ -1,13 +1,16 @@
-// Skill library (skill 文本层): methodology / pitfalls / reminders, coding-agent style.
-// Skills are NOT callable and NOT tools; they are guidance retrieved on demand and injected
-// into the prompt. Persisted as JSON.
+// Skill library (text layer): methodology / pitfalls / reminders. Skills are not callable;
+// they are guidance retrieved on demand and injected into the prompt. Persisted as JSON.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { SkillNote } from '@mc-agent/contracts';
 
-export interface SkillLibraryJSON {
-  skills: SkillNote[];
+export interface SkillNote {
+  name: string;
+  description: string;
+  tags: string[];
+  text: string;
+  created: string;
+  updated: string;
 }
 
 export interface SkillInput {
@@ -15,6 +18,10 @@ export interface SkillInput {
   description?: string;
   tags?: string[];
   text: string;
+}
+
+export interface SkillLibraryJSON {
+  skills: SkillNote[];
 }
 
 export class SkillLibrary {
@@ -26,7 +33,6 @@ export class SkillLibrary {
     if (opts.path) this.path = opts.path;
   }
 
-  /** Create or replace a skill note (text). */
   write(input: SkillInput): SkillNote {
     const existing = this.notes.get(input.name);
     const at = new Date().toISOString();
@@ -51,17 +57,14 @@ export class SkillLibrary {
     return [...this.notes.values()];
   }
 
-  /** On-demand retrieval: substring match over name/description/tags/text. */
-  search(query?: string): SkillNote[] {
-    if (!query) return this.list();
-    const q = query.toLowerCase();
-    return this.list().filter(
-      (n) =>
-        n.name.toLowerCase().includes(q) ||
-        n.description.toLowerCase().includes(q) ||
-        n.tags.some((t) => t.toLowerCase().includes(q)) ||
-        n.text.toLowerCase().includes(q),
-    );
+  search(query: string): SkillNote[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return this.list();
+    return this.list().filter((n) =>
+      n.name.toLowerCase().includes(q) ||
+      n.description.toLowerCase().includes(q) ||
+      n.tags.some((t) => t.toLowerCase().includes(q)) ||
+      n.text.toLowerCase().includes(q));
   }
 
   remove(name: string): boolean {
@@ -80,8 +83,7 @@ export class SkillLibrary {
 
   static load(path: string): SkillLibrary {
     try {
-      const data = JSON.parse(readFileSync(path, 'utf8')) as SkillLibraryJSON;
-      return new SkillLibrary({ skills: data.skills, path });
+      return new SkillLibrary({ skills: (JSON.parse(readFileSync(path, 'utf8')) as SkillLibraryJSON).skills, path });
     } catch {
       return new SkillLibrary({ path });
     }
