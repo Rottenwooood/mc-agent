@@ -694,6 +694,103 @@ describe('S15 flow HUD and effect evidence regressions', () => {
 });
 
 
+describe('S15 batch3 Flow assert and full-flow delta', () => {
+  it('re-evaluates an assert after recovery and only continues when it holds', async () => {
+    const store = new FakeStore([]);
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: [], has: () => false, invoke: async () => actionFail('unused', 'unused') },
+      hud,
+    });
+    const recovered = await flow.run({ steps: [
+      { op: 'let', name: 'ready', value: false },
+      { op: 'assert', predicate: { var: 'ready' }, onFail: 'recover', recover: [{ op: 'let', name: 'ready', value: true }] },
+      { op: 'let', name: 'continued', value: 1 },
+    ] });
+    expect(recovered.controlStatus).toBe('completed');
+    expect(recovered.effectStatus).toBe('no_op');
+
+    const stillFalse = await flow.run({ steps: [
+      { op: 'assert', predicate: false, onFail: 'recover', recover: [{ op: 'let', name: 'x', value: 1 }] },
+    ] });
+    expect(stillFalse.controlStatus).toBe('completed');
+    expect(stillFalse.effectStatus).toBe('fail');
+    expect(stillFalse.reason).toBe('effect_not_observed');
+
+    const unknown = await flow.run({ steps: [
+      { op: 'assert', predicate: { op: 'not', args: [1] }, onFail: 'recover', recover: [{ op: 'let', name: 'x', value: 1 }] },
+    ] });
+    expect(unknown.controlStatus).toBe('completed');
+    expect(unknown.effectStatus).toBe('unobservable');
+    expect(unknown.reason).toBe('insufficient_evidence');
+  });
+
+  it('applies the same three-valued rule to a subflow postcondition', async () => {
+    const store = new FakeStore([]);
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: [], has: () => false, invoke: async () => actionFail('unused', 'unused') },
+      hud,
+    });
+    flow.define({ name: 'inner', steps: [{ op: 'let', name: 'x', value: 1 }], postconditions: [{ op: 'not', args: [1] }] });
+    const result = await flow.run({ steps: [{ op: 'call', action: 'inner' }] });
+    expect(result.controlStatus).toBe('completed');
+    expect(result.effectStatus).toBe('unobservable');
+    expect(result.reason).toBe('insufficient_evidence');
+  });
+
+  it('keeps subflow preconditions and postconditions on the top-level tri rule', async () => {
+    const store = new FakeStore([]);
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: [], has: () => false, invoke: async () => actionFail('unused', 'unused') },
+      hud,
+    });
+    flow.define({ name: 'inner_pre_unknown', preconditions: [{ op: 'not', args: [1] }], steps: [{ op: 'let', name: 'x', value: 1 }] });
+    const preUnknown = await flow.run({ steps: [{ op: 'call', action: 'inner_pre_unknown' }] });
+    expect(preUnknown.effectStatus).toBe('unobservable');
+    expect(preUnknown.controlStatus).toBe('blocked');
+    expect(preUnknown.reason).toBe('insufficient_evidence');
+
+    flow.define({ name: 'inner_post_false', steps: [{ op: 'let', name: 'x', value: 1 }], postconditions: [false] });
+    const postFalse = await flow.run({ steps: [{ op: 'call', action: 'inner_post_false' }] });
+    expect(postFalse.effectStatus).toBe('fail');
+    expect(postFalse.controlStatus).toBe('completed');
+    expect(postFalse.reason).toBe('effect_not_observed');
+  });
+
+  it('uses the full StateDiffEngine delta to distinguish real change from no_op', async () => {
+    const world = kernelWorld();
+    await world.store.bootstrap();
+    world.bus.start();
+    const flow = new FlowEvaluator({
+      store: world.store,
+      actions: {
+        names: ['test.mutate'],
+        has: (name) => name === 'test.mutate',
+        invoke: async (name) => {
+          world.port.frames.push({
+            kind: 'block_changed', seq: 1, tick: 101, dimension: 'minecraft:overworld',
+            pos: [0, 64, 0], before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Agent',
+          });
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return actionOk(name);
+        },
+      },
+      hud,
+    });
+    const changed = await flow.run({ steps: [{ op: 'call', action: 'test.mutate' }] });
+    expect(changed.effectStatus).toBe('pass');
+    expect(changed.delta?.blocks.changes.some((change) => change.pos[0] === 0 && change.pos[1] === 64)).toBe(true);
+
+    const unchanged = await flow.run({ steps: [{ op: 'let', name: 'x', value: 1 }] });
+    expect(unchanged.controlStatus).toBe('completed');
+    expect(unchanged.effectStatus).toBe('no_op');
+    world.bus.stop();
+    world.store.stop();
+  });
+});
+
 describe('S15 L2 craft and farm target regressions', () => {
   class CraftStore extends FakeStore {
     response: RecipesResponse = { fuelTicks: {}, recipes: [] };

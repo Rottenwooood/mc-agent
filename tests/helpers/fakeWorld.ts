@@ -36,10 +36,11 @@ export function kernelWorld(opts: { freshnessMs?: number } = {}) {
 function blockFact(req: SnapshotRequest, cells: ReturnType<typeof floorCells>) {
   const box = req.scope.kind === 'box' ? req.scope : { min: [-24, 48, -24] as const, max: [24, 80, 24] as const };
   const blocks = cells
+    .filter((c) => c.exposed !== false)
     .filter((c) =>
       c.pos[0] >= box.min[0] && c.pos[0] <= box.max[0] &&
       c.pos[1] >= box.min[1] && c.pos[1] <= box.max[1] &&
       c.pos[2] >= box.min[2] && c.pos[2] <= box.max[2])
-    .map((c) => ({ pos: c.pos, spec: c.spec, exposed: true }));
+    .map((c) => ({ pos: c.pos, spec: c.spec, exposed: true, ...(c.solid !== undefined ? { solid: c.solid } : {}) }));
   return fact(emptySnapshot({ serverTick: 100, blocks: blocks as WorldSnapshot['blocks'] }));
 }

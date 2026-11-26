@@ -803,12 +803,12 @@ export function resolveTarget(store: WorldStore, target: Target): Vec3 | undefin
       return [Math.floor(target.pos[0]), Math.floor(target.pos[1]), Math.floor(target.pos[2])];
     case 'object': {
       if (!self) return undefined;
-      return store.discoveryFor(self.dimension).get(target.handle)?.pos;
+      return store.resolveObject(target.handle)?.anchor;
     }
     case 'relative': {
       if (!self) return undefined;
       const base = target.from && target.from !== 'self'
-        ? store.discoveryFor(self.dimension).get(target.from)?.pos
+        ? store.resolveObject(target.from)?.anchor
         : self.pos;
       if (!base) return undefined;
       const step = target.steps ?? 1;

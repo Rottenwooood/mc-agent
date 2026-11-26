@@ -147,10 +147,10 @@ export function emptySnapshot(over: Partial<WorldSnapshot> = {}): WorldSnapshot 
 
 /** Simple flat floor of stone at `y`, exposed from above, for shell/scan tests. */
 export function floorCells(minX: number, maxX: number, y: number, minZ: number, maxZ: number) {
-  const out: Array<{ pos: [number, number, number]; spec: { id: string }; exposed: boolean }> = [];
+  const out: Array<{ pos: [number, number, number]; spec: { id: string }; solid?: boolean; exposed: boolean }> = [];
   for (let x = minX; x <= maxX; x++) {
     for (let z = minZ; z <= maxZ; z++) {
-      out.push({ pos: [x, y, z], spec: { id: 'minecraft:stone' }, exposed: true });
+      out.push({ pos: [x, y, z], spec: { id: 'minecraft:stone' }, solid: true, exposed: true });
     }
   }
   return out;

@@ -316,7 +316,7 @@ public final class HttpApi {
                 }
                 JsonObject b = new JsonObject();
                 b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
-                b.add("spec", JsonViews.spec(st, includeProps));
+                b.add("spec", JsonViews.spec(level, pos, st, includeProps));
                 b.addProperty("exposed", true);
                 blocks.add(b);
                 exposedPositions.add(pos.immutable());
@@ -341,7 +341,7 @@ public final class HttpApi {
                         if (emitted >= maxItems) { truncated = true; break; }
                         JsonObject b = new JsonObject();
                         b.add("pos", JsonViews.vec(n.getX(), n.getY(), n.getZ()));
-                        b.add("spec", JsonViews.spec(st, includeProps));
+                        b.add("spec", JsonViews.spec(level, n, st, includeProps));
                         b.addProperty("exposed", true);
                         blocks.add(b);
                         emitted += 1;
@@ -489,7 +489,7 @@ public final class HttpApi {
             JsonObject b = new JsonObject();
             b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
             b.addProperty("face", blockHit.getDirection().getName());
-            b.add("block", JsonViews.spec(level.getBlockState(pos), true));
+            b.add("block", JsonViews.spec(level, pos, level.getBlockState(pos), true));
             b.addProperty("dist", from.distanceTo(end));
             out.add("block", b);
         }

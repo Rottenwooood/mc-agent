@@ -201,11 +201,12 @@ export function snapshot(w: WireSnapshot): WorldSnapshot {
   if (w.self) out.self = selfState(w.self);
   if (w.blocks) {
     out.blocks = w.blocks.map((b) => {
-      const cell: { pos: Vec3; spec: BlockSpec; exposed?: boolean } = {
+      const cell: { pos: Vec3; spec: BlockSpec; exposed?: boolean; solid?: boolean } = {
         pos: vec3(b.pos),
         spec: blockSpec(b.spec),
       };
       if (b.exposed !== undefined) cell.exposed = b.exposed;
+      if (b.spec.solid !== undefined) cell.solid = b.spec.solid;
       return cell;
     });
   }

@@ -26,51 +26,8 @@ import type {
   VoxelStateOverride,
   WorldObject,
 } from './types.js';
-import { bboxOf, cardinalOf, clampText, directionOf, dist, heldLabel, key, timeOfDay } from './util.js';
-
-const BACKGROUND = new Set([
-  'minecraft:stone',
-  'minecraft:dirt',
-  'minecraft:grass_block',
-  'minecraft:deepslate',
-  'minecraft:netherrack',
-  'minecraft:sand',
-  'minecraft:gravel',
-  'minecraft:andesite',
-  'minecraft:diorite',
-  'minecraft:granite',
-  'minecraft:tuff',
-  'minecraft:calcite',
-  'minecraft:snow_block',
-  'minecraft:ice',
-]);
-
-const TOOL_FOR: ReadonlyArray<{ match: (id: string) => boolean; tool: string }> = [
-  { match: (id) => id.endsWith('_ore') || id.includes('stone') || id.includes('deepslate'), tool: 'pickaxe' },
-  { match: (id) => id.endsWith('_log') || id.endsWith('_wood') || id.endsWith('_planks'), tool: 'axe' },
-  { match: (id) => id.includes('dirt') || id.includes('sand') || id.includes('gravel') || id.includes('clay'), tool: 'shovel' },
-  { match: (id) => id.endsWith('_leaves') || id.includes('wool'), tool: 'shears' },
-];
-
-const FUNCTIONAL = new Set([
-  'minecraft:crafting_table',
-  'minecraft:furnace',
-  'minecraft:blast_furnace',
-  'minecraft:smoker',
-  'minecraft:chest',
-  'minecraft:barrel',
-  'minecraft:hopper',
-  'minecraft:anvil',
-  'minecraft:enchanting_table',
-  'minecraft:brewing_stand',
-  'minecraft:stonecutter',
-  'minecraft:loom',
-  'minecraft:cartography_table',
-  'minecraft:smithing_table',
-  'minecraft:grindstone',
-  'minecraft:composter',
-  'minecraft:cauldron',
-]);
+import { clampText, directionOf, dist, heldLabel, key, timeOfDay } from './util.js';
+import { BACKGROUND, FUNCTIONAL, projectObjects } from './objects.js';
 
 export class ObservationProjector {
   constructor(private readonly store: WorldStore) {}
@@ -286,62 +243,14 @@ export class ObservationProjector {
   }
 
   private _objects(self: SelfState, cells: ExposedCell[], focus: string): WorldObject[] {
-    const byKey = new Map(cells.map((c) => [key(c.pos), c]));
-    const seen = new Set<string>();
-    const objects: WorldObject[] = [];
-    const inventory = this.store.inventory?.value ?? [];
-    const haveTool = (tool: string | null): boolean =>
-      tool !== null && inventory.some((s) => normalizeId(s.item).includes(tool));
-    for (const cell of cells) {
-      if (seen.has(key(cell.pos))) continue;
-      const component: ExposedCell[] = [];
-      const queue = [cell];
-      seen.add(key(cell.pos));
-      while (queue.length > 0) {
-        const cur = queue.pop()!;
-        component.push(cur);
-        for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
-          const nk = key([cur.pos[0] + dx, cur.pos[1] + dy, cur.pos[2] + dz]);
-          if (seen.has(nk)) continue;
-          const next = byKey.get(nk);
-          if (!next) continue;
-          seen.add(nk);
-          queue.push(next);
-        }
-      }
-      const anchorCell = component.reduce((best, c) =>
-        dist(c.pos, self.pos) < dist(best.pos, self.pos) ? c : best,
-      );
-      const ids = new Map<string, number>();
-      for (const c of component) ids.set(normalizeId(c.spec.id), (ids.get(normalizeId(c.spec.id)) ?? 0) + 1);
-      const dominant = [...ids.entries()].sort((a, b) => b[1] - a[1])[0]![0];
-      const kind = classify(dominant, anchorCell.spec);
-      const [min, max] = bboxOf(component.map((c) => c.pos));
-      const tool = TOOL_FOR.find((t) => t.match(dominant))?.tool ?? null;
-      const danger = component.some((c) => this.store.hazards.isHazard(c.spec)) || component.some((c) => this._hazardAdjacent(c.pos));
-      const d = dist(anchorCell.pos, self.pos);
-      objects.push({
-        handle: `obj:${kind}:${anchorCell.pos.join(',')}`,
-        label: `${shortId(dominant)}×${component.length}`,
-        kind,
-        anchor: anchorCell.pos,
-        size: component.length,
-        dir: cardinalOf(anchorCell.pos[0] - self.feetCell[0], anchorCell.pos[2] - self.feetCell[2]),
-        edgeDist: round(d),
-        bbox: [min, max],
-        touchable: d <= 4.5,
-        losHint: d <= 4.5 ? 'likely' : 'unknown',
-        needTool: tool,
-        haveTool: haveTool(tool),
-        ...(stateSummary(anchorCell.spec) ? { stateSummary: stateSummary(anchorCell.spec)! } : {}),
-        hazardsAdjacent: danger,
-        cells: component.length,
-      });
-    }
-    return objects.sort((a, b) => {
-      const weight = focusWeight(b, focus) - focusWeight(a, focus);
-      return weight !== 0 ? weight : a.edgeDist - b.edgeDist;
-    });
+    return projectObjects(
+      cells,
+      self,
+      this.store.inventory?.value ?? [],
+      this.store.hazards,
+      (pos) => this._hazardAdjacent(pos),
+      focus,
+    );
   }
 
   private _hazardAdjacent(pos: Vec3): boolean {
@@ -470,36 +379,6 @@ function sectorOf(dx: number, dz: number): string {
   return names[idx]!;
 }
 
-function classify(id: string, spec: BlockSpec): string {
-  if (spec.fluid) return 'fluid';
-  if (id.endsWith('_ore') || id === 'minecraft:ancient_debris') return 'ore';
-  if (id.endsWith('_log') || id.endsWith('_wood')) return 'log';
-  if (/wheat|carrots|potatoes|beetroots|_crop/.test(id)) return 'crop';
-  if (id === 'minecraft:farmland') return 'farmland';
-  if (FUNCTIONAL.has(id)) return 'functional';
-  if (id.endsWith('_leaves')) return 'foliage';
-  if (BACKGROUND.has(id)) return 'terrain';
-  return 'object';
-}
-
-function focusWeight(obj: WorldObject, focus: string): number {
-  if (focus === 'mining') {
-    if (obj.kind === 'ore') return 100;
-    if (obj.kind === 'fluid' || obj.hazardsAdjacent) return 80;
-    if (obj.kind === 'log') return 30;
-  } else if (focus === 'farming') {
-    if (obj.kind === 'crop' || obj.kind === 'farmland') return 100;
-    if (obj.kind === 'fluid') return 70;
-  } else if (focus === 'building') {
-    if (obj.kind === 'functional') return 90;
-    if (obj.kind === 'object') return 60;
-  } else if (focus === 'combat') {
-    if (obj.hazardsAdjacent) return 50;
-    if (obj.kind === 'object' || obj.kind === 'terrain') return 40;
-  }
-  return 10 - obj.edgeDist;
-}
-
 function objectLine(obj: WorldObject): string {
   return [
     `- ${obj.handle}`,
@@ -518,12 +397,6 @@ function objectLine(obj: WorldObject): string {
   ]
     .filter(Boolean)
     .join(' ');
-}
-
-function stateSummary(spec: BlockSpec): string | undefined {
-  const entries = Object.entries(spec.props ?? {});
-  if (entries.length === 0) return undefined;
-  return entries.slice(0, 4).map(([k, v]) => `${k}=${v}`).join(',');
 }
 
 function summarizeInventory(slots: readonly InvItemStack[]): InventorySummary {

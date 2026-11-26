@@ -300,6 +300,25 @@ describe('L1Kernel', () => {
     }, { selfName });
   }
 
+  it('resolves the projected object handle through obs.inspect and action targets', async () => {
+    const world = kernelWorld();
+    world.cells.push({ pos: [2, 64, 0], spec: { id: 'minecraft:oak_log' }, solid: true, exposed: true });
+    await world.store.bootstrap();
+    world.bus.start();
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    const kernel = l1({ ...world, body, lease });
+    const look = await kernel.look({ detail: 'standard' });
+    const text = String((look.data as { text?: string } | undefined)?.text ?? '');
+    const handle = text.split('\n').find((line) => line.startsWith('- obj:log:'))!.slice(2).split(' ')[0]!;
+    const inspected = kernel.inspect({ kind: 'object', handle });
+    expect(inspected.effectStatus).toBe('pass');
+    expect((inspected.data as { pos?: number[] }).pos).toEqual([2, 64, 0]);
+    expect((inspected.data as { block?: { id?: string } }).block?.id).toBe('minecraft:oak_log');
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('returns HUD/delta consistently and refuses wall mining at the raycast precheck', async () => {
     const world = await boot();
     const kernel = l1(world);

@@ -24,6 +24,8 @@ export interface ExposedCell {
   spec: BlockSpec;
   /** Best-effort exposed normals; membership of `pos` itself is authoritative. */
   faces: Face[];
+  /** Authoritative collision presence from the observer; absent means not sampled. */
+  solid?: boolean;
 }
 
 export interface ShellSnapshot {

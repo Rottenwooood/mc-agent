@@ -115,20 +115,24 @@ export function directionOf(delta: [number, number, number]): Direction {
   return `${ns}-${ew}` as Direction;
 }
 
+export function dayPhase(dayTime: number): 'day' | 'night' {
+  const t = ((dayTime % 24000) + 24000) % 24000;
+  return t >= 13000 && t < 23000 ? 'night' : 'day';
+}
+
 export function timeOfDay(dayTime: number): string {
   const t = ((dayTime % 24000) + 24000) % 24000;
   const totalMinutes = Math.floor((t / 1000 + 6) * 60) % 1440;
   const hh = Math.floor(totalMinutes / 60).toString().padStart(2, '0');
   const mm = (totalMinutes % 60).toString().padStart(2, '0');
-  const phase = t >= 13000 && t < 23000 ? 'night' : 'day';
-  return `${phase} ${hh}:${mm}`;
+  return `${dayPhase(dayTime)} ${hh}:${mm}`;
 }
 
 export function heldLabel(stack: { item: string; count: number; meta?: { damage?: number; maxDamage?: number } } | null): string | null {
   if (!stack) return null;
   const m = stack.meta;
-  if (m?.damage !== undefined && m.maxDamage !== undefined) {
-    return `${stack.item}(${m.maxDamage - m.damage}/${m.maxDamage})`;
+  if (m?.maxDamage !== undefined) {
+    return `${stack.item}(${m.maxDamage - (m.damage ?? 0)}/${m.maxDamage})`;
   }
   return stack.item;
 }

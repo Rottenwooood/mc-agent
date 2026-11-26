@@ -23,7 +23,8 @@ const sendFrame = (frame) => {
 };
 const syncSelf = () => sendFrame({ kind: 'self_tick', tick: ++streamTick, dimension: 'minecraft:overworld', self: { ...self } });
 const blocks = [];
-for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) blocks.push({ pos: [x, 63, z], spec: { id: 'minecraft:stone' }, exposed: true });
+for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) blocks.push({ pos: [x, 63, z], spec: { id: 'minecraft:stone' }, solid: true, exposed: true });
+blocks.push({ pos: [2, 63, 0], spec: { id: 'minecraft:oak_log' }, solid: true, exposed: true });
 const worldPort = {
   async health() { return { ok: true, serverTick: 100, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 }; },
   async tags() { return fact({ blocks: {}, entities: {}, items: {} }); },
@@ -109,6 +110,27 @@ const look = await runtime.call('obs.look', { detail: 'brief' });
 if (look.effectStatus !== 'pass') throw new Error(`obs.look ${JSON.stringify(look)}`);
 const lookSchema = runtime.registry.get('obs.look')?.inputSchema;
 if (!lookSchema?.properties?.focus?.enum?.includes('mining')) throw new Error('obs.look focus is missing');
+const standard = await runtime.call('obs.look', { detail: 'standard' });
+const standardText = String(standard.data?.text ?? '');
+const objectLine = standardText.split('\n').find((line) => line.startsWith('- obj:log:'));
+if (!objectLine) throw new Error(`standard look did not project the log handle ${standardText.slice(0, 200)}`);
+const objectHandle = objectLine.slice(2).split(' ')[0];
+const objectInspect = await runtime.call('obs.inspect', { target: { kind: 'object', handle: objectHandle } });
+if (objectInspect.effectStatus !== 'pass' || objectInspect.data?.block?.id !== 'minecraft:oak_log') {
+  throw new Error(`object inspect ${JSON.stringify(objectInspect)}`);
+}
+aimCalls.length = 0;
+const objectAim = await runtime.call('body.motion.aim', { target: { kind: 'object', handle: objectHandle } });
+if (objectAim.effectStatus !== 'pass' || JSON.stringify(aimCalls.at(-1)) !== JSON.stringify({ pos: [2.5, 63.5, 0.5] })) {
+  throw new Error(`object aim ${JSON.stringify(aimCalls)}`);
+}
+const objectFlow = await runtime.call('flow.run', {
+  program: { name: 'lib.agent.object_target', steps: [{ op: 'call', action: 'obs.inspect', args: { target: { kind: 'object', handle: objectHandle } } }] },
+});
+if (objectFlow.controlStatus !== 'completed' || objectFlow.data?.block?.id !== 'minecraft:oak_log') {
+  throw new Error(`flow object target ${JSON.stringify(objectFlow)}`);
+}
+
 const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
 const mineSchema = runtime.registry.get('body.hand.mine')?.inputSchema;
@@ -318,6 +340,43 @@ const hudResult = await hudRun;
 const hudIds = (hudResult.hud?.alerts ?? []).map((a) => a.watchId).sort();
 if (hudIds.join(',') !== 'hud-child,hud-startup') throw new Error(`HUD alerts were lost or duplicated: ${JSON.stringify(hudIds)}`);
 if (hudResult.effectStatus !== 'unobservable') throw new Error('HUD assert did not report failure');
+
+// Flow assert recovery: a repaired predicate continues; a still-false or unknown predicate
+// reports the closed failure pair instead of silently passing. Subflows share the rule.
+const recovered = await runtime.call('flow.run', {
+  program: {
+    name: 'lib.agent.recover_ok',
+    steps: [
+      { op: 'let', name: 'ready', value: false },
+      { op: 'assert', predicate: { var: 'ready' }, onFail: 'recover', recover: [{ op: 'let', name: 'ready', value: true }] },
+      { op: 'call', action: 'obs.inventory', args: { detail: 'summary' } },
+    ],
+  },
+});
+if (recovered.controlStatus !== 'completed' || recovered.effectStatus !== 'no_op') {
+  throw new Error(`recovered assert ${JSON.stringify(recovered)}`);
+}
+const recoveredFalse = await runtime.call('flow.run', {
+  program: {
+    name: 'lib.agent.recover_false',
+    steps: [{ op: 'assert', predicate: false, onFail: 'recover', recover: [{ op: 'let', name: 'x', value: 1 }] }],
+  },
+});
+if (recoveredFalse.controlStatus !== 'completed' || recoveredFalse.effectStatus !== 'fail' || recoveredFalse.reason !== 'effect_not_observed') {
+  throw new Error(`false assert ${JSON.stringify(recoveredFalse)}`);
+}
+const subUnknownProgram = {
+  name: 'lib.agent.sub_unknown',
+  steps: [{ op: 'let', name: 'x', value: 1 }],
+  postconditions: [{ op: 'not', args: [1] }],
+};
+runtime.flow.define(subUnknownProgram);
+const subUnknown = await runtime.call('flow.run', {
+  program: { name: 'lib.agent.outer_unknown', steps: [{ op: 'call', action: 'lib.agent.sub_unknown' }] },
+});
+if (subUnknown.controlStatus !== 'completed' || subUnknown.effectStatus !== 'unobservable' || subUnknown.reason !== 'insufficient_evidence') {
+  throw new Error(`subflow unknown ${JSON.stringify(subUnknown)}`);
+}
 
 const budgeted = await runtime.call('flow.run', {
   program: { name: 'lib.agent.budget', budget: { maxSteps: 100 }, steps: [

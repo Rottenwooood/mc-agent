@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.mcagent.observer.mixin.AbstractFurnaceMenuAccessor;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
@@ -59,6 +60,13 @@ public final class JsonViews {
         o.add("before", spec(change.before(), true));
         o.add("after", spec(change.after(), true));
         o.addProperty("actor", change.actor());
+        return o;
+    }
+
+    /** Wire projection including the authoritative collision presence at one cell. */
+    public static JsonObject spec(ServerLevel level, BlockPos pos, BlockState state, boolean includeProps) {
+        JsonObject o = spec(state, includeProps);
+        o.addProperty("solid", !state.getCollisionShape(level, pos).isEmpty());
         return o;
     }
 

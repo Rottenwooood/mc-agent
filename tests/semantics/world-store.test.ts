@@ -17,7 +17,7 @@ function blockFact(req: SnapshotRequest, cells: ReturnType<typeof floorCells>, t
   return fact(
     emptySnapshot({
       serverTick: tick,
-      blocks: inside.map((c) => ({ pos: c.pos, spec: c.spec, exposed: true })),
+      blocks: inside.map((c) => ({ pos: c.pos, spec: c.spec, exposed: true, ...(c.solid !== undefined ? { solid: c.solid } : {}) })) as WorldSnapshot['blocks'],
     }),
     tick,
   );

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Cell, QuerySpec, TagTable, Vec3 } from '@mc-agent/schema';
 import { evalExpr } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
-import { HazardRegistry, key } from '@mc-agent/world/v2';
+import { HazardRegistry, heldLabel, key } from '@mc-agent/world/v2';
 import { fact, selfState } from '../helpers/fakePort.js';
 import { kernelWorld } from '../helpers/fakeWorld.js';
 
@@ -93,6 +93,49 @@ describe('QuerySpec observation queries', () => {
     expect(evalExpr({ query: { kind: 'crosshair' } }, { store })).toBeUndefined();
     bus.stop();
     store.stop();
+  });
+
+  it('keeps Kleene not, three air ids, observed collision and shared time/durability semantics', async () => {
+    const world = kernelWorld();
+    const replace = (pos: Vec3, spec: { id: string }, solid: boolean): void => {
+      const next = world.cells.filter((cell) => cell.pos[0] !== pos[0] || cell.pos[1] !== pos[1] || cell.pos[2] !== pos[2]);
+      next.push({ pos, spec, solid, exposed: true } as never);
+      world.cells.splice(0, world.cells.length, ...next);
+    };
+    replace([1, 64, 0], { id: 'minecraft:torch' }, false);
+    replace([2, 64, 0], { id: 'minecraft:cave_air' }, false);
+    replace([3, 64, 0], { id: 'minecraft:void_air' }, false);
+    await world.store.bootstrap();
+    world.bus.start();
+    world.port.frames.push({
+      kind: 'self_tick',
+      tick: 101,
+      dimension: 'minecraft:overworld',
+      self: selfState({ dayTime: 37000, mainHand: { item: 'minecraft:iron_pickaxe', count: 1, meta: { maxDamage: 250 } } }),
+    });
+    await sleep();
+
+    expect(evalExpr({ op: 'not', args: [1] }, { store: world.store })).toBeUndefined();
+    expect(evalExpr({ op: 'not', args: ['false'] }, { store: world.store })).toBeUndefined();
+    expect(evalExpr({ op: 'not', args: [false] }, { store: world.store })).toBe(true);
+    expect(evalExpr({ op: 'not', args: [true] }, { store: world.store })).toBe(false);
+
+    const prop = (pos: Vec3, kind: 'is_air' | 'is_solid') =>
+      evalExpr({ query: { kind: 'block_prop', pos, prop: kind } }, { store: world.store });
+    expect(prop([0, 64, 0], 'is_solid')).toBe(true);
+    expect(prop([1, 64, 0], 'is_solid')).toBe(false);
+    expect(prop([2, 64, 0], 'is_air')).toBe(true);
+    expect(prop([3, 64, 0], 'is_air')).toBe(true);
+    expect(prop([0, 64, 0], 'is_air')).toBe(false);
+    expect(prop([40, 64, 0], 'is_air')).toBeUndefined();
+    expect(prop([40, 64, 0], 'is_solid')).toBeUndefined();
+
+    expect(evalExpr({ query: { kind: 'self', field: 'time_of_day' } }, { store: world.store })).toBe('night');
+    expect(evalExpr({ query: { kind: 'self', field: 'held_durability_left' } }, { store: world.store })).toBe(250);
+    expect(heldLabel({ item: 'minecraft:iron_pickaxe', count: 1, meta: { maxDamage: 250 } })).toBe('minecraft:iron_pickaxe(250/250)');
+
+    world.bus.stop();
+    world.store.stop();
   });
 
   it('filters entities by view angle and sorts by distance or angle', async () => {

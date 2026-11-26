@@ -14,7 +14,7 @@ import type {
 } from '@mc-agent/schema';
 import { deltaHasChange, validateFlowParams } from '@mc-agent/schema';
 import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
-import type { WorldStore } from '@mc-agent/world/v2';
+import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
 import type { RawExecutionResult } from '@mc-agent/stdlib';
 import type { FlowActionInvoker, FlowActionResult } from './invoker.js';
@@ -47,6 +47,8 @@ export interface FlowEvaluatorOptions {
   budget?: FlowBudget;
   /** Resident-wide upper bound; a caller or program cannot exceed it. */
   hardLimit?: Partial<FlowBudget>;
+  /** Shared state-diff engine; defaults to one owned by this evaluator. */
+  diff?: StateDiffEngine;
 }
 
 export class FlowEvaluator {
@@ -56,6 +58,7 @@ export class FlowEvaluator {
   private knownActions: Set<string>;
   private readonly budget: Required<FlowBudget>;
   private readonly hardLimit: Required<FlowBudget>;
+  private readonly diff: StateDiffEngine;
   private steps = 0;
   private startTick = 0;
   private startWall = 0;
@@ -75,6 +78,7 @@ export class FlowEvaluator {
     this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name));
     this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
     this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
+    this.diff = opts.diff ?? new StateDiffEngine(opts.store);
     this.hud = opts.hud;
   }
 
@@ -212,6 +216,7 @@ export class FlowEvaluator {
           return this.failResult(prog.name ?? 'flow.run', tri === undefined ? 'insufficient_evidence' : 'precondition_failed', `precondition ${i} failed`);
         }
       }
+      const checkpoint = this.checkpoint();
       const outcome = await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
       if (outcome.result) this.mergeHud(outcome.result);
       if (outcome.failed || this.activeSignal.aborted || (outcome.result && !actionSucceeded(outcome.result))) {
@@ -238,8 +243,15 @@ export class FlowEvaluator {
           trace: this.trace,
         }, report) as CompoundActionResult;
       }
-      const effect = this.positive ? 'pass' : 'no_op';
-      return formatReport(this.raw(prog.name ?? 'flow.run', effect, 'completed', outcome.result?.data), report) as CompoundActionResult;
+      const delta = checkpoint ? this.finalDelta(checkpoint) : undefined;
+      const changed = delta !== undefined && deltaHasChange(delta);
+      const effect = changed || this.positive ? 'pass' : 'no_op';
+      const result = this.raw(prog.name ?? 'flow.run', effect, 'completed', outcome.result?.data);
+      if (delta) {
+        result.delta = delta;
+        if (changed) result.evidence = [...(result.evidence ?? []), { claim: 'state_changed', source: 'authoritative', value: true }];
+      }
+      return formatReport(result, report) as CompoundActionResult;
     } catch (e) {
       return this.failResult(prog.name ?? 'flow.run', 'backend_error', String((e as Error)?.message ?? e));
     }
@@ -288,12 +300,21 @@ export class FlowEvaluator {
           if (argError) return { failed: true, reason: 'precondition_failed' };
           const subVars = new Map<string, unknown>(Object.entries(defaults(sub.params, args)));
           for (const [i, expr] of (sub.preconditions ?? []).entries()) {
-            if (evalTri(expr, { store: this.opts.store, vars: subVars }) !== true) return { failed: true, reason: 'precondition_failed' };
+            const tri = evalTri(expr, { store: this.opts.store, vars: subVars });
+            if (tri === true) continue;
+            return { failed: true, reason: tri === undefined ? 'insufficient_evidence' : 'precondition_failed' };
           }
           const subOut = await this.execSteps(sub.steps, subVars, sub.name ?? stmt.action);
           if (subOut.failed || (subOut.result && !actionSucceeded(subOut.result))) return subOut;
           for (const [i, expr] of (sub.postconditions ?? []).entries()) {
-            if (evalTri(expr, { store: this.opts.store, vars: subVars }) !== true) return { failed: true, reason: 'effect_not_observed' };
+            const tri = evalTri(expr, { store: this.opts.store, vars: subVars });
+            if (tri === true) continue;
+            const reason = tri === undefined ? 'insufficient_evidence' : 'effect_not_observed';
+            return {
+              failed: true,
+              reason,
+              result: this.raw(stmt.action, tri === undefined ? 'unobservable' : 'fail', 'completed', subOut.result?.data, reason),
+            };
           }
           const subData = subOut.result?.data;
           result = subOut.result ?? this.raw(stmt.action, 'pass', 'completed', subData);
@@ -362,8 +383,19 @@ export class FlowEvaluator {
           if (tri === true) return {};
           if (i < (stmt.retries ?? 0)) await new Promise((r) => setTimeout(r, 50));
         }
-        if (stmt.onFail === 'recover' && stmt.recover) await this.execSteps(stmt.recover, vars, tool);
-        return { failed: true, reason: tri === undefined ? 'insufficient_evidence' : 'effect_not_observed' };
+        if (stmt.onFail === 'recover' && stmt.recover) {
+          const recovered = await this.execSteps(stmt.recover, vars, tool);
+          if (recovered.failed || (recovered.result && !actionSucceeded(recovered.result))) return recovered;
+          // Recovery is a repair, not a discharge: the original predicate must hold now.
+          tri = evalTri(stmt.predicate, { store: this.opts.store, vars });
+          if (tri === true) return {};
+        }
+        const reason = tri === undefined ? 'insufficient_evidence' : 'effect_not_observed';
+        return {
+          failed: true,
+          reason,
+          result: this.raw(tool, tri === undefined ? 'unobservable' : 'fail', 'completed', undefined, reason),
+        };
       }
       case 'guard': {
         const extra = stmt.extraInvariants ? evalExpr(stmt.extraInvariants, { store: this.opts.store, vars }) : [];
@@ -453,6 +485,23 @@ export class FlowEvaluator {
       this.startTick = savedTick;
       this.steps = savedSteps;
       Object.assign(this.budget, savedBudget);
+    }
+  }
+
+  private checkpoint(): StateCheckpoint | undefined {
+    try {
+      return this.diff.checkpoint();
+    } catch {
+      // Test doubles may not expose the full WorldStore surface.
+      return undefined;
+    }
+  }
+
+  private finalDelta(checkpoint: StateCheckpoint): ReturnType<StateDiffEngine['diff']> | undefined {
+    try {
+      return this.diff.diff(checkpoint);
+    } catch {
+      return undefined;
     }
   }
 

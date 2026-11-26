@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import type { MaybeFact, SnapshotRequest, WorldSnapshot } from '@mc-agent/schema';
+import { evalExpr, resolveTarget } from '@mc-agent/kernel';
 import { isUnknown } from '@mc-agent/schema';
 import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 
@@ -20,6 +21,8 @@ function world(): Cell[] {
     { pos: [1, 64, 3], spec: { id: 'minecraft:water', fluid: { amount: 4, falling: false, source: false } } },
     { pos: [2, 64, -2], spec: { id: 'minecraft:crafting_table' } },
     { pos: [1, 64, -1], spec: { id: 'minecraft:oak_stairs', props: { facing: 'north', half: 'bottom' } } },
+    { pos: [-6, 64, -1], spec: { id: 'minecraft:oak_log' } },
+    { pos: [-5, 64, -1], spec: { id: 'minecraft:coal_ore' } },
     { pos: [0, 65, 0], spec: { id: 'minecraft:air' } },
   ];
   const index = new Map(cells.map((c) => [c.pos.join(','), c]));
@@ -124,7 +127,7 @@ describe('ObservationProjector', () => {
     expect(brief.value.extended).toBe(false);
     expect(brief.value.text.length).toBeLessThanOrEqual(1200);
     expect(brief.value.text).toContain('look brief');
-    expect(brief.value.text).toContain('ores=2');
+    expect(brief.value.text).toContain('ores=3');
 
     const standard = await projector.projectLook();
     expect(isUnknown(standard)).toBe(false);
@@ -145,6 +148,61 @@ describe('ObservationProjector', () => {
       expect(JSON.stringify(tight.value).length).toBeLessThanOrEqual(436);
       expect(tight.value.omittedCount ?? 0).toBeGreaterThan(0);
     }
+    bus.stop();
+    store.stop();
+  });
+
+  it('shares one shell object identity across projection, targets and object_cells', async () => {
+    const { port, bus, store, projector } = await make();
+    const standard = await projector.projectLook();
+    expect(isUnknown(standard)).toBe(false);
+    if (isUnknown(standard)) return;
+    const lines = standard.value.text.split('\n').filter((line) => line.startsWith('- obj:'));
+    const handleFor = (kind: string, anchor: string): string => {
+      const line = lines.find((candidate) => candidate.includes(`obj:${kind}:${anchor}`));
+      expect(line).toBeDefined();
+      return line!.slice(2).split(' ')[0]!;
+    };
+    const logHandle = handleFor('log', '-6,64,-1');
+    const coalHandle = handleFor('ore', '-5,64,-1');
+    expect(logHandle).not.toBe(coalHandle);
+
+    const log = store.resolveObject(logHandle);
+    expect(log?.anchor).toEqual([-6, 64, -1]);
+    expect(log?.cells.map((cell) => cell.pos)).toEqual([[-6, 64, -1]]);
+    const oldLogHandle = handleFor('log', '-3,64,-1');
+    expect(store.resolveObject(oldLogHandle)?.cells.map((cell) => cell.pos).sort()).toEqual([[-3, 64, -1], [-3, 65, -1]]);
+    const coal = store.resolveObject(coalHandle);
+    expect(coal?.anchor).toEqual([-5, 64, -1]);
+    expect(coal?.cells.map((cell) => cell.pos)).toEqual([[-5, 64, -1]]);
+
+    expect(resolveTarget(store, { kind: 'object', handle: logHandle })).toEqual([-6, 64, -1]);
+    const cells = evalExpr({ query: { kind: 'object_cells', handle: logHandle } }, { store });
+    expect(cells).toEqual([{ pos: [-6, 64, -1], spec: { id: 'minecraft:oak_log' }, index: 0 }]);
+
+    // An old coordinate/dimension handle is not a lookup key into fresh shell state.
+    expect(store.resolveObject(coalHandle.replace('obj:ore:', 'obj:log:'))).toBeUndefined();
+    expect(store.resolveObject(logHandle.replace(/:[^:]+$/, ':stale'))).toBeUndefined();
+
+    // A real shell refresh that removes the object invalidates its previous handle.
+    const all = world();
+    const original = port.snapshotHandler;
+    port.snapshotHandler = (req) => {
+      if (!req.want.includes('blocks')) return original(req);
+      const box = req.scope.kind === 'box' ? req.scope : { min: [-24, 48, -24] as const, max: [24, 80, 24] as const };
+      const blocks = all
+        .filter((c) => c.pos[0] !== -6 || c.pos[1] !== 64 || c.pos[2] !== -1)
+        .filter((c) => c.pos[0] >= box.min[0] && c.pos[0] <= box.max[0] && c.pos[1] >= box.min[1] && c.pos[1] <= box.max[1] && c.pos[2] >= box.min[2] && c.pos[2] <= box.max[2])
+        .map((c) => ({ pos: c.pos, spec: c.spec, exposed: true }));
+      return fact(emptySnapshot({ serverTick: 100, blocks }));
+    };
+    await store.activeShell!.refresh(store.self!.value.feetCell);
+    expect(store.resolveObject(logHandle)).toBeUndefined();
+    bus.start();
+    port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:the_nether', self: selfState({ dimension: 'minecraft:the_nether' }) });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(store.activeShell?.dimension).toBe('minecraft:the_nether');
+    expect(store.resolveObject(oldLogHandle)).toBeUndefined();
     bus.stop();
     store.stop();
   });

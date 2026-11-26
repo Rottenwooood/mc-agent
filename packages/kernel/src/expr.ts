@@ -3,7 +3,7 @@
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
 import { cardinalBasis, isUnknown, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
-import { DEFAULT_RAYCAST_DISTANCE, type WorldStore } from '@mc-agent/world/v2';
+import { DEFAULT_RAYCAST_DISTANCE, dayPhase, isAirSpec, type WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
   readonly store: WorldStore;
@@ -77,8 +77,10 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       if (args.some((v: unknown) => v === true)) return true;
       return args.every((v: unknown) => v === false) ? false : undefined;
     }
-    case 'not':
-      return args[0] === undefined ? undefined : !asTri(args[0]);
+    case 'not': {
+      const tri = asTri(args[0]);
+      return tri === undefined ? undefined : !tri;
+    }
     case 'coalesce':
       return args.find((v: unknown) => v !== undefined);
     case 'floor':
@@ -261,10 +263,10 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const f = store.blockAt(pos);
       if (isUnknown(f)) return undefined;
       const spec = f.value;
-      if (q.prop === 'is_air') return normalizeId(spec.id) === 'minecraft:air';
+      if (q.prop === 'is_air') return isAirSpec(spec);
       if (q.prop === 'is_fluid') return spec.fluid !== undefined;
       if (q.prop === 'is_hazard') return store.hazards.isHazard(spec);
-      return !normalizeId(spec.id).endsWith('air') && !store.hazards.isFluid(spec);
+      return store.solidAt?.(pos);
     }
     case 'crosshair': {
       // The evaluator is synchronous and side-effect free: it reads the last crosshair-only
@@ -332,29 +334,8 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     }
     case 'object_cells': {
       const handle = evalExpr(q.handle, ctx);
-      if (typeof handle !== 'string' || !store.activeShell?.ready) return [];
-      const parts = handle.split(':');
-      const anchor = parts.slice(-1)[0]?.split(',').map(Number);
-      if (!anchor || anchor.length !== 3 || anchor.some((n) => !Number.isFinite(n))) return [];
-      const seed = store.activeShell.get([anchor[0]!, anchor[1]!, anchor[2]!]);
-      if (!seed) return [];
-      const id = normalizeId(seed.spec.id);
-      const byKey = new Map(store.activeShell.all().map((c) => [c.pos.join(','), c]));
-      const seen = new Set<string>();
-      const out: Array<{ pos: Vec3; spec: BlockSpec; index: number }> = [];
-      const queue = [seed];
-      while (queue.length > 0) {
-        const cell = queue.pop()!;
-        const k = cell.pos.join(',');
-        if (seen.has(k) || normalizeId(cell.spec.id) !== id) continue;
-        seen.add(k);
-        out.push({ pos: cell.pos, spec: cell.spec, index: out.length });
-        for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] as const) {
-          const next = byKey.get(`${cell.pos[0]+dx},${cell.pos[1]+dy},${cell.pos[2]+dz}`);
-          if (next) queue.push(next);
-        }
-      }
-      return out;
+      if (typeof handle !== 'string') return [];
+      return store.objectCells(handle);
     }
     case 'area_cells': {
       const anchor = vec(evalExpr(q.anchor, ctx));
@@ -510,7 +491,7 @@ function selfField(store: WorldStore, field: SelfField): unknown {
     case 'held_item': return self.mainHand?.item ?? null;
     case 'held_durability_left': {
       const m = self.mainHand?.meta;
-      return m?.damage !== undefined && m.maxDamage !== undefined ? m.maxDamage - m.damage : undefined;
+      return m?.maxDamage !== undefined ? m.maxDamage - (m.damage ?? 0) : undefined;
     }
     case 'tick': return store.serverTick;
     case 'yaw': return self.yaw;
@@ -523,7 +504,7 @@ function selfField(store: WorldStore, field: SelfField): unknown {
     case 'light': return self.light;
     case 'dimension': return self.dimension;
     case 'weather': return self.weather;
-    case 'time_of_day': return self.dayTime >= 13000 && self.dayTime < 23000 ? 'night' : 'day';
+    case 'time_of_day': return dayPhase(self.dayTime);
   }
 }
 

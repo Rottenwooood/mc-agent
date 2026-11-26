@@ -18,6 +18,8 @@ export interface WireBlockSpec {
   id: string;
   props?: Record<string, string>;
   fluid?: WireFluid;
+  /** Authoritative collision presence sampled by the server observer. */
+  solid?: boolean;
 }
 
 export interface WireItem {

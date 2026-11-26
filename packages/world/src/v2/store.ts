@@ -4,6 +4,7 @@
 import type {
   BlockSpec,
   Box,
+  Cell,
   Coverage,
   EntityFact,
   EventCursor,
@@ -27,6 +28,7 @@ import type { EventBus } from './eventBus.js';
 import { DiscoveryGraph } from './discovery.js';
 import { HazardRegistry } from './hazard.js';
 import { SurfaceShell, computeFaces } from './surfaceShell.js';
+import { resolveObjectHandle, type ResolvedObject } from './objects.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
 import { expandBox, inBox, isAirSpec, key } from './util.js';
 
@@ -549,7 +551,10 @@ export class WorldStore implements ShellSource {
     });
     if (isUnknown(res)) return res;
     if (!res.value.coverage.loaded) return unknown('region not loaded');
-    const cells: ExposedCell[] = (res.value.blocks ?? []).map((b) => ({ pos: b.pos, spec: b.spec, faces: [] }));
+    const cells: ExposedCell[] = (res.value.blocks ?? []).map((b) => {
+      const raw = b as typeof b & { solid?: boolean };
+      return { pos: b.pos, spec: b.spec, faces: [], ...(raw.solid !== undefined ? { solid: raw.solid } : {}) };
+    });
     return {
       value: { tick: res.value.serverTick, cells, truncated: res.value.coverage.truncated },
       source: 'authoritative',
@@ -630,6 +635,32 @@ export class WorldStore implements ShellSource {
 
   getCell(pos: Vec3): ExposedCell | undefined {
     return this.isFresh() ? this.activeShell?.get(pos) : undefined;
+  }
+
+  /** Resolve an object handle against the current dimension's live exposed shell only. */
+  resolveObject(handle: string): ResolvedObject | undefined {
+    const self = this.self?.value;
+    if (!self) return undefined;
+    const shell = this.shells.get(self.dimension);
+    if (!shell?.ready) return undefined;
+    return resolveObjectHandle(handle, self.dimension, shell.all());
+  }
+
+  /** Object cells in the same order and membership as a successful handle resolution. */
+  objectCells(handle: string): Cell[] {
+    const object = this.resolveObject(handle);
+    return object ? object.cells.map((cell, index) => ({ pos: cell.pos, spec: cell.spec, index })) : [];
+  }
+
+  /** Authoritative collision presence for one observed cell; absent evidence stays Unknown. */
+  solidAt(pos: Vec3): boolean | undefined {
+    if (!this.isFresh()) return undefined;
+    const shell = this.activeShell;
+    if (!shell?.ready || !shell.covers({ min: pos, max: pos })) return undefined;
+    const cell = shell.get(pos);
+    if (cell) return cell.solid;
+    if (shell.airAt(pos)) return false;
+    return undefined;
   }
 
   /** The shell lexically, then the recent change log; both bounded by dimension and coverage. */

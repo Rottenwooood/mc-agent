@@ -12,6 +12,8 @@ export { StateDiffEngine } from './diff.js';
 export { planRecipe } from './recipes.js';
 export type { RecipePlan, RecipeMissing } from './recipes.js';
 export { ObservationProjector } from './projector.js';
+export { classifyBlock, objectHandle, parseObjectHandle, resolveObjectHandle } from './objects.js';
+export type { ParsedObjectHandle, ResolvedObject } from './objects.js';
 export { DiscoveryGraph } from './discovery.js';
 export type { DiscoveryEntry, DiscoveryKind, DiscoveryQuery } from './discovery.js';
 export type {
@@ -33,4 +35,4 @@ export type {
   WorldDiff,
   WorldObject,
 } from './types.js';
-export { key, inBox, expandBox, boxDiff, dist, timeOfDay } from './util.js';
+export { key, inBox, expandBox, boxDiff, dist, dayPhase, timeOfDay, heldLabel, isAirSpec } from './util.js';
