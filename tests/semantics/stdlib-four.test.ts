@@ -1009,3 +1009,47 @@ describe('S15 L2 interaction approach regressions', () => {
     expect(kernel.walked).toContainEqual([10, 64, 0]);
   });
 });
+
+
+describe('S15 L2 mining tool and hazard regressions', () => {
+  class ToolKernel extends FakeKernel {
+    readonly selected: number[] = [];
+    constructor(private readonly toolStore: FakeStore) { super(toolStore); }
+    override async select(slot: number): Promise<ActionResult> {
+      this.selected.push(slot);
+      const stack = this.toolStore.inventory.value.find((s) => s.invSlot === slot);
+      if (stack) this.toolStore.self.value.mainHand = { item: stack.item, count: 1 };
+      return actionOk('body.hand.select');
+    }
+    override async mine(pos: Vec3): Promise<ActionResult> {
+      this.toolStore.blocks.set(pos.join(','), { id: 'minecraft:air' });
+      return actionOk('body.hand.mine');
+    }
+  }
+
+  it('chooses an axe for a log instead of a pickaxe', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 },
+      { invSlot: 1, item: 'minecraft:iron_axe', count: 1 },
+    ]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stripped_oak_log' });
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.selected).toContain(1);
+    expect(store.self.value.mainHand?.item).toBe('minecraft:iron_axe');
+  });
+
+  it('rejects a target adjacent to a hazard before mining', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('0,64,0', { id: 'minecraft:stone' });
+    store.blocks.set('0,65,0', { id: 'minecraft:lava' });
+    store.hazards = { isHazard: (b) => b.id.includes('lava'), isFluid: (b) => !!b.fluid };
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
+    expect(result.reason).toBe('blocked_by_obstacle');
+    expect(kernel.selected).toHaveLength(0);
+  });
+});

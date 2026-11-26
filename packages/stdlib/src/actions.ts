@@ -75,6 +75,45 @@ function checkActive(ctx: L2Context): void {
 }
 const AIR = new Set(['minecraft:air', 'minecraft:cave_air', 'minecraft:void_air']);
 
+type ToolKind = 'pickaxe' | 'axe' | 'shovel' | 'hoe';
+
+const TOOL_IDS: Record<ToolKind, string[]> = {
+  pickaxe: ['minecraft:netherite_pickaxe', 'minecraft:diamond_pickaxe', 'minecraft:iron_pickaxe', 'minecraft:stone_pickaxe', 'minecraft:golden_pickaxe', 'minecraft:wooden_pickaxe'],
+  axe: ['minecraft:netherite_axe', 'minecraft:diamond_axe', 'minecraft:iron_axe', 'minecraft:stone_axe', 'minecraft:golden_axe', 'minecraft:wooden_axe'],
+  shovel: ['minecraft:netherite_shovel', 'minecraft:diamond_shovel', 'minecraft:iron_shovel', 'minecraft:stone_shovel', 'minecraft:golden_shovel', 'minecraft:wooden_shovel'],
+  hoe: ['minecraft:netherite_hoe', 'minecraft:diamond_hoe', 'minecraft:iron_hoe', 'minecraft:stone_hoe', 'minecraft:golden_hoe', 'minecraft:wooden_hoe'],
+};
+
+function toolKindForBlock(id: string): ToolKind | undefined {
+  const block = normalizeId(id);
+  if (block.includes('log') || block.includes('wood') || block.includes('planks') || block.includes('stem') || block.includes('hyphae')) return 'axe';
+  if (block.includes('stone') || block.includes('ore') || block.includes('deepslate') || block.includes('obsidian') || block.includes('netherite') || block.includes('brick')) return 'pickaxe';
+  if (block.includes('dirt') || block.includes('grass') || block.includes('sand') || block.includes('gravel') || block.includes('clay') || block.includes('snow') || block.includes('soul')) return 'shovel';
+  if (block.includes('wheat') || block.includes('carrot') || block.includes('potato') || block.includes('beetroot')) return 'hoe';
+  return undefined;
+}
+
+function toolRank(item: string): number {
+  const id = normalizeId(item);
+  if (id.includes('netherite')) return 6;
+  if (id.includes('diamond')) return 5;
+  if (id.includes('iron')) return 4;
+  if (id.includes('stone')) return 3;
+  if (id.includes('golden')) return 2;
+  if (id.includes('wooden')) return 1;
+  return 0;
+}
+
+function hazardNeighbor(ctx: L2Context, pos: Vec3): { pos: Vec3; id: string } | undefined {
+  for (const d of [[0,0,0],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] as const) {
+    const p: Vec3 = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+    const f = ctx.store.blockAt(p);
+    if (isUnknown(f) || !ctx.store.hazards.isHazard(f.value)) continue;
+    return { pos: p, id: normalizeId(f.value.id) };
+  }
+  return undefined;
+}
+
 function succeeded(r: ActionResult): boolean {
   return r.controlStatus === 'completed' && (r.effectStatus === 'pass' || r.effectStatus === 'no_op');
 }
@@ -530,15 +569,16 @@ export async function equip(
   const dest = args.dest ?? 'hand';
   let candidates = inv.filter((s) => matchItem(s, args.item, ctx));
   if (args.bestForBlock) {
-    // Prefer tools whose item name contains a conventional tool suffix; good enough for
-    // the shared item model, and deterministic when several candidates remain.
-    const block = normalizeId(args.bestForBlock);
-    const hint = block.includes('log') || block.includes('wood') ? 'axe'
-      : block.includes('stone') || block.includes('ore') ? 'pickaxe'
-      : block.includes('dirt') || block.includes('sand') ? 'shovel' : 'sword';
-    candidates = [...candidates].sort((a, b) => Number(normalizeId(b.item).includes(hint)) - Number(normalizeId(a.item).includes(hint)));
+    const hint = toolKindForBlock(args.bestForBlock);
+    const matched = hint ? [`minecraft:${hint}`] : [];
+    candidates = [...candidates].sort((a, b) => {
+      const hintDelta = Number(matched.some((m) => normalizeId(b.item).includes(m.split(':')[1]!)))
+        - Number(matched.some((m) => normalizeId(a.item).includes(m.split(':')[1]!)));
+      return hintDelta || toolRank(b.item) - toolRank(a.item);
+    });
   }
-  const stack = candidates.find((s) => s.count > 0);
+  const undamaged = candidates.filter((s) => !(s.meta?.damage !== undefined && s.meta.maxDamage !== undefined && s.meta.damage >= s.meta.maxDamage - 1));
+  const stack = (undamaged.length > 0 ? undamaged : candidates).find((s) => s.count > 0);
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${String(args.item)} in inventory`);
 
   const beforeSelf = ctx.store.self?.value;
@@ -689,20 +729,40 @@ export async function mineBlock(
   const before = ctx.store.blockAt(pos);
   if (isUnknown(before)) return fail(tool, hud, 'insufficient_evidence', before.reason);
   if (AIR.has(normalizeId(before.value.id))) return noOp(tool, hud, { resolvedPos: pos });
+  const danger = hazardNeighbor(ctx, pos);
+  if (danger) return fail(tool, hud, 'blocked_by_obstacle', `target is adjacent to hazard ${danger.id} at ${danger.pos.join(',')}`);
   if (args.equipBest !== false) {
-    const equipped = await equip(ctx, { item: { kind: 'any_of', ids: ['minecraft:iron_pickaxe', 'minecraft:diamond_pickaxe', 'minecraft:stone_pickaxe', 'minecraft:wooden_pickaxe'] }, dest: 'hand', bestForBlock: before.value.id });
-    if (!succeeded(equipped) && args.equipBest) return equipped;
+    const kind = toolKindForBlock(before.value.id);
+    if (kind) {
+      const equipped = await equip(ctx, { item: { kind: 'any_of', ids: TOOL_IDS[kind] }, dest: 'hand', bestForBlock: before.value.id });
+      if (!succeeded(equipped)) return equipped;
+    }
   }
   if (args.autoApproach !== false) {
     const approached = await approach(ctx, tool, hud, pos);
     if (approached) return approached;
   }
-  const ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
+  let ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
   if (isUnknown(ray)) return fail(tool, hud, 'insufficient_evidence', ray.reason);
-  if (ray.value.block && !samePos(ray.value.block.pos, pos) && args.breakThrough) {
-    const blocker = ray.value.block;
-    const cleared = await ctx.kernel.mine(blocker.pos);
-    if (!succeeded(cleared)) return fail(tool, cleared.hud, cleared.reason ?? 'blocked_by_obstacle', cleared.reasonDetail ?? 'blocker not cleared');
+  if (ray.value.block && !samePos(ray.value.block.pos, pos)) {
+    if (!args.breakThrough) return fail(tool, hud, 'blocked_by_obstacle', 'raycast hit another block');
+    let cleared = 0;
+    while (ray.value.block && !samePos(ray.value.block.pos, pos) && cleared < 4) {
+      const blocker = ray.value.block;
+      const blockerSpec = ctx.store.blockAt(blocker.pos);
+      if (isUnknown(blockerSpec)) return fail(tool, hud, 'insufficient_evidence', blockerSpec.reason);
+      if (ctx.store.hazards.isHazard(blockerSpec.value) || ctx.store.hazards.isFluid(blockerSpec.value)) {
+        return fail(tool, hud, 'blocked_by_obstacle', `blocker ${normalizeId(blockerSpec.value.id)} is dangerous`);
+      }
+      const removed = await ctx.kernel.mine(blocker.pos, blocker.face);
+      if (!succeeded(removed)) return fail(tool, removed.hud, removed.reason ?? 'blocked_by_obstacle', removed.reasonDetail ?? 'blocker not cleared');
+      cleared += 1;
+      ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
+      if (isUnknown(ray)) return fail(tool, hud, 'insufficient_evidence', ray.reason);
+    }
+    if (ray.value.block && !samePos(ray.value.block.pos, pos)) {
+      return fail(tool, hud, 'blocked_by_obstacle', `still occluded after clearing ${cleared} blocks`);
+    }
   }
   const mined = await ctx.kernel.mine(pos, ray.value.block?.face);
   if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'mine rejected');
