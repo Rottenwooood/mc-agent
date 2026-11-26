@@ -5,7 +5,7 @@ export const BLUEPRINT3D: FlowProgram = {
   name: 'lib.std.blueprint3d',
   params: {
     origin: { kind: 'vec3', required: true },
-    grid: { kind: 'array', required: true, items: { kind: 'array', items: { kind: 'array', items: { kind: 'block_spec' } } } },
+    grid: { kind: 'array', required: true, items: { kind: 'array', items: { kind: 'array', items: { kind: 'block_spec', nullable: true } } } },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   steps: [

@@ -37,7 +37,10 @@ export function validateParamValue(schema: ParamSchema, value: unknown): boolean
     case 'cardinal_dir':
       return typeof value === 'string' && ['north', 'east', 'south', 'west'].includes(value);
     case 'block_spec':
-      return isRecord(value) && typeof value.id === 'string' && (value.props === undefined || isRecord(value.props));
+      return isRecord(value)
+        && Object.keys(value).every((key) => key === 'id' || key === 'props')
+        && typeof value.id === 'string'
+        && (value.props === undefined || isRecord(value.props));
     case 'target':
     case 'guard_spec':
       return isRecord(value);
@@ -47,10 +50,13 @@ export function validateParamValue(schema: ParamSchema, value: unknown): boolean
         && value.every((item) => validateParamValue(schema.items, item));
     case 'object':
       if (!isRecord(value)) return false;
+      for (const key of Object.keys(value)) {
+        if (!(key in schema.properties)) return false;
+      }
       for (const [key, property] of Object.entries(schema.properties)) {
         const current = value[key];
         if (current === undefined) {
-          if (property.required && property.default === undefined) return false;
+          if (property.required) return false;
           continue;
         }
         if (!validateParamValue(property, current)) return false;
@@ -68,7 +74,7 @@ export function validateFlowParams(
 ): string | null {
   for (const [name, schema] of Object.entries(params ?? {})) {
     if (args[name] === undefined) {
-      if (schema.required && schema.default === undefined) return `missing parameter ${name}`;
+      if (schema.required) return `missing parameter ${name}`;
       continue;
     }
     if (!validateParamValue(schema, args[name])) return `invalid parameter ${name}`;

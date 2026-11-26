@@ -162,6 +162,13 @@ describe('S14 four special acceptance paths', () => {
     });
     expect(result.effectStatus).toBe('pass');
     expect(placed).toEqual(['0,64,0', '1,64,0']);
+
+    const sparse = await flow.run('lib.std.blueprint3d', {
+      origin: [0, 64, 0],
+      grid: [[[null]]],
+    });
+    expect(sparse.controlStatus).toBe('completed');
+    expect(placed).toEqual(['0,64,0', '1,64,0']);
   });
 
   it('act.work.smelt_load registers an async timer-or-dark watcher without holding the body', async () => {

@@ -37,5 +37,12 @@ describe('ParamSchema shared expansion and validation', () => {
     expect(validateParamValue(schema, { nested: {} })).toBe(false);
     expect(validateFlowParams({ n: { kind: 'integer', required: true } }, { n: 2 })).toBeNull();
     expect(validateFlowParams({ n: { kind: 'integer', required: true } }, {})).toMatch(/missing/);
+
+    const closed: ParamSchema = { kind: 'object', properties: { amount: { kind: 'integer', required: true, default: 1 } } };
+    const json = paramSchemaToJsonSchema(closed);
+    expect(json.required).toEqual(['amount']);
+    expect(validateParamValue(closed, {})).toBe(false);
+    expect(validateParamValue(closed, { amount: 1, extra: true })).toBe(false);
+    expect(validateFlowParams({ amount: { kind: 'integer', required: true, default: 1 } }, {})).toMatch(/missing/);
   });
 });
