@@ -15,6 +15,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -134,18 +135,30 @@ public final class ControlSocketServer {
                 JsonObject args = frame.has("args") && frame.get("args").isJsonObject()
                         ? frame.getAsJsonObject("args") : new JsonObject();
                 if (id == 0 && "motion.stop".equals(op)) {
+                    // A stop is a barrier: do not read/dispatch the next request until the
+                    // client thread has cancelled the active task and enqueued this ACK.
+                    CountDownLatch acked = new CountDownLatch(1);
                     mc.execute(() -> {
-                        dispatcher.cancelActive();
-                        actions.stopMotion();
-                        JsonObject ack = new JsonObject();
-                        ack.addProperty("id", 0);
-                        JsonObject receipt = new JsonObject();
-                        receipt.addProperty("accepted", true);
-                        receipt.addProperty("code", "ok");
-                        receipt.addProperty("detail", "motion stopped");
-                        ack.add("receipt", receipt);
-                        send(ack, conn);
+                        try {
+                            dispatcher.cancelActive();
+                            actions.stopMotion();
+                            JsonObject ack = new JsonObject();
+                            ack.addProperty("id", 0);
+                            JsonObject receipt = new JsonObject();
+                            receipt.addProperty("accepted", true);
+                            receipt.addProperty("code", "ok");
+                            receipt.addProperty("detail", "motion stopped");
+                            ack.add("receipt", receipt);
+                            send(ack, conn);
+                        } finally {
+                            acked.countDown();
+                        }
                     });
+                    try {
+                        acked.await(2000, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                     continue;
                 }
                 dispatch(id, op, args, conn);
