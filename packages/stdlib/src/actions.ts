@@ -702,7 +702,25 @@ export async function trade(
   const tool = 'act.work.trade';
   const hud = ctx.hud();
   let entityId = args.entityId;
-  if (entityId === undefined && args.target?.kind === 'entity') entityId = args.target.id;
+  if (entityId === undefined && args.target?.kind === 'entity') {
+    if (args.target.id !== undefined) {
+      entityId = args.target.id;
+    } else {
+      const selfPos = ctx.store.self?.value?.pos;
+      const radius = args.target.radius ?? 16;
+      const wantedType = args.target.type ? normalizeId(args.target.type) : undefined;
+      const match = ctx.store.entityList()
+        .filter((e) => (!wantedType || normalizeId(e.type) === wantedType)
+          && (!selfPos || Math.hypot(e.pos[0] - selfPos[0], e.pos[1] - selfPos[1], e.pos[2] - selfPos[2]) <= radius))
+        .sort((a, b) => {
+          if (!selfPos) return a.id - b.id;
+          return Math.hypot(a.pos[0] - selfPos[0], a.pos[1] - selfPos[1], a.pos[2] - selfPos[2])
+            - Math.hypot(b.pos[0] - selfPos[0], b.pos[1] - selfPos[1], b.pos[2] - selfPos[2]);
+        })[0];
+      if (!match) return fail(tool, hud, 'insufficient_evidence', 'trade entity target did not match any observed entity');
+      entityId = match.id;
+    }
+  }
   if (entityId === undefined) return fail(tool, hud, 'precondition_failed', 'trade needs entityId or entity target');
   const entityPos = resolveTarget(ctx.store, { kind: 'entity', id: entityId });
   if (!entityPos) return fail(tool, hud, 'insufficient_evidence', 'trade entity is not observed');
@@ -949,15 +967,16 @@ export async function equip(
 
 export async function placeBlock(
   ctx: L2Context,
-  args: { target: Target; block: BlockSpec; autoApproach?: boolean; replaceExisting?: boolean; sneak?: boolean; selfOverlap?: 'retreat' | 'abort' },
+  args: { target: Target; block: BlockSpec | string; autoApproach?: boolean; replaceExisting?: boolean; sneak?: boolean; selfOverlap?: 'retreat' | 'abort' },
 ): Promise<RawExecutionResult> {
   const tool = 'act.block.place';
   const hud = ctx.hud();
+  const blockSpec: BlockSpec = typeof args.block === 'string' ? { id: args.block } : args.block;
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
   const before = ctx.store.blockAt(pos);
   if (!isUnknown(before)) {
-    if (matchBlockSpec(before.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
+    if (matchBlockSpec(before.value, blockSpec)) return noOp(tool, hud, { resolvedPos: pos });
     if (!AIR.has(normalizeId(before.value.id)) && !args.replaceExisting) {
       return fail(tool, hud, 'precondition_failed', 'target is occupied');
     }
@@ -972,7 +991,7 @@ export async function placeBlock(
   // explicit cell before mining or placing.
   const current = ctx.store.blockAt(pos);
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
-  if (matchBlockSpec(current.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
+  if (matchBlockSpec(current.value, blockSpec)) return noOp(tool, hud, { resolvedPos: pos });
   if (!AIR.has(normalizeId(current.value.id)) && !args.replaceExisting) {
     return fail(tool, hud, 'precondition_failed', 'target is occupied');
   }
@@ -1001,11 +1020,11 @@ export async function placeBlock(
     }
   }
 
-  if (args.block.props?.facing) {
+  if (blockSpec.props?.facing) {
     const horizontal: Record<string, Vec3> = {
       north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0],
     };
-    const d = horizontal[args.block.props.facing];
+    const d = horizontal[blockSpec.props.facing];
     if (d) {
       // Player look direction determines the placed stair's facing; stand on the
       // opposite side so the look ray points along the requested facing.
@@ -1020,7 +1039,7 @@ export async function placeBlock(
       }
     }
   }
-  const item = normalizeId(args.block.id);
+  const item = normalizeId(blockSpec.id);
   const inv = inventory(ctx);
   const stack = inv.find((s) => sameItem(s, item) && s.count > 0);
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${item} in inventory`);
@@ -1030,7 +1049,7 @@ export async function placeBlock(
   const selected = await ctx.kernel.select(stack.invSlot < 9 ? stack.invSlot : 0);
   if (!succeeded(selected)) return fail(tool, hud, 'precondition_failed', selected.reasonDetail ?? 'select block failed');
 
-  const half = args.block.props?.half ?? args.block.props?.type;
+  const half = blockSpec.props?.half ?? blockSpec.props?.type;
   const side: Array<[Vec3, Face]> = [
     [[0, 0, -1], 'south'], [[0, 0, 1], 'north'], [[-1, 0, 0], 'east'], [[1, 0, 0], 'west'],
   ];
@@ -1051,7 +1070,7 @@ export async function placeBlock(
   const sneak = args.sneak ?? true;
   const placed = await ctx.kernel.useBlock(ref.pos, ref.face, { hitUv: uv, sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
-  const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, args.block), 1500);
+  const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, blockSpec), 1500);
   if (!after) {
     const now = ctx.store.blockAt(pos);
     if (isUnknown(now)) return fail(tool, hud, 'insufficient_evidence', now.reason);

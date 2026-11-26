@@ -63,7 +63,7 @@ describe('Flow Expr normalization', () => {
       invoke: async (name) => ({ tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: {} as never }),
     };
     const flow = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
-    const b: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'call', action: 'body.motion.walk' }] };
+    const b: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'call', action: 'body.motion.walk', args: { target: { kind: 'cell', pos: [1, 64, 0] } } }] };
     const a: FlowProgram = { name: 'lib.agent.a', steps: [{ op: 'call', action: 'lib.agent.b' }] };
     expect(() => flow.replaceFlows([a, b])).not.toThrow();
     expect(flow.get('lib.agent.a')).toBeDefined();

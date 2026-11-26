@@ -1,5 +1,5 @@
 import type { Expr, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
-import { ExprNormalizationError, normalizeFlowProgram, paramSchemaToJsonSchema } from '@mc-agent/schema';
+import { ExprNormalizationError, normalizeFlowProgram, paramSchemaToJsonSchema, validateStaticOpArgs } from '@mc-agent/schema';
 
 export interface FlowValidationIssue {
   path: string;
@@ -140,6 +140,9 @@ export class StaticValidator {
           }
         } else if (!this.actions.has(stmt.action)) {
           issues.push({ path, message: `unknown action ${stmt.action}` });
+        } else {
+          const argErr = validateStaticOpArgs(stmt.action, stmt.args);
+          if (argErr) issues.push({ path: `${path}.args`, message: argErr });
         }
         return;
       }

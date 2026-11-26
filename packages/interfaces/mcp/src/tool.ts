@@ -33,12 +33,3 @@ export class ToolRegistry {
     return [...this.tools.values()];
   }
 }
-
-/** Internal names use dots; MCP names use the single reversible dot ↔ double underscore map. */
-export function toMcpName(name: string): string {
-  return name.replaceAll('.', '__');
-}
-
-export function fromMcpName(name: string): string {
-  return name.replaceAll('__', '.');
-}

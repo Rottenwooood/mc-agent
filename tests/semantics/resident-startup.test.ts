@@ -101,10 +101,10 @@ describe('ResidentRuntime Phase 4A safety startup', () => {
       const startupHud = runtime.hud();
       expect(startupHud.observationVersion.intervention).toBeGreaterThan(0);
       expect(startupHud.alerts.some((a) => a.watchId === 'sys.low_hp')).toBe(true);
-      const first = await runtime.call('body.motion.steer', { controls: { forward: true }, ticks: 2 });
+      const first = await runtime.call('body__motion', { op: 'steer', args: { controls: { forward: true }, ticks: 2 } });
       expect(first).toMatchObject({ reason: 'stale_intent' });
       expect(bodyPort.calls).not.toContain('steer');
-      const second = await runtime.call('body.motion.steer', { controls: { forward: true }, ticks: 2 });
+      const second = await runtime.call('body__motion', { op: 'steer', args: { controls: { forward: true }, ticks: 2 } });
       expect(second).not.toMatchObject({ reason: 'stale_intent' });
       expect(bodyPort.calls).toContain('steer');
     } finally {
@@ -157,10 +157,10 @@ describe('ResidentRuntime Phase 4A reflex admission', () => {
     const startup = runtime.start();
     try {
       await started;
-      const flow = await runtime.call('flow.run', { flow: 'lib.std.reflex_survival' }) as { reason?: string; controlStatus?: string };
+      const flow = await runtime.call('flow__run', { name: 'lib.std.reflex_survival' }) as { reason?: string; controlStatus?: string };
       expect(flow.controlStatus).toBe('blocked');
       expect(flow.reason).toBe('precondition_failed');
-      const act = await runtime.call('act.nav.goto', { target: { x: 1, y: 64, z: 1 } }) as { reason?: string; controlStatus?: string };
+      const act = await runtime.call('act__nav', { target: { kind: 'cell', pos: [1, 64, 1] } }) as { reason?: string; controlStatus?: string };
       expect(act.controlStatus).toBe('blocked');
       expect(act.reason).toBe('precondition_failed');
     } finally {

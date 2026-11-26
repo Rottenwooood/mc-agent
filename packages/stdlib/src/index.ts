@@ -1,7 +1,7 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
 import type { ActionBudget, ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
-import { deltaHasChange, resolveActionBudget } from '@mc-agent/schema';
+import { deltaHasChange, formatOpSignature, resolveActionBudget, validateOpArgs } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { ActionBudgetExceededError, ActionBudgetInvalidError, LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
@@ -73,7 +73,20 @@ export class StdlibActions {
         hud: await this.fallbackHud(),
       };
     }
-    const mode = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
+    const mode = opts.report ?? 'detail';
+    const validation = validateOpArgs(name, args);
+    if (!validation.ok) {
+      return {
+        tool: name,
+        effectStatus: 'unobservable',
+        controlStatus: 'blocked',
+        reason: 'precondition_failed',
+        reasonDetail: validation.signature ? `${validation.error}\nsignature: ${validation.signature}` : validation.error,
+        reportMode: mode,
+        ...(validation.signature ? { data: { op: name, signature: validation.signature } } : {}),
+        hud: await this.fallbackHud(),
+      };
+    }
     const explicitBudget = args.budget as ActionBudget | undefined;
     try {
       resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);

@@ -336,7 +336,7 @@ describe('S14 Flow static validation', () => {
       steps: [{
         op: 'guard',
         invariants: [{ id: 'hp', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } }],
-        body: [{ op: 'call', action: 'body.motion.walk' }],
+        body: [{ op: 'call', action: 'body.motion.walk', args: { target: { kind: 'cell', pos: [1, 64, 0] } } }],
         onTrip: [{ op: 'let', name: 'x', value: 1 }],
       }],
     });

@@ -12,3 +12,4 @@ export * from './params.js';
 export * from './look.js';
 export * from './tri.js';
 export * from './helpers.js';
+export * from './catalog.js';

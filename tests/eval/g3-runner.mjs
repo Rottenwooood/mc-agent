@@ -101,38 +101,38 @@ async function main() {
   if (existsSync(LIB)) rmSync(LIB);
 
   await withAgent(async () => {
-    log({ phase: 'define-v1', result: await mcpCall('flow__define', { program: v1 }) });
-    log({ phase: 'define-v2', result: await mcpCall('flow__define', { program: v2 }) });
+    log({ phase: 'define-v1', result: await mcpCall('flow__lib', { op: 'define', args: { program: v1 } }) });
+    log({ phase: 'define-v2', result: await mcpCall('flow__lib', { op: 'define', args: { program: v2 } }) });
 
     // Gate evidence for v1: 3 real uses on a 1-log fixture.
     for (let i = 0; i < 3; i++) {
       await fixture(1);
-      log({ phase: 'try-v1', i, result: await mcpCall('flow__test', { name: v1.name, version: 1 }) });
+      log({ phase: 'try-v1', i, result: await mcpCall('flow__lib', { op: 'test', args: { name: v1.name, version: 1 } }) });
     }
     // Gate evidence for v2: 3 real uses on a 2-log fixture (it requires >=2).
     for (let i = 0; i < 3; i++) {
       await fixture(2);
-      log({ phase: 'try-v2', i, result: await mcpCall('flow__test', { name: v2.name, version: 2 }) });
+      log({ phase: 'try-v2', i, result: await mcpCall('flow__lib', { op: 'test', args: { name: v2.name, version: 2 } }) });
     }
 
-    log({ phase: 'activate-v1', result: await mcpCall('flow__promote', { name: v1.name, version: 1 }) });
-    log({ phase: 'activate-v2', result: await mcpCall('flow__promote', { name: v1.name, version: 2 }) });
+    log({ phase: 'activate-v1', result: await mcpCall('flow__lib', { op: 'promote', args: { name: v1.name, version: 1 } }) });
+    log({ phase: 'activate-v2', result: await mcpCall('flow__lib', { op: 'promote', args: { name: v1.name, version: 2 } }) });
 
     // v2 regresses on the smaller situation: empty inventory + a 1-log fixture -> it cannot
     // reach its >=2 postcondition. Two consecutive failures trip the system's rollback flag.
     clearBot();
     await fixture(1);
-    log({ phase: 'try-v2-regress-1', result: await mcpCall('flow__test', { name: v1.name, version: 2 }) });
+    log({ phase: 'try-v2-regress-1', result: await mcpCall('flow__lib', { op: 'test', args: { name: v1.name, version: 2 } }) });
     clearBot();
     await fixture(1);
-    log({ phase: 'try-v2-regress-2', result: await mcpCall('flow__test', { name: v1.name, version: 2 }) });
+    log({ phase: 'try-v2-regress-2', result: await mcpCall('flow__lib', { op: 'test', args: { name: v1.name, version: 2 } }) });
 
-    log({ phase: 'list', result: await mcpCall('flow__list', {}) });
-    log({ phase: 'rollback-v2', result: await mcpCall('flow__rollback', { name: v1.name, reason: 'active v2 failed twice on the smaller fixture' }) });
+    log({ phase: 'list', result: await mcpCall('flow__lib', { op: 'list' }) });
+    log({ phase: 'rollback-v2', result: await mcpCall('flow__lib', { op: 'rollback', args: { name: v1.name, reason: 'active v2 failed twice on the smaller fixture' } }) });
 
     // skill (text) layer demo
-    log({ phase: 'write-skill', result: await mcpCall('skill__write', { name: 'chopping', description: 'how to chop reliably', tags: ['resource'], text: 'Stand adjacent; run lib.agent.mine_object or a Flow over object_cells; then collect drops.' }) });
-    log({ phase: 'read-skill', result: await mcpCall('skill__read', { name: 'chopping' }) });
+    log({ phase: 'write-skill', result: await mcpCall('skill', { op: 'write', args: { name: 'chopping', description: 'how to chop reliably', tags: ['resource'], text: 'Stand adjacent; run lib.agent.mine_object or a Flow over object_cells; then collect drops.' } }) });
+    log({ phase: 'read-skill', result: await mcpCall('skill', { op: 'read', args: { name: 'chopping' } }) });
   });
 
   console.log('G3-RUNNER-DONE');

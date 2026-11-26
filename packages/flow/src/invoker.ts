@@ -1,4 +1,5 @@
 import type { ActionBudget, ActionResult, CompoundActionResult, Expr, GuardSpec, Target, Vec3, WalkProfile, WatchSpec } from '@mc-agent/schema';
+import { formatOpSignature, validateOpArgs } from '@mc-agent/schema';
 import { L1Kernel } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { L2_ACTIONS, StdlibActions } from '@mc-agent/stdlib';
@@ -42,6 +43,9 @@ export class KernelActionInvoker implements FlowActionInvoker {
 
   async invoke(name: string, args: Record<string, unknown>, opts: { report?: 'detail' | 'compact'; signal?: AbortSignal } = {}): Promise<FlowActionResult> {
     if (name.startsWith('act.')) return this.l2.invoke(name, args, opts);
+    if (!L1_NAMES.has(name)) return this.blocked(name, 'precondition_failed', `unknown action ${name}`);
+    const validation = validateOpArgs(name, args);
+    if (!validation.ok) return this.blocked(name, 'precondition_failed', validation.error);
     const a = args as never;
     const k = this.kernel;
     switch (name) {
@@ -95,9 +99,21 @@ export class KernelActionInvoker implements FlowActionInvoker {
     }
   }
 
-  private async blocked(tool: string, reason: ActionResult['reason'] & string): Promise<ActionResult> {
+  private async blocked(tool: string, reason: ActionResult['reason'] & string, detail?: string): Promise<ActionResult> {
     const hud = (await this.kernel.look({ detail: 'brief' })).hud;
-    return { tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: 'target did not resolve', hud };
+    const signature = formatOpSignature(tool);
+    const reasonDetail = detail
+      ? (signature ? `${detail}\nsignature: ${signature}` : detail)
+      : 'target did not resolve';
+    return {
+      tool,
+      effectStatus: 'unobservable',
+      controlStatus: 'blocked',
+      reason,
+      reasonDetail,
+      ...(signature ? { data: { op: tool, signature } } : {}),
+      hud,
+    };
   }
 }
 

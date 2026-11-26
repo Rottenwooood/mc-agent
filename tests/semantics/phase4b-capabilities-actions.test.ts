@@ -10,6 +10,7 @@ import type {
 } from '@mc-agent/schema';
 import {
   DEFAULT_WALK_PROFILE,
+  OP_BY_NAME,
   resolveActionBudget,
   resolveWalkProfile,
   resolveWalkSearch,
@@ -969,20 +970,25 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(res.controlStatus).toBe('interrupted');
       expect(res.reason).toBe('budget_exceeded');
 
-      // Runtime MCP schemas: ActionBudget on L1/L2 actions (with optional equip.item & fixed mine description), FlowBudget on flow.run.
+      // Runtime 15-tool MCP surface + single-source OP_CATALOG contracts.
       const rt = new ResidentRuntime(port, body, { username: 'Agent', autoJoin: false });
       try {
         const tools = new Map(rt.registry.list().map((t) => [t.name, t]));
-        const flowRunProps = (tools.get('flow.run')!.inputSchema as any).properties.budget.properties;
-        expect(Object.keys(flowRunProps).sort()).toEqual(['maxSteps', 'maxTicks', 'maxWallMs']);
+        expect(tools.size).toBe(15);
+        expect((tools.get('flow__run')!.inputSchema as any).properties.budget).toBeDefined();
+        const flowRunProps = OP_BY_NAME.get('flow.run')!.schema.properties.budget!.schema;
+        expect(flowRunProps.kind).toBe('object');
+        if (flowRunProps.kind === 'object') {
+          expect(Object.keys(flowRunProps.properties).sort()).toEqual(['maxSteps', 'maxTicks', 'maxWallMs']);
+        }
 
         for (const name of ['body.motion.walk', 'body.hand.mine', 'body.hand.hold', 'act.block.mine', 'act.inv.collect', 'act.inv.distribute']) {
-          const props = (tools.get(name)!.inputSchema as any).properties.budget.properties;
-          expect(Object.keys(props).sort()).toEqual(['maxTicks', 'stallTicks']);
+          const op = OP_BY_NAME.get(name)!;
+          expect(Object.keys(op.schema.properties.budget!.schema.properties!).sort()).toEqual(['maxTicks', 'stallTicks']);
         }
-        const equipSchema = tools.get('act.inv.equip')!.inputSchema as any;
-        expect(equipSchema.required ?? []).toEqual([]);
-        expect(tools.get('act.block.mine')!.description).not.toContain('collect its drop');
+        const equipOp = OP_BY_NAME.get('act.inv.equip')!;
+        expect(Object.values(equipOp.schema.properties).some((f) => f.required)).toBe(false);
+        expect(OP_BY_NAME.get('act.block.mine')!.summary).not.toContain('collect its drop');
       } finally {
         await rt.stop();
       }

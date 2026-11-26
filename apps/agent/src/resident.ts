@@ -18,9 +18,13 @@ export interface Resident {
   close(): Promise<void>;
 }
 
-export async function startResident(): Promise<Resident> {
-  const runtime = createRuntimeFromEnv();
-  const sockPath = socketPath();
+export async function startResident(opts: {
+  runtime?: ResidentRuntime;
+  sockPath?: string;
+  startRuntime?: boolean;
+} = {}): Promise<Resident> {
+  const runtime = opts.runtime ?? createRuntimeFromEnv();
+  const sockPath = opts.sockPath ?? socketPath();
   fs.mkdirSync(path.dirname(sockPath), { recursive: true });
   try { fs.unlinkSync(sockPath); } catch { /* no stale socket */ }
 
@@ -28,10 +32,10 @@ export async function startResident(): Promise<Resident> {
   let signature = '';
 
   const sync = (): void => {
-    // Runtime owns registration; this loop only emits tools/list_changed.
-    const changed = runtime.syncDynamicTools();
+    // Tools are fixed; this keeps runtime flow definitions synced with active library versions.
+    runtime.syncDynamicTools();
     const next = runtime.registry.list().map((t) => t.name).sort().join(',');
-    if (changed || next !== signature) {
+    if (next !== signature) {
       signature = next;
       for (const conn of connections) writeLine(conn, { op: 'tools_changed' });
     }
@@ -89,7 +93,9 @@ export async function startResident(): Promise<Resident> {
   });
 
   // Socket is up first; the slow world/body bootstrap must not block MCP startup.
-  void runtime.start().catch((e) => console.error('[resident] start failed:', String((e as Error)?.message ?? e)));
+  if (opts.startRuntime !== false) {
+    void runtime.start().catch((e) => console.error('[resident] start failed:', String((e as Error)?.message ?? e)));
+  }
 
   return {
     runtime,

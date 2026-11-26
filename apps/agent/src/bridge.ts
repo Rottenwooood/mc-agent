@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { fromMcpName, toMcpName } from '@mc-agent/interfaces-mcp';
 import { socketPath, type Req, type Res, type ToolSummary } from './protocol.js';
 
 const log = (...a: unknown[]) => console.error('[bridge]', ...a);
@@ -185,7 +184,7 @@ export async function startBridge(): Promise<void> {
     try {
       const r = await client.request('list');
       if (r.ok && 'tools' in r) {
-        const tools = (r.tools as unknown as ToolSummary[]).map((t) => ({ ...t, name: toMcpName(t.name) }));
+        const tools = r.tools as unknown as ToolSummary[];
         return { tools };
       }
       return { tools: [] };
@@ -201,7 +200,7 @@ export async function startBridge(): Promise<void> {
     const args = (req.params.arguments ?? {}) as Record<string, unknown>;
     let r: Res;
     try {
-      r = await client.request('call', fromMcpName(name), args);
+      r = await client.request('call', name, args);
     } catch (e) {
       return {
         content: [{ type: 'text', text: JSON.stringify({ tool: name, effectStatus: 'unobservable', controlStatus: 'needs_replan', reason: 'resident_error', error: String((e as Error)?.message ?? e) }) }],
