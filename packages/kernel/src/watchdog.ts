@@ -14,6 +14,8 @@ export interface WatchdogOptions {
   mode: WatchdogMode;
   /** Mine anchor; block disappearance or a change at this cell counts as progress. */
   target?: Vec3;
+  /** Stop only the attached L1 step; default is the legacy lease preemption path. */
+  abort?: (reason: 'stalled' | 'budget_exceeded', detail: string) => void;
 }
 
 export class ProgressWatchdog {
@@ -35,6 +37,10 @@ export class ProgressWatchdog {
     const fail = (reason: 'stalled' | 'budget_exceeded', detail: string): void => {
       if (done || controller.signal.aborted) return;
       done = true;
+      if (this.opts.abort) {
+        this.opts.abort(reason, detail);
+        return;
+      }
       if (this.lease.currentController !== controller) return;
       void this.lease.preempt(3, reason, detail).catch(() => {});
     };
@@ -45,7 +51,9 @@ export class ProgressWatchdog {
         fail('budget_exceeded', `${serverTick - startTick} ticks > ${this.opts.maxTicks}`);
         return;
       }
-      if (serverTick - lastProgressTick > this.opts.stallTicks) {
+      // Mining has no intermediate block evidence until the break is observed. Treating
+      // unfinished work as a stall would abort valid slow digs; keep only the hard maxTicks.
+      if (this.opts.mode !== 'mine' && serverTick - lastProgressTick > this.opts.stallTicks) {
         fail('stalled', `${serverTick - lastProgressTick} ticks without progress (${this.opts.mode})`);
       }
     };

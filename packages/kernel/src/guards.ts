@@ -27,6 +27,8 @@ export const DEFAULT_GUARD_CONFIG: GuardConfig = Object.freeze({
 export interface GuardScope {
   id: string;
   guards: GuardSpec[];
+  /** Lexical Flow variables in scope when the guard was pushed. */
+  vars?: ReadonlyMap<string, unknown>;
 }
 
 export interface GuardTrip {
@@ -64,6 +66,12 @@ export class GuardEngine {
     this.unsubs.push(this.store.eventBus.on('self_tick', (f) => this.schedule(f)));
     this.unsubs.push(this.store.eventBus.on('block_changed', (f) => this.schedule(f)));
     this.unsubs.push(this.store.eventBus.on('entity_delta', (f) => this.schedule(f)));
+    this.unsubs.push(this.store.onStaleChange((stale) => {
+      if (!stale) return;
+      // A silent/lost observation stream cannot deliver a self_tick for the normal
+      // unknown-tick grace; one central stale deadline stops the body instead.
+      void this.lease.preempt(1, 'insufficient_evidence', 'observation stale').catch(() => {});
+    }));
     this.evaluate();
   }
 
@@ -113,7 +121,7 @@ export class GuardEngine {
     }
     for (const scope of this.scopes) {
       for (const guard of scope.guards) {
-        if (evalTri(guard.when, { store: this.store }) === false) {
+        if (evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) }) === false) {
           return { ready: true, safe: false, reason: 'guard_tripped', detail: `${scope.id}/${guard.id}` };
         }
       }
@@ -138,7 +146,7 @@ export class GuardEngine {
       for (const guard of scope.guards) {
         this.observe(
           `${scope.id}:${guard.id}`,
-          evalTri(guard.when, { store: this.store }),
+          evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) }),
           guard.onUnknown === 'ignore' ? 'ignore' : 'trip',
           1,
           `${scope.id}/${guard.id}`,

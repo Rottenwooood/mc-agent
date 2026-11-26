@@ -375,14 +375,28 @@ export class L1Kernel {
     return this.ok('watch.list', this.deps.watchers.list(), true);
   }
 
-  async awaitWatch(opts: { ids?: string[]; until?: Expr; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult> {
+  async awaitWatch(opts: { ids?: string[]; until?: Expr; maxTicks: number; guards?: GuardSpec[] }, signal?: AbortSignal): Promise<ActionResult> {
+    if (signal?.aborted) return this.fail('watch.await', 'cancelled', 'watch.await cancelled');
     if (!this.deps.store.isFresh()) return this.fail('watch.await', 'insufficient_evidence', 'observation stale');
     const scopeId = `watch.await:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     const pop = opts.guards?.length
       ? this.deps.guards.pushScope({ id: scopeId, guards: opts.guards })
       : undefined;
     try {
-      const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids);
+      const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids, {
+        ...(signal ? { signal } : {}),
+        interrupted: () => {
+          if (signal?.aborted) return 'cancelled';
+          const check = this.deps.guards.safetyCheck();
+          if (!check.safe) {
+            return check.reason === 'insufficient_evidence' ? 'insufficient_evidence' : 'guard_tripped';
+          }
+          return undefined;
+        },
+      });
+      if (result.reason === 'guard_tripped') return this.fail('watch.await', 'guard_tripped', 'guard tripped while waiting');
+      if (result.reason === 'cancelled') return this.fail('watch.await', 'cancelled', 'watch.await cancelled');
+      if (result.reason === 'insufficient_evidence') return this.fail('watch.await', 'insufficient_evidence', 'observation stale while waiting');
       if (!result.matched) return this.fail('watch.await', 'budget_exceeded', `${result.ticks} ticks`);
       return this.ok('watch.await', result, true);
     } finally {
@@ -481,24 +495,39 @@ export class L1Kernel {
     let untilHit = false;
     let abortReason: unknown;
     try {
-      const receipt = await this.deps.lease.acquire(priority, label, async (signal, ctl) => {
+      const receipt = await this.deps.lease.runStep(priority, label, async (signal, ctl) => {
         const check = this.deps.guards.safetyCheck();
         if (!SAFETY_EXEMPT.has(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
+        let stepStop: Promise<void> | undefined;
+        let stepStopError: unknown;
+        const abortStep = (reason: FailureReason, detail: string): Promise<void> => {
+          if (ctl.signal.aborted) return stepStop ?? Promise.resolve();
+          ctl.abort({ reason, detail });
+          // A step-level stop must be acknowledged before the Flow can issue the next call.
+          stepStop = this.deps.body.motion.stop().then(
+            () => undefined,
+            (error: unknown) => { stepStopError = error; },
+          );
+          return stepStop;
+        };
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, this.deps.lease, {
               stallTicks: this.cfg.stallTicks,
               maxTicks: this.cfg.maxTicks,
               mode,
               ...(target ? { target } : {}),
+              abort: (reason, detail) => { void abortStep(reason, detail); },
             }).attach(ctl)
           : null;
-        const detachUntil = until ? this.untilMonitor(ctl, until, () => { untilHit = true; }) : null;
+        const detachUntil = until ? this.untilMonitor(ctl, until, () => { untilHit = true; }, () => { void abortStep('cancelled', 'until satisfied'); }) : null;
         try {
           return await fn(signal);
         } finally {
           abortReason = ctl.signal.reason;
           detach?.();
           detachUntil?.();
+          if (stepStop) await stepStop;
+          if (stepStopError) throw stepStopError;
         }
       });
       await this.settle();
@@ -672,12 +701,12 @@ export class L1Kernel {
     });
   }
 
-  private untilMonitor(controller: AbortController, until: Expr, onHit: () => void): () => void {
+  private untilMonitor(controller: AbortController, until: Expr, onHit: () => void, abort: () => void): () => void {
     return this.deps.store.eventBus.on('self_tick', () => {
-      if (this.deps.lease.currentController !== controller) return;
+      if (controller.signal.aborted) return;
       if (evalTri(until, { store: this.deps.store }) === true) {
         onHit();
-        void this.deps.lease.preempt(3, 'cancelled', 'until satisfied').catch(() => {});
+        abort();
       }
     });
   }

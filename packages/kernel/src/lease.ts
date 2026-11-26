@@ -114,6 +114,29 @@ export class BodyLease {
     await this.barrier;
   }
 
+  /**
+   * One L1 body step inside the currently held scope. The step gets its own abort signal so
+   * until/watchdog can stop only this step; outer guard/stop/budget abort still relays down.
+   * A standalone call claims the lease exactly like acquire().
+   */
+  async runStep<T>(
+    priority: LeasePriority,
+    label: string,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    const outer = this.current;
+    if (!outer || this.scopeContext.getStore() !== true) return this.acquire(priority, label, fn);
+    const controller = new AbortController();
+    const relay = (): void => controller.abort(outer.controller.signal.reason);
+    if (outer.controller.signal.aborted) relay();
+    else outer.controller.signal.addEventListener('abort', relay, { once: true });
+    try {
+      return await fn(controller.signal, controller);
+    } finally {
+      outer.controller.signal.removeEventListener('abort', relay);
+    }
+  }
+
   /** Run a composite L2/L3 action under one body ownership; nested L1 calls share it. */
   async runScoped<T>(
     priority: LeasePriority,

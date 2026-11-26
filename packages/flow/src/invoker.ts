@@ -71,7 +71,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'watch.add': return k.addWatch(String(args.id), args.spec as WatchSpec, args.policy as never, args.once as boolean | undefined);
       case 'watch.remove': return k.removeWatch(args.id as string | undefined);
       case 'watch.list': return k.listWatches();
-      case 'watch.await': return k.awaitWatch(args as never);
+      case 'watch.await': return k.awaitWatch(args as never, opts.signal);
       default: return this.blocked(name, 'precondition_failed');
     }
   }

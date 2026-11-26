@@ -25,7 +25,13 @@ export interface WatchDescription extends WatchRegistration {
 export interface AwaitResult {
   matched: boolean;
   ticks: number;
-  reason: 'matched' | 'budget_exceeded';
+  reason: 'matched' | 'budget_exceeded' | 'cancelled' | 'guard_tripped' | 'insufficient_evidence';
+}
+
+export interface AwaitOptions {
+  signal?: AbortSignal;
+  /** Central guard/readiness check evaluated on the same self_tick stream. */
+  interrupted?: () => 'cancelled' | 'guard_tripped' | 'insufficient_evidence' | undefined;
 }
 
 export class WatcherManager {
@@ -82,20 +88,36 @@ export class WatcherManager {
   }
 
   /** Active wait: event-driven until expression or tick budget. Guards are owned by the caller. */
-  await(until: Expr | undefined, maxTicks: number, ids?: string[]): Promise<AwaitResult> {
+  await(until: Expr | undefined, maxTicks: number, ids?: string[], opts: AwaitOptions = {}): Promise<AwaitResult> {
     const start = this.store.serverTick;
     const watched = ids ? new Set(ids) : undefined;
     const known = watched ? new Set([...watched].filter((id) => this.watches.has(id))) : undefined;
-    if (!until && !watched) return Promise.resolve({ matched: true, ticks: 0, reason: 'matched' });
+    const interrupted = (ticks: number): AwaitResult | undefined => {
+      const reason = opts.interrupted?.();
+      if (reason) return { matched: false, ticks, reason };
+      if (opts.signal?.aborted) return { matched: false, ticks, reason: 'cancelled' };
+      return undefined;
+    };
+    const initial = interrupted(0);
+    if (initial) return Promise.resolve(initial);
+    if (until === undefined && !watched) return Promise.resolve({ matched: true, ticks: 0, reason: 'matched' });
     return new Promise<AwaitResult>((resolve) => {
       let unsub: () => void = () => {};
+      const onAbort = (): void => done({ matched: false, ticks: this.store.serverTick - start, reason: 'cancelled' });
       const done = (result: AwaitResult): void => {
         unsub();
+        opts.signal?.removeEventListener('abort', onAbort);
         resolve(result);
       };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
       unsub = this.store.eventBus.on('self_tick', (f) => {
         const ticks = f.tick - start;
-        if (until && evalTri(until, { store: this.store }) === true) {
+        const stop = interrupted(ticks);
+        if (stop) {
+          done(stop);
+          return;
+        }
+        if (until !== undefined && evalTri(until, { store: this.store }) === true) {
           done({ matched: true, ticks, reason: 'matched' });
           return;
         }

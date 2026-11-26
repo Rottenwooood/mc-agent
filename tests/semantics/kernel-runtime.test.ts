@@ -120,6 +120,26 @@ describe('GuardEngine', () => {
   });
 });
 
+  it('evaluates scope guards with the owning flow lexical variables', async () => {
+    const { store, lease } = await boot();
+    const guards = new GuardEngine(store, lease);
+    const remove = guards.pushScope({
+      id: 'flow:vars',
+      vars: new Map([['need', 10]]),
+      guards: [{ id: 'enough', when: { op: '>=', args: [{ var: 'need' }, 10] } }],
+    });
+    expect(guards.safetyCheck().safe).toBe(true);
+    remove();
+    const removeBad = guards.pushScope({
+      id: 'flow:vars-bad',
+      vars: new Map([['need', 5]]),
+      guards: [{ id: 'enough', when: { op: '>=', args: [{ var: 'need' }, 10] } }],
+    });
+    expect(guards.safetyCheck().safe).toBe(false);
+    removeBad();
+    store.stop();
+  });
+
 describe('WatcherManager', () => {
   it('fires predicate and timer watches once, and writes notify alerts', async () => {
     const { port, bus, store, lease } = await boot();
@@ -415,6 +435,147 @@ describe('L1Kernel', () => {
     world.bus.stop();
     world.store.stop();
   });
+  it('completes a step-level until without aborting the parent flow lease', async () => {
+    const world = await boot();
+    const runtime = new KernelRuntime({ store: world.store, body: world.body });
+    runtime.start();
+    world.body.holdOpen = true;
+    let outerAborted = false;
+    const running = runtime.lease.runScoped(3, 'flow:until', async (signal) => {
+      const result = await runtime.l1.steer(
+        { forward: true },
+        100,
+        'generic',
+        { op: '==', args: [{ query: { kind: 'self', field: 'food' } }, 19] },
+      );
+      outerAborted = signal.aborted;
+      return result;
+    });
+    await sleep(20);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ food: 19 }) });
+    const result = await running;
+    expect(result.effectStatus).toBe('pass');
+    expect(result.controlStatus).toBe('completed');
+    expect(outerAborted).toBe(false);
+    expect(world.body.stopCalls).toBeGreaterThan(0);
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('does not stall a slow mine without intermediate block evidence but keeps maxTicks', async () => {
+    const world = await boot();
+    world.port.raycastResult = {
+      value: { block: { pos: [0, 64, 0], face: 'up', block: { id: 'minecraft:stone' }, dist: 2 } },
+      source: 'authoritative',
+      observedTick: 100,
+      coverage: { loaded: true, truncated: false },
+    };
+    world.body.holdOpen = true;
+    const runtime = new KernelRuntime({ store: world.store, body: world.body, l1: { stallTicks: 2, maxTicks: 6 } });
+    runtime.start();
+    const running = runtime.l1.mine([0, 64, 0]);
+    for (let i = 0; i < 4; i += 1) {
+      world.port.frames.push({ kind: 'self_tick', tick: 101 + i, dimension: 'minecraft:overworld', self: selfState() });
+      await sleep(10);
+    }
+    const stillRunning = await Promise.race([running.then(() => false), sleep(20).then(() => true)]);
+    expect(stillRunning).toBe(true);
+    for (let i = 4; i < 8; i += 1) {
+      world.port.frames.push({ kind: 'self_tick', tick: 101 + i, dimension: 'minecraft:overworld', self: selfState() });
+      await sleep(10);
+    }
+    const result = await running;
+    expect(result.reason).toBe('budget_exceeded');
+    expect(world.body.stopCalls).toBeGreaterThan(0);
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('awaits a false guard without holding the lease and wakes on cancellation', async () => {
+    const world = await boot();
+    const runtime = new KernelRuntime({ store: world.store, body: world.body });
+    runtime.start();
+    const started = Date.now();
+    const guarded = await runtime.l1.awaitWatch({ maxTicks: 1000, guards: [{ id: 'never', when: false }] });
+    expect(guarded.reason).toBe('guard_tripped');
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(runtime.lease.idle).toBe(true);
+    const controller = new AbortController();
+    const waiting = runtime.l1.awaitWatch({ maxTicks: 1000, until: false }, controller.signal);
+    controller.abort();
+    const cancelled = await waiting;
+    expect(cancelled.reason).toBe('cancelled');
+    expect(runtime.lease.idle).toBe(true);
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('stops an in-flight body after the stream disconnects and freshness expires', async () => {
+    const world = await boot({ freshnessMs: 80 });
+    const guards = new GuardEngine(world.store, world.lease);
+    guards.start();
+    let aborted = false;
+    const done = world.lease.acquire(3, 'held', async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => {
+        aborted = true;
+        resolve();
+      }, { once: true }));
+    });
+    world.bus.stop();
+    await sleep(200);
+    expect(aborted).toBe(true);
+    expect(world.body.stopCalls).toBeGreaterThan(0);
+    guards.stop();
+    await done;
+    world.store.stop();
+  });
+
+  it('does not abort when observations resume before the freshness deadline', async () => {
+    const world = await boot({ freshnessMs: 80 });
+    const guards = new GuardEngine(world.store, world.lease);
+    guards.start();
+    let aborted = false;
+    const done = world.lease.acquire(3, 'held', async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => {
+        aborted = true;
+        resolve();
+      }, { once: true }));
+    });
+    await sleep(40);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
+    await sleep(60);
+    expect(aborted).toBe(false);
+    expect(world.lease.idle).toBe(false);
+    await world.lease.stop();
+    guards.stop();
+    await done;
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('aborts an attached lease when the observation freshness deadline expires', async () => {
+    const world = await boot({ freshnessMs: 80 });
+    const guards = new GuardEngine(world.store, world.lease);
+    guards.start();
+    let aborted = false;
+    const done = world.lease.acquire(3, 'held', async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => {
+        aborted = true;
+        resolve();
+      }, { once: true }));
+    });
+    await sleep(200);
+    expect(aborted).toBe(true);
+    expect(world.body.stopCalls).toBeGreaterThan(0);
+    guards.stop();
+    await done;
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('routes body.motion.stop through the P0 lease entry and keeps watch state instance-local', async () => {
     const world = await boot();
     const kernel = l1(world);

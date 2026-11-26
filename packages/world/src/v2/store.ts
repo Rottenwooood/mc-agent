@@ -77,6 +77,9 @@ export class WorldStore implements ShellSource {
   private readonly inventoryMap = new Map<number, ItemStackData>();
   private readonly blockLog: BlockChangeRecord[] = [];
   private readonly unsubs: Array<() => void> = [];
+  private readonly staleListeners = new Set<(stale: boolean) => void>();
+  private staleTimer: ReturnType<typeof setTimeout> | null = null;
+  private staleNotified = false;
 
   readonly shells = new Map<string, SurfaceShell>();
   readonly discoveries = new Map<string, DiscoveryGraph>();
@@ -144,6 +147,12 @@ export class WorldStore implements ShellSource {
   isFresh(now = Date.now()): boolean {
     if (this.stopped || this.buffer !== null || this.recoveryFailed) return false;
     return this.selfFact !== undefined && now - this.lastObservationWall <= (this.opts.freshnessMs ?? DEFAULT_FRESHNESS_MS);
+  }
+
+  /** One-shot freshness deadline; listeners fire true only after the store actually goes stale. */
+  onStaleChange(listener: (stale: boolean) => void): () => void {
+    this.staleListeners.add(listener);
+    return () => this.staleListeners.delete(listener);
   }
 
   get self(): Fact<SelfState> | undefined {
@@ -217,6 +226,10 @@ export class WorldStore implements ShellSource {
   stop(): void {
     this.stopped = true;
     this.clearRecoveryRetry();
+    if (this.staleTimer) {
+      clearTimeout(this.staleTimer);
+      this.staleTimer = null;
+    }
     for (const unsub of this.unsubs.splice(0)) unsub();
   }
 
@@ -311,10 +324,39 @@ export class WorldStore implements ShellSource {
     }
   }
 
+  private touchFreshness(): void {
+    if (this.stopped) return;
+    const delay = Math.max(1, this.opts.freshnessMs ?? DEFAULT_FRESHNESS_MS);
+    if (this.staleTimer) clearTimeout(this.staleTimer);
+    if (this.staleNotified && this.isFresh()) this.notifyStale(false);
+    this.staleTimer = setTimeout(() => {
+      this.staleTimer = null;
+      if (this.stopped) return;
+      if (!this.isFresh()) {
+        this.notifyStale(true);
+        return;
+      }
+      this.touchFreshness();
+    }, delay + 1);
+  }
+
+  private notifyStale(stale: boolean): void {
+    if (this.staleNotified === stale) return;
+    this.staleNotified = stale;
+    for (const listener of [...this.staleListeners]) {
+      try {
+        listener(stale);
+      } catch {
+        /* health listeners must never break the store */
+      }
+    }
+  }
+
   private applySnapshot(snap: WorldSnapshot): void {
     // The snapshot tick is authoritative, including after an epoch change with a lower tick.
     this.tick = snap.serverTick;
     this.lastObservationWall = Date.now();
+    this.touchFreshness();
     const coverage = snap.coverage;
     this.selfFact = { value: snap.self!, source: 'authoritative', observedTick: snap.serverTick, coverage };
     this.inventoryMap.clear();
@@ -353,6 +395,7 @@ export class WorldStore implements ShellSource {
         }
         this.tick = Math.max(this.tick, frame.tick);
         this.lastObservationWall = Date.now();
+        this.touchFreshness();
         this.selfFact = {
           value: frame.self,
           source: 'authoritative',

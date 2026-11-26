@@ -5,6 +5,7 @@ import type {
   Expr,
   FlowBudget,
   FlowProgram,
+  FailureReason,
   GuardSpec,
   ParamSchema,
   ReportMode,
@@ -213,13 +214,14 @@ export class FlowEvaluator {
       }
       const outcome = await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
       if (outcome.result) this.mergeHud(outcome.result);
-      if (outcome.failed || (outcome.result && !actionSucceeded(outcome.result))) {
+      if (outcome.failed || this.activeSignal.aborted || (outcome.result && !actionSucceeded(outcome.result))) {
         const result = outcome.result;
-        if (outcome.reason === 'budget_exceeded' || outcome.reason === 'guard_tripped') {
+        if (isInterruption(outcome, this.activeSignal)) {
+          const reason = interruptionReason(outcome, this.activeSignal);
           const interrupted = result
-            ? { ...result, controlStatus: 'interrupted' as const, reason: outcome.reason } as FlowActionResult
-            : this.raw(prog.name ?? 'flow.run', 'unobservable', 'interrupted', undefined, outcome.reason);
-          return this.finish(prog.name ?? 'flow.run', interrupted, report, outcome.reason);
+            ? { ...result, controlStatus: 'interrupted' as const, reason } as FlowActionResult
+            : this.raw(prog.name ?? 'flow.run', 'unobservable', 'interrupted', undefined, reason);
+          return this.finish(prog.name ?? 'flow.run', interrupted, report, reason);
         }
         return this.finish(prog.name ?? 'flow.run', result, report, outcome.reason);
       }
@@ -246,7 +248,9 @@ export class FlowEvaluator {
   private async execSteps(stmts: Stmt[], vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
     let lastResult: FlowActionResult | undefined;
     for (const stmt of stmts) {
-      if (this.cancelled) return { failed: true, reason: 'cancelled' };
+      if (this.cancelled || this.activeSignal.aborted) {
+        return { failed: true, reason: interruptionReason(undefined, this.activeSignal) };
+      }
       this.steps += 1;
       if (this.steps > this.budget.maxSteps) return { failed: true, reason: 'budget_exceeded' };
       if (this.opts.store.serverTick - this.startTick > this.budget.maxTicks) return { failed: true, reason: 'budget_exceeded' };
@@ -305,6 +309,9 @@ export class FlowEvaluator {
         if (Date.now() - this.startWall > this.budget.maxWallMs || this.opts.store.serverTick - this.startTick > this.budget.maxTicks) {
           return { failed: true, reason: 'budget_exceeded' };
         }
+        if (this.activeSignal.aborted) {
+          return { result, failed: true, reason: interruptionReason(undefined, this.activeSignal) };
+        }
         return { result, ...(actionSucceeded(result) ? {} : { failed: true, reason: result.reason }) };
       }
       case 'for_each': {
@@ -317,6 +324,7 @@ export class FlowEvaluator {
           let attempt = 0;
           for (;;) {
             const out = await this.execSteps(stmt.body, inner, tool);
+            if (isInterruption(out, this.activeSignal)) return out;
             if (!out.failed && (!out.result || actionSucceeded(out.result))) break;
             if (stmt.onItemFail === 'continue') break;
             if (stmt.onItemFail === 'retry' && attempt < Math.min(3, stmt.maxRetries ?? 0)) { attempt += 1; continue; }
@@ -362,7 +370,7 @@ export class FlowEvaluator {
         if (stmt.extraInvariants && !Array.isArray(extra)) return { failed: true, reason: 'precondition_failed' };
         const guards: GuardSpec[] = [...stmt.invariants, ...(extra as unknown[]).filter(isGuard)];
         const id = `flow:${tool}:${this.steps}`;
-        const pop = this.opts.guards?.pushScope({ id, guards });
+        const pop = this.opts.guards?.pushScope({ id, guards, vars });
         let popped = false;
         const closeScope = (): void => {
           if (popped) return;
@@ -397,7 +405,9 @@ export class FlowEvaluator {
         let out: ExecOutcome = {};
         try {
           out = await this.execSteps(stmt.body, vars, tool);
-          if ((out.failed || (out.result && !actionSucceeded(out.result))) && stmt.catch) out = await this.execSteps(stmt.catch, vars, tool);
+          if (!isInterruption(out, this.activeSignal) && (out.failed || (out.result && !actionSucceeded(out.result))) && stmt.catch) {
+            out = await this.execSteps(stmt.catch, vars, tool);
+          }
         } catch (e) {
           out = { failed: true, reason: 'backend_error' };
         } finally {
@@ -488,6 +498,28 @@ export class FlowEvaluator {
     }
     this.hud = { ...result.hud, alerts: [...merged.values()] };
   }
+}
+
+const INTERRUPT_REASONS = new Set([
+  'guard_tripped', 'reflex_triggered', 'watch_preempted', 'budget_exceeded',
+  'cancelled', 'stalled', 'stale_intent', 'backend_error',
+]);
+
+function interruptionReason(out: ExecOutcome | undefined, signal: AbortSignal): FailureReason {
+  const fromSignal = signal.reason && typeof signal.reason === 'object'
+    ? (signal.reason as { reason?: unknown }).reason
+    : undefined;
+  if (typeof fromSignal === 'string') return fromSignal as FailureReason;
+  if (out?.reason && INTERRUPT_REASONS.has(out.reason)) return out.reason as FailureReason;
+  if (out?.result?.reason && INTERRUPT_REASONS.has(out.result.reason)) return out.result.reason;
+  if (signal.aborted) return 'cancelled';
+  return (out?.reason as FailureReason | undefined) ?? 'insufficient_evidence';
+}
+
+function isInterruption(out: ExecOutcome | undefined, signal: AbortSignal): boolean {
+  if (signal.aborted) return true;
+  const reason = out?.reason ?? out?.result?.reason;
+  return reason !== undefined && INTERRUPT_REASONS.has(reason);
 }
 
 function isPositiveEvidence(result: FlowActionResult): boolean {

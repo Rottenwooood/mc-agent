@@ -453,6 +453,105 @@ describe('S14 review regressions', () => {
   });
 });
 
+describe('S15 execution interruption', () => {
+  it('does not let for_each continue swallow an interruption', async () => {
+    const store = new FakeStore([]);
+    let calls = 0;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async () => {
+          calls += 1;
+          return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud };
+        },
+      },
+      hud,
+    });
+    const result = await flow.run({
+      steps: [{
+        op: 'for_each', source: { array: [1, 2, 3] }, as: 'item', onItemFail: 'continue',
+        body: [{ op: 'call', action: 'x' }],
+      }],
+    });
+    expect(calls).toBe(1);
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+  });
+
+  it('still continues an ordinary item failure under onItemFail:continue', async () => {
+    const store = new FakeStore([]);
+    let calls = 0;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async () => {
+          calls += 1;
+          return { tool: 'x', effectStatus: 'fail', controlStatus: 'completed', reason: 'precondition_failed', hud };
+        },
+      },
+      hud,
+    });
+    const result = await flow.run({
+      steps: [{
+        op: 'for_each', source: { array: [1, 2, 3] }, as: 'item', onItemFail: 'continue',
+        body: [{ op: 'call', action: 'x' }],
+      }],
+    });
+    expect(calls).toBe(3);
+    expect(result.effectStatus).toBe('no_op');
+    expect(result.controlStatus).toBe('completed');
+  });
+
+  it('still runs try.catch for an ordinary failure', async () => {
+    const store = new FakeStore([]);
+    const calls: string[] = [];
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x', 'catch'], has: () => true,
+        invoke: async (name) => {
+          calls.push(name);
+          return name === 'x'
+            ? { tool: 'x', effectStatus: 'fail', controlStatus: 'completed', reason: 'precondition_failed', hud }
+            : actionOk('catch');
+        },
+      },
+      hud,
+    });
+    const result = await flow.run({
+      steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], catch: [{ op: 'call', action: 'catch' }] }],
+    });
+    expect(calls).toEqual(['x', 'catch']);
+    expect(result.controlStatus).toBe('completed');
+  });
+
+  it('does not let try.catch turn an interruption into a pass', async () => {
+    const store = new FakeStore([]);
+    const calls: string[] = [];
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x', 'catch'], has: () => true,
+        invoke: async (name) => {
+          calls.push(name);
+          return name === 'x'
+            ? { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud }
+            : actionOk('catch');
+        },
+      },
+      hud,
+    });
+    const result = await flow.run({
+      steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], catch: [{ op: 'call', action: 'catch' }] }],
+    });
+    expect(calls).toEqual(['x']);
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+  });
+});
+
 describe('S15 armor slot mapping', () => {
   it('clicks the player-menu armor slot instead of the inventory fact index', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:iron_helmet', count: 1 }]);
