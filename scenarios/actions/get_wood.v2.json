@@ -5,16 +5,51 @@
     {
       "op": "call",
       "action": "act.block.mine",
-      "args": { "target": { "kind": "block", "block": "minecraft:stripped_oak_log", "within": 8 } }
+      "args": {
+        "target": {
+          "kind": "block",
+          "match": {
+            "kind": "block",
+            "id": "minecraft:stripped_oak_log"
+          },
+          "radius": 8
+        }
+      }
     },
     {
       "op": "call",
       "action": "act.block.mine",
-      "args": { "target": { "kind": "block", "block": "minecraft:stripped_oak_log", "within": 8 } }
+      "args": {
+        "target": {
+          "kind": "block",
+          "match": {
+            "kind": "block",
+            "id": "minecraft:stripped_oak_log"
+          },
+          "radius": 8
+        }
+      }
     },
-    { "op": "call", "action": "act.inv.collect", "args": { "radius": 8 } }
+    {
+      "op": "call",
+      "action": "act.inv.collect",
+      "args": {
+        "radius": 8
+      }
+    }
   ],
   "postconditions": [
-    { "op": ">=", "args": [{ "query": { "kind": "inv_count", "item": "minecraft:stripped_oak_log" } }, 2] }
+    {
+      "op": ">=",
+      "args": [
+        {
+          "query": {
+            "kind": "inv_count",
+            "item": "minecraft:stripped_oak_log"
+          }
+        },
+        2
+      ]
+    }
   ]
 }

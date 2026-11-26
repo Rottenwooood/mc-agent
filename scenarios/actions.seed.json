@@ -27,20 +27,36 @@
             "steps": [
               {
                 "op": "for_each",
-                "source": { "query": { "kind": "object_cells", "handle": { "var": "handle" } } },
+                "source": {
+                  "query": {
+                    "kind": "object_cells",
+                    "handle": {
+                      "var": "handle"
+                    }
+                  }
+                },
                 "as": "c",
                 "body": [
                   {
                     "op": "call",
                     "action": "act.block.mine",
-                    "args": { "target": { "kind": "cell", "pos": { "var": "c" } } }
+                    "args": {
+                      "target": {
+                        "kind": "cell",
+                        "pos": {
+                          "var": "c"
+                        }
+                      }
+                    }
                   }
                 ]
               },
               {
                 "op": "call",
                 "action": "act.inv.collect",
-                "args": { "radius": 8 }
+                "args": {
+                  "radius": 8
+                }
               }
             ]
           },
@@ -90,15 +106,22 @@
                 "args": {
                   "target": {
                     "kind": "block",
-                    "block": { "var": "block" },
-                    "within": 24
+                    "match": {
+                      "kind": "block",
+                      "id": {
+                        "var": "block"
+                      }
+                    },
+                    "radius": 8
                   }
                 }
               },
               {
                 "op": "call",
                 "action": "act.inv.collect",
-                "args": { "radius": 8 }
+                "args": {
+                  "radius": 8
+                }
               }
             ]
           },

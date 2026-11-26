@@ -34,7 +34,7 @@ const object = (
 const vec3 = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 const target = {
   type: 'object',
-  description: 'Target: {kind:"cell",pos:[x,y,z]}, {kind:"block",block:"id",within?:n}, or {kind:"object",ref:"obj:..."}',
+  description: 'Target: {kind:"cell",pos:[x,y,z]}, {kind:"block",match:{kind:"block",id:"minecraft:..."},radius?:n}, or {kind:"object",handle:"obj:..."}',
   additionalProperties: true,
 };
 const report = { enum: ['detail', 'compact'], default: 'detail' };

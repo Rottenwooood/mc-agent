@@ -9,7 +9,7 @@ MCP 暴露名使用双下划线，例如 `obs__look`、`act__block__mine`。Flow
 ## 原则
 
 - **先观察**：`obs__look` 看局部地形与方向；`obs__inventory` 看背包；`obs__memory` 找已发现资源。不要用未观察到的方块坐标。
-- **目标用语义给**：`{"kind":"cell","pos":[x,y,z]}`、`{"kind":"block","block":"minecraft:..."}` 或 `{"kind":"object","ref":"obj:..."}`，不要手算路径。
+- **目标用语义给**：`{"kind":"cell","pos":[x,y,z]}`、`{"kind":"block","match":{"kind":"block","id":"minecraft:..."},"radius":8}` 或 `{"kind":"object","ref":"obj:..."}`，不要手算路径。
 - **走位**：`act__nav__goto` 先用纯走位，必要时才允许受控挖掘/搭路。
 - **破坏/放置**：`act__block__mine` / `act__block__place`；挖完用 `act__inv__collect` 捡掉落物。
 - **合成/熔炼**：`act__work__craft`、`act__work__smelt_load`、`act__work__smelt_take`。3×3 配方需要工作台。
