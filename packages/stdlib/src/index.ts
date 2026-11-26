@@ -1,7 +1,7 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
 import type { ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
-import type { WorldStore } from '@mc-agent/world/v2';
+import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import type { BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
 import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
@@ -35,11 +35,15 @@ const HANDLERS: Record<string, L2Handler> = {
 export const L2_ACTIONS = Object.freeze(Object.keys(HANDLERS));
 
 export class StdlibActions {
+  private readonly diff: StateDiffEngine;
+
   constructor(
     private readonly kernel: StdlibKernel,
     private readonly store: WorldStore,
     private readonly lease?: BodyLease,
-  ) {}
+  ) {
+    this.diff = new StateDiffEngine(store);
+  }
 
   has(name: string): boolean {
     return name in HANDLERS;
@@ -64,6 +68,7 @@ export class StdlibActions {
     }
     const run = async (signal: AbortSignal): Promise<CompoundActionResult> => {
       const hud = await this.hud();
+      const checkpoint = this.checkpoint();
       let runner!: GlassBoxRunner;
       const wrapped = new Proxy(this.kernel, {
         get: (target, prop, receiver) => {
@@ -81,10 +86,29 @@ export class StdlibActions {
       });
       runner = new GlassBoxRunner(wrapped, this.store, signal, hud);
       const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
-      return executeL2(name, report, runner, (ctx) => handler(ctx, args)) as Promise<CompoundActionResult>;
+      const result = await executeL2(name, report, runner, (ctx) => handler(ctx, args)) as CompoundActionResult;
+      return this.attachDelta(result, checkpoint);
     };
     if (this.lease) return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
     return run(opts.signal ?? new AbortController().signal);
+  }
+
+  private checkpoint(): StateCheckpoint | undefined {
+    try {
+      return this.diff.checkpoint();
+    } catch {
+      // Test doubles may not expose the full WorldStore surface.
+      return undefined;
+    }
+  }
+
+  private attachDelta(result: CompoundActionResult, checkpoint: StateCheckpoint | undefined): CompoundActionResult {
+    if (!checkpoint || result.delta || result.effectStatus !== 'pass' || result.controlStatus !== 'completed') return result;
+    try {
+      return { ...result, delta: this.diff.diff(checkpoint) };
+    } catch {
+      return result;
+    }
   }
 
   private async hud(): Promise<AmbientHud> {

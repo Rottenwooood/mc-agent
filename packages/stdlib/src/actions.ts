@@ -78,11 +78,10 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
   return tags.some((id: string) => normalizeId(id) === normalizeId(stack.item));
 }
 
-async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<ActionResult> {
+async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<void> {
   checkActive(ctx);
   const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
-  return r;
 }
 
 function emptySlot(inv: InvItemStack[], exclude: Set<number>): number | undefined {
@@ -379,29 +378,24 @@ export async function equip(
       : inv.some((s) => s.invSlot === armorSlot && sameItem(s, stack.item));
   if (already) return noOp(tool, hud, { equipped: stack.item, dest });
 
-  let delta: ActionResult['delta'];
   if (dest === 'hand') {
     if (stack.invSlot < 9) {
       const r = await ctx.kernel.select(stack.invSlot);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
-      delta = r.delta;
     } else {
-      const clicked = await click(ctx, stack.invSlot, 'swap_hotbar', 0);
+      await click(ctx, stack.invSlot, 'swap_hotbar', 0);
       const r = await ctx.kernel.select(0);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
-      delta = clicked.delta ?? r.delta;
     }
   } else if (dest === 'offhand') {
-    delta = (await click(ctx, stack.invSlot, 'left')).delta;
-    const moved = await ctx.kernel.click(45, 'left');
-    delta = moved.delta ?? delta;
+    await click(ctx, stack.invSlot, 'left');
+    await ctx.kernel.click(45, 'left');
     // If an old offhand item remains on the cursor, put it back into the source slot.
-    if (windowState(ctx)?.carried !== null) delta = (await click(ctx, stack.invSlot, 'left')).delta ?? delta;
+    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   } else {
-    delta = (await click(ctx, stack.invSlot, 'left')).delta;
-    const moved = await ctx.kernel.click(armorSlot, 'left');
-    delta = moved.delta ?? delta;
-    if (windowState(ctx)?.carried !== null) delta = (await click(ctx, stack.invSlot, 'left')).delta ?? delta;
+    await click(ctx, stack.invSlot, 'left');
+    await ctx.kernel.click(armorSlot, 'left');
+    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   }
 
   const after = await waitInventory(ctx, (inv2) => {
@@ -412,7 +406,7 @@ export async function equip(
     return inv2.some((s) => s.invSlot === invSlot && sameItem(s, stack.item));
   }, 1500);
   if (!after) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to ${dest}`);
-  return ok(tool, hud, { equipped: stack.item, dest }, delta);
+  return ok(tool, hud, { equipped: stack.item, dest });
 }
 
 export async function placeBlock(
@@ -955,7 +949,7 @@ export async function collect(
       unreachable.push({ id: drop.id, item, pos: drop.pos });
       continue;
     }
-    const got = item ? await waitInventory(ctx, (inv) => itemCount(inv, item) > before || !ctx.store.entityList().some((e) => e.id === drop.id), 1000) : true;
+    const got = item ? await waitInventory(ctx, (inv) => itemCount(inv, item) > before, 1000) : false;
     if (!got) {
       unreachable.push({ id: drop.id, item, pos: drop.pos });
       continue;

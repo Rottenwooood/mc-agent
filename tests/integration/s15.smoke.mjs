@@ -13,6 +13,7 @@ const self = {
   attackCooldown: 1, windowId: 0, windowType: 'minecraft:inventory', mainHand: null, offHand: null, effects: [],
 };
 let streamTick = 100;
+let inventoryStone = 8;
 const streamFrames = [];
 const streamWaiters = [];
 const sendFrame = (frame) => {
@@ -29,7 +30,7 @@ const worldPort = {
   async snapshot() {
     return fact({
       serverTick: 100, dimension: 'minecraft:overworld', coverage: { loaded: true, truncated: false },
-      self, blocks, entities: [], inventory: [{ invSlot: 0, item: 'minecraft:stone', count: 8 }],
+      self, blocks, entities: [{ id: 9, type: 'minecraft:item', pos: [1.5, 64, 0.5], vel: [0, 0, 0], yaw: 0, pitch: 0, hp: 1, hostile: false, projectile: false, onGround: true, itemDrop: { item: 'minecraft:stone', count: 1 } }], inventory: [{ invSlot: 0, item: 'minecraft:stone', count: 8 }],
       window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
     });
   },
@@ -62,7 +63,23 @@ const resetHand = async () => {
   await new Promise((resolve) => setTimeout(resolve, 25));
 };
 const bodyPort = {
-  motion: { aim: async () => receipt, steer: async () => receipt, walk: async () => receipt, track: async () => receipt, stop: async () => {} },
+  motion: {
+    aim: async () => receipt,
+    steer: async () => receipt,
+    walk: async (pos) => {
+      if (Array.isArray(pos) && pos[0] === 1) {
+        self.pos = [1.5, 64, 0.5];
+        self.feetCell = [1, 64, 0];
+        syncSelf();
+        const before = inventoryStone;
+        inventoryStone += 1;
+        sendFrame({ kind: 'inventory_changed', seq: ++streamTick, tick: streamTick, slotDiffs: [{ invSlot: 0, before: { item: 'minecraft:stone', count: before }, after: { item: 'minecraft:stone', count: inventoryStone } }] });
+      }
+      return receipt;
+    },
+    track: async () => receipt,
+    stop: async () => {},
+  },
   hand: { select: async () => { self.mainHand = { item: 'minecraft:stone', count: 8 }; syncSelf(); return receipt; }, mine: async () => receipt, useBlock: async () => receipt, useEntity: async () => receipt, attack: async () => receipt, hold: async () => receipt },
   window: { click: async () => receipt, button: async () => receipt, rename: async () => receipt, trade: async () => receipt, close: async () => receipt },
   session: {
@@ -193,7 +210,7 @@ if (readOnlyPromote.effectStatus === 'pass') throw new Error('read-only flow was
 // Real stdlib empty-collect repro: no drops means no pickup and therefore no_op.
 const emptyCollect = {
   name: 'lib.agent.empty_collect',
-  steps: [{ op: 'call', action: 'act.inv.collect', args: { radius: 8 } }],
+  steps: [{ op: 'call', action: 'act.inv.collect', args: { radius: 8, filter: 'minecraft:diamond' } }],
 };
 await runtime.call('flow.define', { program: emptyCollect });
 for (let i = 0; i < 3; i++) {
@@ -202,6 +219,20 @@ for (let i = 0; i < 3; i++) {
 }
 const emptyCollectPromote = await runtime.call('flow.promote', { name: 'lib.agent.empty_collect' });
 if (emptyCollectPromote.effectStatus === 'pass') throw new Error('empty collect was promoted without positive effect');
+
+// A real pickup changes the inventory; the L2 runner must attach that authoritative
+// state delta so the enclosing Flow can report pass and be promoted.
+const liveCollect = {
+  name: 'lib.agent.live_collect',
+  steps: [{ op: 'call', action: 'act.inv.collect', args: { radius: 8, filter: 'minecraft:stone' } }],
+};
+await runtime.call('flow.define', { program: liveCollect });
+for (let i = 0; i < 3; i++) {
+  const picked = await runtime.call('flow.test', { name: 'lib.agent.live_collect' });
+  if (picked.effectStatus !== 'pass') throw new Error(`live collect reported ${picked.effectStatus}`);
+}
+const liveCollectPromote = await runtime.call('flow.promote', { name: 'lib.agent.live_collect' });
+if (liveCollectPromote.effectStatus !== 'pass') throw new Error(`live collect was not promoted: ${JSON.stringify(liveCollectPromote)}`);
 
 // A nested flow that only binds a variable is still a no-op for the caller.
 const inner = { name: 'lib.agent.nested_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };
