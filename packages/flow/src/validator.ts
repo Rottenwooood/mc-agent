@@ -1,4 +1,5 @@
 import type { Expr, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
+import { ExprNormalizationError, normalizeFlowProgram } from '@mc-agent/schema';
 
 export interface FlowValidationIssue {
   path: string;
@@ -17,14 +18,25 @@ const PARAM_KINDS = new Set(['string', 'number', 'integer', 'boolean', 'vec3', '
 export class StaticValidator {
   constructor(private readonly actions: ReadonlySet<string>) {}
 
-  validate(program: FlowProgram): void {
+  validate(program: FlowProgram): FlowProgram {
     const issues: FlowValidationIssue[] = [];
-    for (const [name, schema] of Object.entries(program.params ?? {})) this.param(schema, `params.${name}`, issues);
-    const scope = new Set(Object.keys(program.params ?? {}));
-    for (const [i, expr] of (program.preconditions ?? []).entries()) this.expr(expr, scope, `preconditions[${i}]`, issues);
-    this.steps(program.steps, scope, 'steps', 0, issues);
-    for (const [i, expr] of (program.postconditions ?? []).entries()) this.expr(expr, scope, `postconditions[${i}]`, issues);
+    let normalized: FlowProgram;
+    try {
+      normalized = normalizeFlowProgram(program);
+    } catch (e) {
+      if (e instanceof ExprNormalizationError) {
+        issues.push({ path: e.path, message: e.message });
+        throw new FlowValidationError(issues);
+      }
+      throw e;
+    }
+    for (const [name, schema] of Object.entries(normalized.params ?? {})) this.param(schema, `params.${name}`, issues);
+    const scope = new Set(Object.keys(normalized.params ?? {}));
+    for (const [i, expr] of (normalized.preconditions ?? []).entries()) this.expr(expr, scope, `preconditions[${i}]`, issues);
+    this.steps(normalized.steps, scope, 'steps', 0, issues);
+    for (const [i, expr] of (normalized.postconditions ?? []).entries()) this.expr(expr, scope, `postconditions[${i}]`, issues);
     if (issues.length > 0) throw new FlowValidationError(issues);
+    return normalized;
   }
 
   private param(schema: ParamSchema, path: string, issues: FlowValidationIssue[]): void {

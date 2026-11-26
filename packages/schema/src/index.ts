@@ -7,6 +7,7 @@ export * from './ports.js';
 export * from './world.js';
 export * from './result.js';
 export * from './flow.js';
+export * from './flowNormalize.js';
 export * from './look.js';
 export * from './tri.js';
 export * from './helpers.js';

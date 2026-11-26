@@ -44,7 +44,7 @@
                       "target": {
                         "kind": "cell",
                         "pos": {
-                          "var": "c"
+                          "var": "c.pos"
                         }
                       }
                     }

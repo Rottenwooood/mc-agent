@@ -340,15 +340,15 @@ export class ResidentRuntime {
             if (!program) return this.bad(name, 'program required');
             if (!program.name?.startsWith('lib.agent.')) return this.bad(name, 'program name must start with lib.agent.');
             try {
-              this.validator().validate(program);
+              const normalized = this.validator().validate(program);
               const v = this.library.define({
-                name: program.name,
-                description: program.description,
-                params: program.params,
-                preconditions: program.preconditions,
-                postconditions: program.postconditions,
-                steps: program.steps,
-                budget: program.budget,
+                name: normalized.name!,
+                description: normalized.description,
+                params: normalized.params,
+                preconditions: normalized.preconditions,
+                postconditions: normalized.postconditions,
+                steps: normalized.steps,
+                budget: normalized.budget,
               });
               return this.ok(name, { name: program.name, version: v.version, status: v.status });
             } catch (e) {

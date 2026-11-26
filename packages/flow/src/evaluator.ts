@@ -77,8 +77,8 @@ export class FlowEvaluator {
 
   define(program: FlowProgram): void {
     if (program.name) this.knownActions.add(program.name);
-    this.validator.validate(program);
-    if (program.name) this.flows.set(program.name, program);
+    const normalized = this.validator.validate(program);
+    if (normalized.name) this.flows.set(normalized.name, normalized);
   }
 
   list(): string[] {
@@ -153,7 +153,7 @@ export class FlowEvaluator {
   }
 
   private async runInternal(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
-    const prog = typeof program === 'string' ? this.flows.get(program) : program;
+    let prog = typeof program === 'string' ? this.flows.get(program) : program;
     if (!prog) {
       return this.failResult(typeof program === 'string' ? program : 'flow.run', 'precondition_failed', 'unknown flow');
     }
@@ -162,7 +162,7 @@ export class FlowEvaluator {
     this.budget.maxTicks = effective.maxTicks;
     this.budget.maxWallMs = effective.maxWallMs;
     try {
-      this.validator.validate(prog);
+      prog = this.validator.validate(prog);
     } catch (e) {
       if (e instanceof FlowValidationError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', e.message);
       throw e;

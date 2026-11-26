@@ -2,7 +2,7 @@
 // Queries read only WorldStore; no evaluator here performs I/O or owns control.
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
-import { cardinalBasis, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
+import { cardinalBasis, isUnknown, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
@@ -11,7 +11,9 @@ export interface ExprContext {
 }
 
 export function evalExpr(expr: Expr, ctx: ExprContext): unknown {
-  if (expr === null || typeof expr === 'boolean' || typeof expr === 'number' || typeof expr === 'string') return expr;
+  const normalized = normalizeExpr(expr);
+  if (normalized === null || typeof normalized === 'boolean' || typeof normalized === 'number' || typeof normalized === 'string') return normalized;
+  expr = normalized;
   if ('var' in expr) {
     const direct = ctx.vars?.get(expr.var);
     if (direct !== undefined) return direct;
@@ -100,8 +102,19 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       return Array.isArray(args[0]) ? args[0][i] : typeof args[0] === 'string' ? args[0][i] : undefined;
     }
     case 'range': {
-      const n = num(args[0]);
-      return n === undefined ? undefined : Array.from({ length: Math.max(0, Math.floor(n)) }, (_, i) => i);
+      if (args.length === 1) {
+        const end = num(args[0]);
+        return end === undefined ? undefined : Array.from({ length: Math.max(0, Math.floor(end)) }, (_, i) => i);
+      }
+      if (args.length === 2) {
+        const start = num(args[0]);
+        const end = num(args[1]);
+        if (start === undefined || end === undefined) return undefined;
+        const from = Math.floor(start);
+        const to = Math.floor(end);
+        return Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i);
+      }
+      return undefined;
     }
     case 'sum': {
       const arr = args[0];

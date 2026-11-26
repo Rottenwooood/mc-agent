@@ -1,0 +1,267 @@
+// The one Expr normalizer (spec §3.5). It only runs at Expr positions and rewrites
+// bare JSON/YAML objects to the explicit { object } form. Reserved-key mixing is rejected.
+
+import type { Expr, FlowProgram, GuardSpec, QuerySpec, Stmt } from './flow.js';
+
+const RESERVED = new Set(['var', 'op', 'query', 'array', 'object']);
+
+export class ExprNormalizationError extends Error {
+  constructor(readonly path: string, message: string) {
+    super(`${path}: ${message}`);
+    this.name = 'ExprNormalizationError';
+  }
+}
+
+export function normalizeExpr(value: unknown, path = 'expr'): Expr {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return { array: value.map((item, i) => normalizeExpr(item, `${path}[${i}]`)) };
+  }
+  if (!isRecord(value)) throw new ExprNormalizationError(path, 'expression must be a JSON value');
+
+  const keys = Object.keys(value);
+  const reserved = keys.filter((key) => RESERVED.has(key));
+  if (reserved.length === 0) {
+    const object: Record<string, Expr> = {};
+    for (const key of keys) object[key] = normalizeExpr(value[key], `${path}.${key}`);
+    return { object };
+  }
+  if (reserved.length > 1) {
+    throw new ExprNormalizationError(path, `reserved keys mixed: ${reserved.join(', ')}`);
+  }
+
+  const kind = reserved[0]!;
+  if (kind === 'var') {
+    onlyKeys(value, keys, ['var'], path);
+    if (typeof value.var !== 'string' || value.var.length === 0) throw new ExprNormalizationError(path, 'var must be a non-empty string');
+    return { var: value.var };
+  }
+  if (kind === 'array') {
+    onlyKeys(value, keys, ['array'], path);
+    if (!Array.isArray(value.array)) throw new ExprNormalizationError(path, 'array must be an array');
+    return { array: value.array.map((item, i) => normalizeExpr(item, `${path}.array[${i}]`)) };
+  }
+  if (kind === 'object') {
+    onlyKeys(value, keys, ['object'], path);
+    if (!isRecord(value.object)) throw new ExprNormalizationError(path, 'object must be an object');
+    const object: Record<string, Expr> = {};
+    for (const key of Object.keys(value.object)) object[key] = normalizeExpr(value.object[key], `${path}.object.${key}`);
+    return { object };
+  }
+  if (kind === 'query') {
+    onlyKeys(value, keys, ['query'], path);
+    return { query: normalizeQuery(value.query, `${path}.query`) };
+  }
+  return normalizeOp(value, keys, path);
+}
+
+export function normalizeFlowProgram(program: FlowProgram): FlowProgram {
+  return {
+    ...program,
+    ...(program.preconditions ? { preconditions: program.preconditions.map((e, i) => normalizeExpr(e, `preconditions[${i}]`)) } : {}),
+    steps: program.steps.map((s, i) => normalizeStmt(s, `steps[${i}]`)),
+    ...(program.postconditions ? { postconditions: program.postconditions.map((e, i) => normalizeExpr(e, `postconditions[${i}]`)) } : {}),
+  };
+}
+
+function normalizeStmt(stmt: Stmt, path: string): Stmt {
+  if (!isRecord(stmt)) throw new ExprNormalizationError(path, 'statement must be an object');
+  switch (stmt.op) {
+    case 'let':
+      return { ...stmt, value: normalizeExpr(stmt.value, `${path}.value`) };
+    case 'call': {
+      const args: Record<string, Expr> = {};
+      for (const [key, value] of Object.entries(stmt.args ?? {})) args[key] = normalizeExpr(value, `${path}.args.${key}`);
+      return { ...stmt, ...(stmt.args ? { args } : {}) };
+    }
+    case 'seq':
+      return { ...stmt, steps: stmt.steps.map((s, i) => normalizeStmt(s, `${path}.steps[${i}]`)) };
+    case 'for_each':
+      return {
+        ...stmt,
+        source: normalizeExpr(stmt.source, `${path}.source`),
+        body: stmt.body.map((s, i) => normalizeStmt(s, `${path}.body[${i}]`)),
+      };
+    case 'loop':
+      return {
+        ...stmt,
+        maxIters: normalizeExpr(stmt.maxIters, `${path}.maxIters`),
+        ...(stmt.until ? { until: normalizeExpr(stmt.until, `${path}.until`) } : {}),
+        body: stmt.body.map((s, i) => normalizeStmt(s, `${path}.body[${i}]`)),
+      };
+    case 'branch':
+      return {
+        ...stmt,
+        cond: normalizeExpr(stmt.cond, `${path}.cond`),
+        then: stmt.then.map((s, i) => normalizeStmt(s, `${path}.then[${i}]`)),
+        ...(stmt.else ? { else: stmt.else.map((s, i) => normalizeStmt(s, `${path}.else[${i}]`)) } : {}),
+        ...(Array.isArray(stmt.onUnknown)
+          ? { onUnknown: stmt.onUnknown.map((s, i) => normalizeStmt(s, `${path}.onUnknown[${i}]`)) }
+          : {}),
+      };
+    case 'assert':
+      return {
+        ...stmt,
+        predicate: normalizeExpr(stmt.predicate, `${path}.predicate`),
+        ...(stmt.recover ? { recover: stmt.recover.map((s, i) => normalizeStmt(s, `${path}.recover[${i}]`)) } : {}),
+      };
+    case 'guard': {
+      const invariants: GuardSpec[] = stmt.invariants.map((g, i) => ({
+        ...g,
+        when: normalizeExpr(g.when, `${path}.invariants[${i}].when`),
+      }));
+      return {
+        ...stmt,
+        invariants,
+        ...(stmt.extraInvariants ? { extraInvariants: normalizeExpr(stmt.extraInvariants, `${path}.extraInvariants`) } : {}),
+        body: stmt.body.map((s, i) => normalizeStmt(s, `${path}.body[${i}]`)),
+        ...(stmt.onTrip ? { onTrip: stmt.onTrip.map((s, i) => normalizeStmt(s, `${path}.onTrip[${i}]`)) } : {}),
+      };
+    }
+    case 'try':
+      return {
+        ...stmt,
+        body: stmt.body.map((s, i) => normalizeStmt(s, `${path}.body[${i}]`)),
+        ...(stmt.catch ? { catch: stmt.catch.map((s, i) => normalizeStmt(s, `${path}.catch[${i}]`)) } : {}),
+        ...(stmt.finally ? { finally: stmt.finally.map((s, i) => normalizeStmt(s, `${path}.finally[${i}]`)) } : {}),
+      };
+    default:
+      throw new ExprNormalizationError(path, `unknown statement op ${String((stmt as { op?: unknown }).op)}`);
+  }
+}
+
+function normalizeOp(value: Record<string, unknown>, keys: string[], path: string): Expr {
+  if (typeof value.op !== 'string') throw new ExprNormalizationError(path, 'op must be a string');
+  const op = value.op;
+  if (op === 'map' || op === 'filter' || op === 'sort_by') {
+    onlyKeys(value, keys, ['op', 'source', 'as', 'expr', 'order'], path);
+    if (typeof value.as !== 'string') throw new ExprNormalizationError(path, `${op}.as must be a string`);
+    return {
+      op,
+      source: normalizeExpr(value.source, `${path}.source`),
+      as: value.as,
+      expr: normalizeExpr(value.expr, `${path}.expr`),
+      ...(value.order === 'asc' || value.order === 'desc' ? { order: value.order } : {}),
+    } as Expr;
+  }
+  if (op === 'grid3d_expand') {
+    onlyKeys(value, keys, ['op', 'origin', 'grid', 'order', 'skipNull'], path);
+    return {
+      op,
+      origin: normalizeExpr(value.origin, `${path}.origin`),
+      grid: normalizeExpr(value.grid, `${path}.grid`),
+      ...(value.order === 'y_asc_nearest' || value.order === 'y_asc' || value.order === 'y_desc' ? { order: value.order } : {}),
+      ...(typeof value.skipNull === 'boolean' ? { skipNull: value.skipNull } : {}),
+    } as Expr;
+  }
+  if (op === 'grid2d_expand') {
+    onlyKeys(value, keys, ['op', 'origin', 'facing', 'pattern', 'order'], path);
+    return {
+      op,
+      origin: normalizeExpr(value.origin, `${path}.origin`),
+      facing: normalizeExpr(value.facing, `${path}.facing`),
+      pattern: normalizeExpr(value.pattern, `${path}.pattern`),
+      ...(value.order === 'numeric' || value.order === 'row_major' ? { order: value.order } : {}),
+    } as Expr;
+  }
+  onlyKeys(value, keys, ['op', 'args'], path);
+  if (!Array.isArray(value.args)) throw new ExprNormalizationError(path, 'op args must be an array');
+  return {
+    op,
+    args: value.args.map((item, i) => normalizeExpr(item, `${path}.args[${i}]`)),
+  } as Expr;
+}
+
+function normalizeQuery(value: unknown, path: string): QuerySpec {
+  if (!isRecord(value)) throw new ExprNormalizationError(path, 'query must be an object');
+  if (typeof value.kind !== 'string') throw new ExprNormalizationError(path, 'query.kind must be a string');
+  switch (value.kind) {
+    case 'self':
+      onlyKeys(value, Object.keys(value), ['kind', 'field'], path);
+      return value as QuerySpec;
+    case 'cursor':
+    case 'nearest_hostile_dist':
+      onlyKeys(value, Object.keys(value), ['kind'], path);
+      return value as QuerySpec;
+    case 'hazard_adjacent':
+      onlyKeys(value, Object.keys(value), ['kind', 'kindFilter'], path);
+      return value as QuerySpec;
+    case 'block':
+    case 'block_prop':
+      onlyKeys(value, Object.keys(value), ['kind', 'pos', 'prop'], path);
+      return { ...value, pos: normalizeExpr(value.pos, `${path}.pos`) } as QuerySpec;
+    case 'match_block':
+      onlyKeys(value, Object.keys(value), ['kind', 'pos', 'expect'], path);
+      return {
+        kind: 'match_block',
+        pos: normalizeExpr(value.pos, `${path}.pos`),
+        expect: normalizeExpr(value.expect, `${path}.expect`),
+      };
+    case 'crosshair':
+      onlyKeys(value, Object.keys(value), ['kind', 'maxDist'], path);
+      return { ...value, ...(value.maxDist !== undefined ? { maxDist: normalizeExpr(value.maxDist, `${path}.maxDist`) } : {}) } as QuerySpec;
+    case 'inv_count':
+      onlyKeys(value, Object.keys(value), ['kind', 'item'], path);
+      return { kind: 'inv_count', item: normalizeExpr(value.item, `${path}.item`) };
+    case 'inv_slot':
+      onlyKeys(value, Object.keys(value), ['kind', 'invSlot'], path);
+      return { kind: 'inv_slot', invSlot: normalizeExpr(value.invSlot, `${path}.invSlot`) };
+    case 'window_slot':
+      onlyKeys(value, Object.keys(value), ['kind', 'menuSlot'], path);
+      return { kind: 'window_slot', menuSlot: normalizeExpr(value.menuSlot, `${path}.menuSlot`) };
+    case 'find_slot':
+      onlyKeys(value, Object.keys(value), ['kind', 'scope', 'item', 'empty', 'exclude'], path);
+      return {
+        ...value,
+        ...(value.item !== undefined ? { item: normalizeExpr(value.item, `${path}.item`) } : {}),
+        ...(value.exclude !== undefined ? { exclude: normalizeExpr(value.exclude, `${path}.exclude`) } : {}),
+      } as QuerySpec;
+    case 'object_cells':
+      onlyKeys(value, Object.keys(value), ['kind', 'handle', 'surfaceOnly'], path);
+      return { ...value, handle: normalizeExpr(value.handle, `${path}.handle`) } as QuerySpec;
+    case 'area_cells':
+      onlyKeys(value, Object.keys(value), ['kind', 'anchor', 'size', 'offset'], path);
+      return {
+        kind: 'area_cells',
+        anchor: normalizeExpr(value.anchor, `${path}.anchor`),
+        size: normalizeExpr(value.size, `${path}.size`),
+        ...(value.offset !== undefined ? { offset: normalizeExpr(value.offset, `${path}.offset`) } : {}),
+      };
+    case 'entities': {
+      onlyKeys(value, Object.keys(value), ['kind', 'filter', 'sortBy'], path);
+      const filter = value.filter;
+      let normalizedFilter: Record<string, Expr> | undefined;
+      if (filter !== undefined) {
+        if (!isRecord(filter)) throw new ExprNormalizationError(`${path}.filter`, 'filter must be an object');
+        onlyKeys(filter, Object.keys(filter), ['type', 'hostile', 'radius', 'inFovDeg'], `${path}.filter`);
+        normalizedFilter = {};
+        for (const key of Object.keys(filter)) normalizedFilter[key] = normalizeExpr(filter[key], `${path}.filter.${key}`);
+      }
+      return {
+        kind: 'entities',
+        ...(normalizedFilter ? { filter: normalizedFilter } : {}),
+        ...(value.sortBy === 'dist' || value.sortBy === 'angle' ? { sortBy: value.sortBy } : {}),
+      } as QuerySpec;
+    }
+    case 'entity_alive':
+      onlyKeys(value, Object.keys(value), ['kind', 'entityId'], path);
+      return { kind: 'entity_alive', entityId: normalizeExpr(value.entityId, `${path}.entityId`) };
+    default:
+      throw new ExprNormalizationError(path, `unknown query kind ${String(value.kind)}`);
+  }
+}
+
+function onlyKeys(value: Record<string, unknown>, keys: string[], allowed: string[], path: string): void {
+  const allowedSet = new Set(allowed);
+  for (const key of keys) {
+    if (!allowedSet.has(key)) {
+      throw new ExprNormalizationError(`${path}.${key}`, `reserved expression key mixed with ${key}`);
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
