@@ -9,7 +9,7 @@ import type {
 import { compactDelta } from '@mc-agent/schema';
 import { PhaseFailure } from './types.js';
 import type { L2Context, PhaseResult, RawExecutionResult, StdlibKernel } from './types.js';
-import type { WorldStore } from '@mc-agent/world/v2';
+import type { StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
 
 export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: ReportMode = 'detail'): CompoundActionResult<T> {
   const isCleanSuccess =
@@ -57,6 +57,7 @@ export class GlassBoxRunner {
     private readonly signal: AbortSignal,
     hud: AmbientHud,
     private readonly selfName?: string,
+    private readonly diff?: StateDiffEngine,
   ) {
     this.currentHud = hud;
   }
@@ -67,6 +68,7 @@ export class GlassBoxRunner {
       store: this.store,
       signal: this.signal,
       ...(this.selfName !== undefined ? { selfName: this.selfName } : {}),
+      ...(this.diff !== undefined ? { diff: this.diff } : {}),
       phase: (name, fn) => this.phase(name, fn),
       hud: () => this.mergedHud(),
     };

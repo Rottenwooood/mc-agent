@@ -87,7 +87,7 @@ export class StdlibActions {
           };
         },
       });
-      runner = new GlassBoxRunner(wrapped, this.store, signal, hud, this.selfName);
+      runner = new GlassBoxRunner(wrapped, this.store, signal, hud, this.selfName, this.diff);
       const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
       return executeL2(name, report, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };

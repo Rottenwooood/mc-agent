@@ -1608,22 +1608,36 @@ export async function stripLog(
   const ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
   if (isUnknown(ray)) return fail(tool, hud, 'insufficient_evidence', ray.reason);
   if (!ray.value.block || !samePos(ray.value.block.pos, pos)) return fail(tool, hud, 'blocked_by_obstacle', 'log is not directly visible');
-  const startSeq = ctx.store.eventSeq;
+  if (!ctx.selfName) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: 'self actor is not configured', hud };
+  if (!ctx.diff) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'completion diff is unavailable', hud };
+  // Bind the observation boundary before the interaction; the confirmation loop reads
+  // both the target's current authoritative state and the same delta's target event.
+  const checkpoint = ctx.diff.checkpoint();
   const used = await ctx.kernel.useBlock(pos, ray.value.block.face);
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'strip interaction rejected');
-  if (!ctx.selfName) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: 'self actor is not configured', hud };
-  // Confirm the exact target event after the action, not just the L1 settle delta:
-  // player-use attribution can arrive later in the same observation stream.
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
-    if (ctx.signal.aborted) return { tool, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', hud };
-    const { changes } = ctx.store.blockChangesSince(startSeq);
-    const change = changes.find((entry) => samePos(entry.pos, pos));
+    if (ctx.signal.aborted) {
+      const aborted = abortedFailure(ctx);
+      return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'strip cancelled'), controlStatus: 'interrupted' };
+    }
+    const delta = ctx.diff.diff(checkpoint);
+    if (delta.incomplete || delta.blocks.truncated) {
+      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'strip confirmation has an evidence gap', hud };
+    }
+    const current = ctx.store.blockAt(pos);
+    if (isUnknown(current)) {
+      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: current.reason, hud };
+    }
+    if (normalizeId(current.value.id) !== expectedId) {
+      return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `target is ${normalizeId(current.value.id)}`, hud };
+    }
+    const change = delta.blocks.changes.find((entry) => samePos(entry.pos, pos));
     if (change) {
       if (normalizeId(change.before.id) !== beforeId || normalizeId(change.after.id) !== expectedId || change.actor !== ctx.selfName) {
         return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`, hud };
       }
-      const result = ok(tool, hud, { resolvedPos: pos, block: change.after, from: before.value.id });
+      const result = ok(tool, hud, { resolvedPos: pos, block: current.value, from: before.value.id });
       result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
       return result;
     }

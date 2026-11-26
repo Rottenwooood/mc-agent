@@ -14,7 +14,7 @@ import type {
   Vec3,
   WatchSpec,
 } from '@mc-agent/schema';
-import type { WorldStore } from '@mc-agent/world/v2';
+import type { StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
 import type { BodyLease } from '@mc-agent/kernel';
 
 /** The subset of L1 that L2 may call; L2 never sees BodyPort or WorldPort. */
@@ -60,6 +60,8 @@ export interface L2Context {
   lease?: BodyLease;
   /** The configured self actor for event attribution, when known. */
   selfName?: string;
+  /** Existing completion-boundary diff engine, when running through StdlibActions. */
+  diff?: StateDiffEngine;
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;
