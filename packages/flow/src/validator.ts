@@ -187,7 +187,14 @@ export class StaticValidator {
     if ('object' in expr) { for (const [k, v] of Object.entries(expr.object)) this.expr(v, scope, `${path}.${k}`, issues); return; }
     if ('query' in expr) {
       for (const [k, v] of Object.entries(expr.query)) {
-        if (k !== 'kind' && v && typeof v === 'object') this.expr(v as Expr, scope, `${path}.query.${k}`, issues);
+        if (k === 'kind' || v === null || typeof v !== 'object') continue;
+        if (k === 'filter') {
+          for (const [fk, fv] of Object.entries(v as Record<string, unknown>)) {
+            this.expr(fv as Expr, scope, `${path}.query.filter.${fk}`, issues);
+          }
+        } else {
+          this.expr(v as Expr, scope, `${path}.query.${k}`, issues);
+        }
       }
       return;
     }

@@ -19,6 +19,13 @@ describe('Flow Expr normalization', () => {
     expect(evalNoWorld({ kind: 'cell', pos: [1, 2, 3] })).toEqual({ kind: 'cell', pos: [1, 2, 3] });
   });
 
+  it('rejects an unbound variable nested in a bare object', () => {
+    const validator = new StaticValidator(new Set());
+    expect(() => validator.validate({
+      steps: [{ op: 'let', name: 'x', value: { kind: 'cell', pos: { var: 'missing' } } }],
+    })).toThrow(/unbound variable missing/);
+  });
+
   it('rejects reserved keys mixed with ordinary keys', () => {
     expect(() => normalizeExpr({ var: 'x', extra: true })).toThrow(ExprNormalizationError);
     expect(() => normalizeExpr({ op: '+', args: [1, 2], extra: true })).toThrow(ExprNormalizationError);
