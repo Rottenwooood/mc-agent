@@ -179,9 +179,14 @@ async function clearCursor(ctx: L2Context, preferred: number | undefined, target
   }
   if (!ctx.kernel.returnCursor) return false;
   return cleanupScope(ctx, 'l2:cursor', async (cleanCtx) => {
+    const current = windowState(cleanCtx);
+    if (!current) throw new Error('window not observed before cursor cleanup');
+    if (current.windowId !== before.windowId) throw new Error('window changed before cursor cleanup');
+    if (current.carried === null) return;
     const returned = await cleanCtx.kernel.returnCursor!(menuSlot);
-    if (!succeeded(returned)) throw new Error(returned.reasonDetail ?? returned.reason ?? 'cursor return rejected');
-    if (!(await waitCursorEmpty(cleanCtx, before.windowId, 1000))) throw new Error('cursor did not clear in the same window');
+    if (!(await waitCursorEmpty(cleanCtx, before.windowId, 1000))) {
+      throw new Error(returned.reasonDetail ?? returned.reason ?? 'cursor did not clear in the same window');
+    }
   });
 }
 
@@ -189,7 +194,14 @@ async function closeWindowCleanup(ctx: L2Context): Promise<boolean> {
   const before = windowState(ctx);
   if (!before) return false;
   if (before.windowId === 0) return true;
+  const expected = before.windowId;
   return cleanupScope(ctx, 'l2:close', async (cleanCtx) => {
+    const current = windowState(cleanCtx);
+    if (!current) throw new Error('window not observed before close');
+    if (current.windowId !== expected) {
+      if (current.windowId === 0) return;
+      throw new Error('window changed before close');
+    }
     const closed = await cleanCtx.kernel.close();
     if (!succeeded(closed)) throw new Error(closed.reasonDetail ?? closed.reason ?? 'window close rejected');
     if (!(await waitWindow(cleanCtx, (w) => w !== undefined && w.windowId === 0, 1000))) {

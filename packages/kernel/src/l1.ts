@@ -281,11 +281,17 @@ export class L1Kernel {
     }
     const windowId = win.windowId;
     return this.bodyAction('body.window.return_cursor', 3, 'window.return_cursor', true, null, async () => {
-      const clicked = await this.deps.body.window.click(target, 'left');
-      if (!clicked.accepted) return clicked;
-      const cleared = await this.waitForWindow((w) => w?.windowId === windowId && w.carried === null, 500);
-      if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
-      return clicked;
+      // Re-read after the lease/stop gate: a delayed preemption may have swapped menus.
+      const current = this.deps.store.window?.value;
+      if (!current) return { accepted: false, code: 'invalid_window', detail: 'window not observed' };
+      if (current.windowId !== windowId) return { accepted: false, code: 'invalid_window', detail: 'window changed before cursor return' };
+      if (current.carried === null) return { accepted: true, code: 'ok' };
+      const currentSlot = current.slots.find((s) => s.menuSlot === target);
+      if (!currentSlot || (currentSlot.section !== 'main' && currentSlot.section !== 'hotbar')) {
+        return { accepted: false, code: 'invalid_window', detail: 'cursor target is not a player inventory slot' };
+      }
+      if (currentSlot.stack !== null) return { accepted: false, code: 'invalid_window', detail: 'cursor target is not empty' };
+      return this.deps.body.window.click(target, 'left');
     });
   }
 
@@ -300,16 +306,28 @@ export class L1Kernel {
       return this.fail('body.window.close', 'precondition_failed', 'cursor full and no empty player slot');
     }
     return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async (signal) => {
-      if (carried) {
-        if (empty !== undefined) {
-          const clicked = await this.deps.body.window.click(empty, 'left');
+      const current = this.deps.store.window?.value;
+      if (!current) return { accepted: false, code: 'invalid_window', detail: 'window not observed' };
+      if (current.windowId !== win.windowId) {
+        return current.windowId === 0
+          ? { accepted: true, code: 'ok' }
+          : { accepted: false, code: 'invalid_window', detail: 'window changed before close' };
+      }
+      const currentCarried = current.carried;
+      const currentEmpty = currentCarried ? emptyPlayerSlot(current) : undefined;
+      if (currentCarried && currentEmpty === undefined && onCursorFull === 'abort') {
+        return { accepted: false, code: 'invalid_window', detail: 'cursor full and no empty player slot' };
+      }
+      if (currentCarried) {
+        if (currentEmpty !== undefined) {
+          const clicked = await this.deps.body.window.click(currentEmpty, 'left');
           if (!clicked.accepted) return clicked;
-          const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
+          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500);
           if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
         } else if (onCursorFull === 'drop') {
           const dropped = await this.deps.body.window.click(-999, 'left');
           if (!dropped.accepted) return dropped;
-          const cleared = await this.waitForWindow((w) => w?.carried === null, 500);
+          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500);
           if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };
         }
       }

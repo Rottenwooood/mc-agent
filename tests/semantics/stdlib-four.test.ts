@@ -20,6 +20,7 @@ import { deltaHasChange } from '@mc-agent/schema';
 import { BodyLease, KernelRuntime } from '@mc-agent/kernel';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
 import { kernelWorld } from '../helpers/fakeWorld.js';
+import { selfState } from '../helpers/fakePort.js';
 
 const hud: AmbientHud = {
   tick: 100,
@@ -890,6 +891,7 @@ describe('S15 L2 craft and farm target regressions', () => {
     };
     pushWindow();
     let preempted = false;
+    let cleanupTickPushed = false;
     let runtime: KernelRuntime;
     let removeGuard: (() => void) | undefined;
     const body = new Proxy(rawBody, {
@@ -905,6 +907,11 @@ describe('S15 L2 craft and farm target regressions', () => {
                   guards: [{ id: 'hp>99', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 99] } }],
                 });
                 await new Promise((r) => setTimeout(r, 25));
+              }
+              if (preempted && menuSlot === 9 && mode === 'left' && carried && !cleanupTickPushed) {
+                cleanupTickPushed = true;
+                world.port.frames.push({ kind: 'self_tick', tick: 202, dimension: 'minecraft:overworld', self: selfState() });
+                await new Promise((r) => setTimeout(r, 15));
               }
               const invSlot = menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
               if (mode === 'left') {
@@ -949,6 +956,7 @@ describe('S15 L2 craft and farm target regressions', () => {
       layout: [{ slot: 10, count: 2 }],
     });
     expect(preempted).toBe(true);
+    expect(cleanupTickPushed).toBe(true);
     expect(result.reason).toBe('guard_tripped');
     expect(carried).toBeNull();
     expect(world.store.inventory?.value.filter((s) => s.item === 'minecraft:stone').reduce((n, s) => n + s.count, 0)).toBe(24);
