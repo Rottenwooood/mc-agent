@@ -175,6 +175,15 @@ function sameItem(stack: { item: string } | null | undefined, item: string): boo
   return !!stack && normalizeId(stack.item) === normalizeId(item);
 }
 
+function sameStack(stack: ItemStackData | null | undefined, candidate: ItemStackData): boolean {
+  if (!stack || normalizeId(stack.item) !== normalizeId(candidate.item)) return false;
+  const a = stack.meta ?? {};
+  const b = candidate.meta ?? {};
+  return (a.damage ?? 0) === (b.damage ?? 0)
+    && (a.customName ?? '') === (b.customName ?? '')
+    && JSON.stringify(a.enchants ?? {}) === JSON.stringify(b.enchants ?? {});
+}
+
 function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Context): boolean {
   if (typeof item === 'string') return normalizeId(stack.item) === normalizeId(item);
   if (item.kind === 'any_of') return item.ids.some((id) => normalizeId(id) === normalizeId(stack.item));
@@ -624,10 +633,10 @@ export async function equip(
   const beforeSelf = ctx.store.self?.value;
   const armorInvSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
   const already = dest === 'hand'
-    ? sameItem(beforeSelf?.mainHand, stack.item)
+    ? sameStack(beforeSelf?.mainHand, stack)
     : dest === 'offhand'
-      ? sameItem(beforeSelf?.offHand, stack.item)
-      : inv.some((s) => s.invSlot === armorInvSlot && sameItem(s, stack.item));
+      ? sameStack(beforeSelf?.offHand, stack)
+      : inv.some((s) => s.invSlot === armorInvSlot && sameStack(s, stack));
   if (already) return noOp(tool, hud, { equipped: stack.item, dest });
 
   if (dest === 'hand') {
@@ -652,9 +661,9 @@ export async function equip(
 
   const after = await waitInventory(ctx, (inv2) => {
     const self = ctx.store.self?.value;
-    if (dest === 'hand') return !!self && sameItem(self.mainHand, stack.item);
-    if (dest === 'offhand') return !!self && sameItem(self.offHand, stack.item);
-    return inv2.some((s) => s.invSlot === armorInvSlot && sameItem(s, stack.item));
+    if (dest === 'hand') return !!self && sameStack(self.mainHand, stack);
+    if (dest === 'offhand') return !!self && sameStack(self.offHand, stack);
+    return inv2.some((s) => s.invSlot === armorInvSlot && sameStack(s, stack));
   }, 1500);
   if (!after) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to ${dest}`);
   return ok(tool, hud, { equipped: stack.item, dest });
@@ -1115,6 +1124,7 @@ export async function smeltLoad(
   const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
   let loadedInput = args.input?.count ?? 0;
+  let observedInput: { item: string; count: number } | undefined;
   try {
     const state = windowState(ctx)!;
     const inputSlot = state.slots.find((s) => s.section === 'input')?.menuSlot;
@@ -1135,6 +1145,7 @@ export async function smeltLoad(
     const after = windowState(ctx)!;
     const inNow = after.slots.find((s) => s.menuSlot === inputSlot)?.stack;
     loadedInput = inNow?.count ?? loadedInput;
+    if (inNow) observedInput = { item: inNow.item, count: inNow.count };
     const fuelNow = after.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
     // Real furnace windows expose player inventory metadata; strict confirmation is only
     // possible when the window carries that authoritative player-side shape.
@@ -1158,8 +1169,9 @@ export async function smeltLoad(
   }
   const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
   let cookingTicks = furnace.ticks;
-  if (args.input) {
-    const rec = await ctx.kernel.recipes(args.input.item, { includeSmelting: true, byIngredient: true });
+  const recipeItem = observedInput?.item ?? args.input?.item;
+  if (recipeItem) {
+    const rec = await ctx.kernel.recipes(recipeItem, { includeSmelting: true, byIngredient: true });
     const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
     cookingTicks = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks ?? furnace.ticks;
   }

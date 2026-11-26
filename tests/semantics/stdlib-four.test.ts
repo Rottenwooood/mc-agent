@@ -986,7 +986,7 @@ describe('S15 L2 interaction and furnace regressions', () => {
     override async select(slot: number): Promise<ActionResult> {
       this.selected.push(slot);
       const stack = this.toolStore.inventory.value.find((s) => s.invSlot === slot);
-      if (stack) this.toolStore.self.value.mainHand = { item: stack.item, count: 1 };
+      if (stack) this.toolStore.self.value.mainHand = { item: stack.item, count: 1, ...(stack.meta ? { meta: stack.meta } : {}) };
       return actionOk('body.hand.select');
     }
     override async mine(pos: Vec3): Promise<ActionResult> {
@@ -1083,7 +1083,7 @@ describe('S15 L2 interaction and furnace regressions', () => {
     }
     override async select(slot: number): Promise<ActionResult> {
       const stack = this.walkStore.inventory.value.find((s) => s.invSlot === slot);
-      if (stack) this.walkStore.self.value.mainHand = { item: stack.item, count: 1 };
+      if (stack) this.walkStore.self.value.mainHand = { item: stack.item, count: 1, ...(stack.meta ? { meta: stack.meta } : {}) };
       return actionOk('body.hand.select');
     }
   }
@@ -1206,6 +1206,20 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect(kernel.selected).toEqual([0]);
   });
 
+  it('re-equips a fresh same-id tool when the held stack is damaged', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 1560, maxDamage: 1561 } },
+      { invSlot: 1, item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 0, maxDamage: 1561 } },
+    ]);
+    store.self.value.mainHand = { item: 'minecraft:iron_pickaxe', count: 1, meta: { damage: 1560, maxDamage: 1561 } };
+    const kernel = new ToolKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.equip', { item: 'minecraft:iron_pickaxe', bestForBlock: 'minecraft:stone' });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.selected).toEqual([1]);
+    expect(store.self.value.mainHand?.meta?.damage).toBe(0);
+  });
+
   class RecipeKernel extends FakeKernel {
     query: { item: string; opts?: { includeSmelting?: boolean; byIngredient?: boolean } } | undefined;
     override async recipes(item: string, opts?: { includeSmelting?: boolean; byIngredient?: boolean }): Promise<ActionResult> {
@@ -1234,6 +1248,27 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const result = await stdlib.invoke('act.work.smelt_load', { target: { kind: 'cell', pos: [0, 64, 0] }, input: { item: 'minecraft:raw_iron', count: 1 } });
     expect(kernel.query).toMatchObject({ item: 'minecraft:raw_iron', opts: { includeSmelting: true, byIngredient: true } });
     expect(result.data).toMatchObject({ expectedTicks: 37, recipeKind: 'blasting' });
+  });
+
+  it('uses the already-loaded input item when only fuel is supplied', async () => {
+    const store = new FakeStore([{ invSlot: 1, item: 'minecraft:coal', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:blast_furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:blast_furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: { item: 'minecraft:raw_iron', count: 2 } },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new RecipeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      fuel: { item: 'minecraft:coal', count: 1 },
+    });
+    expect(kernel.query?.item).toBe('minecraft:raw_iron');
+    expect(result.data).toMatchObject({ expectedTicks: 74, recipeKind: 'blasting' });
   });
 
   class BreakStore extends FakeStore {
