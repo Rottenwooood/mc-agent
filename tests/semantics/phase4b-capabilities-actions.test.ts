@@ -1112,22 +1112,33 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(blockedStepUp.reason).toBe('no_path');
       expect((blockedStepUp.evidence?.find((e) => e.claim === 'terrain_blocker')?.value as { pos?: Vec3 })?.pos).toEqual([0, 66, 0]);
 
+      // Enclose N/E/W so TerrainPlanner cannot bridge around [0, 65, 1], then run blockedDrop with allowBridge: true.
+      let blockSeq = 4;
+      for (const wp of [[-1, 64, 0], [-1, 65, 0], [0, 64, -1], [0, 65, -1], [1, 65, 0]] as Vec3[]) {
+        bs2.set(wp.join(','), { pos: wp, spec: { id: 'minecraft:stone' }, solid: true });
+        p2.frames.push({
+          kind: 'block_changed',
+          seq: ++blockSeq,
+          tick: 103,
+          dimension: 'minecraft:overworld',
+          pos: wp,
+          before: { id: 'minecraft:air' },
+          after: { id: 'minecraft:stone' },
+          actor: 'Agent',
+        });
+      }
+      await sleep(25);
       const blockedDrop = await std2.invoke('act.nav.goto', {
         target: { kind: 'cell', pos: [0, 63, 1] },
         range: 0,
         allowMine: false,
-        allowBridge: false,
+        allowBridge: true,
       });
       expect(blockedDrop.reason).toBe('no_path');
 
       // Flipping only [0, 65, 1] from stone -> air unblocks the dy=-1 drop to [0, 63, 1].
       walkedTo.length = 0;
-      body.motion.walk = async (pos) => {
-        walkedTo.push(pos);
-        return { accepted: true, code: 'ok' };
-      };
-      // First walk call in act.nav.goto is pure_walk; only fail pure_walk to [0,63,1] if terrain planner wasn't reached,
-      // then verify terrain planner steps to [0,63,1].
+      // First walk call in act.nav.goto is pure_walk; fail it so TerrainPlanner plans the dy=-1 step to [0,63,1].
       let walkCount = 0;
       body.motion.walk = async (pos) => {
         walkCount += 1;
@@ -1138,7 +1149,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       bs2.set('0,65,1', { pos: [0, 65, 1], spec: { id: 'minecraft:air' }, solid: false });
       p2.frames.push({
         kind: 'block_changed',
-        seq: 5,
+        seq: ++blockSeq,
         tick: 105,
         dimension: 'minecraft:overworld',
         pos: [0, 65, 1],
@@ -1458,7 +1469,12 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(l2Res.reasonDetail).toContain('> 300');
       expect(store.serverTick - baseTick).toBeGreaterThan(250);
 
-      // 5. Exhausted withParentBudget inside nested FlowEvaluator.run wraps ActionBudgetExceededError cleanly.
+      // 5. Exhausted withParentBudget inside nested FlowEvaluator.run wraps ActionBudgetExceededError cleanly and clears stale trace.
+      const priorOk = await flow.run({
+        name: 'lib.agent.prior_ok',
+        steps: [{ op: 'call', action: 'obs.look', args: {} }],
+      });
+      expect(priorOk.trace?.length).toBe(1);
       const exhausted = await runtime.l1.withParentBudget({ maxTicks: 5 }, async () => {
         port.frames.push({
           kind: 'self_tick',
@@ -1474,6 +1490,8 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       });
       expect(exhausted.controlStatus).toBe('interrupted');
       expect(exhausted.reason).toBe('budget_exceeded');
+      expect(exhausted.trace).toEqual([]);
+      expect(exhausted.failedPhase).toBeUndefined();
     } finally {
       await runtime.stop();
       port.frames.end();

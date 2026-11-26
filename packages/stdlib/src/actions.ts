@@ -923,7 +923,7 @@ export async function equip(
     if (windowState(ctx)?.carried !== null) {
       // Only return a displaced stack to the source slot when it belongs to general inventory
       // (0..35), or to offhand (40) when equipping back to armor. Otherwise park into 0..35.
-      if (stack.invSlot <= 35) {
+      if (stack.invSlot <= 35 || stack.invSlot === 40) {
         await click(ctx, stack.invSlot, 'left');
       }
       if (windowState(ctx)?.carried !== null) {

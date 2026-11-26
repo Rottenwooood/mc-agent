@@ -225,6 +225,7 @@ export class FlowEvaluator {
             return await this.runInternal(program, params, report);
           } catch (err) {
             if (err instanceof ActionBudgetExceededError) {
+              this.trace.length = 0;
               return this.finish(
                 name,
                 this.raw(name, 'unobservable', 'interrupted', undefined, 'budget_exceeded'),
