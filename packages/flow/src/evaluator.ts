@@ -49,6 +49,8 @@ export interface FlowEvaluatorOptions {
   hardLimit?: Partial<FlowBudget>;
   /** Shared state-diff engine; defaults to one owned by this evaluator. */
   diff?: StateDiffEngine;
+  /** Internal cleanup/onTrip authorization supplied by the assembly layer. */
+  internalScope?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 
@@ -76,6 +78,17 @@ function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap
   }
   if (record.kind === 'at_tick' && typeof record.serverTick !== 'number') {
     return { ...record, serverTick: evalExpr(record.serverTick as Expr, ctx) };
+  }
+  if (record.kind === 'session') {
+    const rearmScope = new Set(bound);
+    rearmScope.add('previous');
+    rearmScope.add('current');
+    return {
+      ...record,
+      when: bindLexical(record.when, ctx, bound),
+      rearm: bindLexical(record.rearm, ctx, rearmScope),
+      response: bindLexical(record.response, ctx, rearmScope),
+    };
   }
   if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by') {
     const inner = new Set(bound);
@@ -195,7 +208,7 @@ export class FlowEvaluator {
           }, maxWallMs);
           const unsubTicks = this.opts.store.eventBus.on('self_tick', (frame) => {
             if (frame.tick - startTick >= Math.max(1, budget.maxTicks)) {
-              void lease.preempt(3, 'budget_exceeded', 'flow tick budget').catch(() => {});
+              void lease.preempt(priority, 'budget_exceeded', 'flow tick budget').catch(() => {});
             }
           });
           try {
@@ -515,7 +528,8 @@ export class FlowEvaluator {
     this.budget.maxWallMs = 2000;
     const run = async (signal: AbortSignal): Promise<ExecOutcome> => {
       this.activeSignal = signal;
-      return this.execSteps(steps, vars, tool);
+      const execute = (): Promise<ExecOutcome> => this.execSteps(steps, vars, tool);
+      return this.opts.internalScope ? this.opts.internalScope(execute) : execute();
     };
     try {
       return this.activeLease

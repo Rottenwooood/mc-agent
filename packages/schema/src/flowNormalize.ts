@@ -1,7 +1,7 @@
 // The one Expr normalizer (spec §3.5). It only runs at Expr positions and rewrites
 // bare JSON/YAML objects to the explicit { object } form. Reserved-key mixing is rejected.
 
-import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardSpec, type QuerySpec, type Stmt, type WatchSpec } from './flow.js';
+import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardSpec, type QuerySpec, type SessionResponse, type Stmt, type WatchSpec } from './flow.js';
 
 const RESERVED = new Set(['var', 'op', 'query', 'array', 'object']);
 
@@ -84,18 +84,32 @@ function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
         return normalized;
       }) };
     case 'session': {
-      if (!isRecord(value.response) || typeof value.response.kind !== 'string') throw new ExprNormalizationError(path, 'session response must have a kind');
+      if (!isRecord(value.response)) throw new ExprNormalizationError(path, 'session response must be an object');
       const response = value.response as Record<string, unknown>;
-      const normalizedResponse = response.kind === 'reflex'
-        ? {
-            kind: 'reflex' as const,
-            flow: String(response.flow),
-            ...(response.params && typeof response.params === 'object'
-              ? { params: Object.fromEntries(Object.entries(response.params as Record<string, unknown>).map(([k, v]) => [k, normalizeExpr(v, `${path}.response.params.${k}`)])) }
-              : {}),
-            whenBusy: response.whenBusy === 'notify' ? 'notify' as const : 'preempt' as const,
-          }
-        : { kind: response.kind === 'preempt' ? 'preempt' as const : 'notify' as const };
+      let normalizedResponse: SessionResponse;
+      if (response.kind === 'notify' || response.kind === 'preempt') {
+        normalizedResponse = { kind: response.kind === 'preempt' ? 'preempt' : 'notify' };
+      } else if (response.kind === 'reflex') {
+        if (typeof response.flow !== 'string' || response.flow.trim() === '') {
+          throw new ExprNormalizationError(path, 'session reflex response requires a non-empty flow');
+        }
+        if (response.whenBusy !== 'notify' && response.whenBusy !== 'preempt') {
+          throw new ExprNormalizationError(path, 'session reflex response requires whenBusy notify|preempt');
+        }
+        if (response.params !== undefined && !isRecord(response.params)) {
+          throw new ExprNormalizationError(path, 'session reflex params must be an object');
+        }
+        normalizedResponse = {
+          kind: 'reflex' as const,
+          flow: response.flow,
+          ...(response.params
+            ? { params: Object.fromEntries(Object.entries(response.params as Record<string, unknown>).map(([k, v]) => [k, normalizeExpr(v, `${path}.response.params.${k}`)])) }
+            : {}),
+          whenBusy: response.whenBusy === 'notify' ? 'notify' : 'preempt',
+        };
+      } else {
+        throw new ExprNormalizationError(path, `unknown session response kind ${String(response.kind)}`);
+      }
       return {
         kind: 'session',
         when: normalizeExpr(value.when, `${path}.when`),

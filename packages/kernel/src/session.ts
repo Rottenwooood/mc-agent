@@ -39,6 +39,7 @@ interface Trigger {
 export class SessionRuleEngine {
   private readonly records = new Map<string, SessionRecord>();
   private unsubscribe?: () => void;
+  private evaluateQueue: Promise<void> = Promise.resolve();
   private started = false;
   private stopped = false;
 
@@ -60,7 +61,7 @@ export class SessionRuleEngine {
     if (this.started || this.stopped) return;
     this.started = true;
     this.unsubscribe = this.rules.onBatch((batch) => {
-      void this.evaluate(batch).catch(() => {});
+      this.enqueue(batch);
     });
     this.evaluateNow();
   }
@@ -139,7 +140,18 @@ export class SessionRuleEngine {
   evaluateNow(): void {
     const sample = this.rules.sample;
     if (!sample || this.stopped) return;
-    void this.evaluate({ current: sample, selfAdvanced: true, tick: sample.serverTick }).catch(() => {});
+    this.enqueue({ current: sample, selfAdvanced: true, tick: sample.serverTick });
+  }
+
+  /** Wait for the current rule queue, including the initial dangerous-frame response. */
+  async flush(): Promise<void> {
+    await this.evaluateQueue.catch(() => {});
+  }
+
+  private enqueue(batch: RuleBatch): void {
+    this.evaluateQueue = this.evaluateQueue
+      .then(() => this.evaluate(batch))
+      .catch(() => {});
   }
 
   list(): SessionRuleDescription[] {
@@ -152,8 +164,20 @@ export class SessionRuleEngine {
 
   private validate(id: string, spec: SessionWatchSpec): void {
     if (!spec || spec.kind !== 'session') throw new Error(`rule ${id} is not a session rule`);
-    if (spec.response.kind === 'reflex' && this.validateReflex && !this.validateReflex(spec.response.flow)) {
-      throw new Error(`reflex flow is not active or bounded: ${spec.response.flow}`);
+    const response = spec.response;
+    if (!response || (response.kind !== 'notify' && response.kind !== 'preempt' && response.kind !== 'reflex')) {
+      throw new Error(`session rule ${id} has an invalid response`);
+    }
+    if (response.kind === 'reflex') {
+      if (typeof response.flow !== 'string' || response.flow.trim() === '') {
+        throw new Error(`session rule ${id} reflex has no flow`);
+      }
+      if (response.whenBusy !== 'notify' && response.whenBusy !== 'preempt') {
+        throw new Error(`session rule ${id} reflex has invalid whenBusy`);
+      }
+      if (this.validateReflex && !this.validateReflex(response.flow)) {
+        throw new Error(`reflex flow is not active or bounded: ${response.flow}`);
+      }
     }
   }
 
@@ -232,9 +256,22 @@ export class SessionRuleEngine {
       budget: {} as FlowBudget,
     };
     const outcome: ReflexOutcome = await this.reflex.run(request, reflexTrigger.record.id, batch.tick);
-    if (outcome === 'busy' && reflexTrigger.response.whenBusy === 'preempt') {
-      this.reflex.bumpIntervention();
-      await this.lease.preempt(1, 'guard_tripped', reflexTrigger.record.id).catch(() => {});
+    if (outcome === 'busy') {
+      // The idle check raced a normal P3 owner: no P0 was taken and no reflex alert
+      // was emitted, so the selected rule still needs its own delivery record.
+      this.notify(reflexTrigger, batch.tick, true);
+      if (reflexTrigger.response.whenBusy === 'preempt') {
+        this.reflex.bumpIntervention();
+        await this.lease.preempt(1, 'guard_tripped', reflexTrigger.record.id).catch(() => {});
+      }
+    } else if (outcome === 'unavailable') {
+      this.alerts.push({
+        watchId: reflexTrigger.record.id,
+        tick: batch.tick,
+        policy: 'notify',
+        reason: 'reflex_unavailable',
+        data: { ruleId: reflexTrigger.record.id },
+      });
     }
   }
 

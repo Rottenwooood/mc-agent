@@ -13,7 +13,7 @@ import type {
 } from '@mc-agent/schema';
 import { paramSchemaToJsonSchema } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
-import { DEFAULT_SURVIVAL_RULES, KernelRuntime } from '@mc-agent/kernel';
+import { DEFAULT_SURVIVAL_RULES, KernelRuntime, LeaseBusyError, LeaseStepAbortedError } from '@mc-agent/kernel';
 import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS } from '@mc-agent/flow';
 import { ActionLibrary, SkillLibrary } from '@mc-agent/knowledge';
 import { ToolRegistry, type ToolDef } from '@mc-agent/interfaces-mcp';
@@ -98,7 +98,6 @@ export class ResidentRuntime {
       body: bodyPort,
       selfName: config.username,
       projector: this.projector,
-      ...(config.projection ? { projection: config.projection } : {}),
       ...(config.reflexHardLimit ? { reflexHardLimit: config.reflexHardLimit } : {}),
     });
     this.invoker = new KernelActionInvoker(this.kernel.l1, this.worldStore);
@@ -108,6 +107,7 @@ export class ResidentRuntime {
       guards: this.kernel.guards,
       lease: this.kernel.lease,
       hud: this.projector.buildHud(),
+      internalScope: (fn) => this.kernel.l1.runInternal(fn),
       ...(config.flowHardLimit ? { hardLimit: config.flowHardLimit } : {}),
     });
     this.library = ActionLibrary.load(config.actionsPath);
@@ -127,7 +127,14 @@ export class ResidentRuntime {
           hud: this.hud(),
         };
       }
-      return this.kernel.l1.runInternal(() => this.flow.run(active.program, request.params, 'detail', request.budget, this.hud(), 0));
+      return this.kernel.l1.runInternal(() => this.flow.run(
+        active.program,
+        request.params,
+        'detail',
+        request.budget,
+        this.projector.buildHud([], this.kernel.reflex.intervention),
+        0,
+      ));
     };
     this.kernel.configureReflex(reflexExecutor, (flow) => !!this.library.active(flow) && !!this.flow.get(flow));
     this.kernel.installSurvivalRules(config.survivalRules ?? DEFAULT_SURVIVAL_RULES);
@@ -146,7 +153,7 @@ export class ResidentRuntime {
     }
     await this.worldStore.bootstrap().catch((e: unknown) => console.error('[resident] bootstrap failed:', String((e as Error)?.message ?? e)));
     this.eventBus.start();
-    this.kernel.start();
+    await this.kernel.start();
   }
 
   async stop(): Promise<void> {
@@ -193,12 +200,43 @@ export class ResidentRuntime {
       this.kernel.l1.noteDelivery();
       return { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: `unknown tool ${name}`, hud: this.hud() };
     }
+    if (this.kernel.reflex.current.active && isBodyTool(name)) {
+      this.kernel.l1.noteDelivery();
+      return {
+        tool: name,
+        effectStatus: 'unobservable',
+        controlStatus: 'blocked',
+        reason: 'precondition_failed',
+        reasonDetail: 'body busy: reflex in progress',
+        hud: this.hud(),
+      };
+    }
     try {
       const result = await this.kernel.l1.runExternal(async () => await tool.handler(args));
       this.kernel.l1.noteDelivery();
       return result;
     } catch (e) {
       this.kernel.l1.noteDelivery();
+      if (e instanceof LeaseBusyError) {
+        return {
+          tool: name,
+          effectStatus: 'unobservable',
+          controlStatus: 'blocked',
+          reason: 'precondition_failed',
+          reasonDetail: e.message,
+          hud: this.hud(),
+        };
+      }
+      if (e instanceof LeaseStepAbortedError) {
+        return {
+          tool: name,
+          effectStatus: 'unobservable',
+          controlStatus: e.reason === 'cancelled' ? 'cancelled' : 'interrupted',
+          reason: e.reason,
+          reasonDetail: e.detail ?? 'action aborted before dispatch',
+          hud: this.hud(),
+        };
+      }
       return {
         tool: name,
         effectStatus: 'unobservable',
@@ -569,6 +607,13 @@ export class ResidentRuntime {
   private fail(tool: string, detail: string): Record<string, unknown> {
     return { tool, effectStatus: 'fail', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud: this.hud() };
   }
+}
+
+function isBodyTool(name: string): boolean {
+  return name === 'flow.run'
+    || name === 'flow.test'
+    || name.startsWith('lib.')
+    || name.startsWith('act.');
 }
 
 export function createRuntimeFromEnv(): ResidentRuntime {

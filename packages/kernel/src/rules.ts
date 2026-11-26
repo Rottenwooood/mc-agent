@@ -65,6 +65,8 @@ export class RuleRuntime {
         this.current = undefined;
         this.lastEpoch = -1;
         this.lastDimension = undefined;
+        this.prime();
+        if (this.current) this.emit(true);
         return;
       }
       // A silent stream cannot deliver a self_tick for the unknown-tick grace. The

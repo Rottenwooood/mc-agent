@@ -1,6 +1,6 @@
 // @mc-agent/kernel — L1 execution kernel (spec §6).
 
-export { BodyLease, LeaseBusyError } from './lease.js';
+export { BodyLease, LeaseBusyError, LeaseStepAbortedError } from './lease.js';
 export type { LeaseInfo, LeasePriority, PreemptRecord } from './lease.js';
 export { GuardEngine, DEFAULT_GUARD_CONFIG } from './guards.js';
 export type { GuardConfig, GuardScope, GuardTrip } from './guards.js';

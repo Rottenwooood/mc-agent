@@ -90,9 +90,9 @@ export class IdleReflex {
       }
       const rules = this.hardLimit;
       const budget: FlowBudget = {
-        maxSteps: Math.min(rules.maxSteps ?? DEFAULT_REFLEX_LIMIT.maxSteps, DEFAULT_REFLEX_LIMIT.maxSteps),
-        maxTicks: Math.min(rules.maxTicks ?? DEFAULT_REFLEX_LIMIT.maxTicks, DEFAULT_REFLEX_LIMIT.maxTicks),
-        maxWallMs: Math.min(rules.maxWallMs ?? DEFAULT_REFLEX_LIMIT.maxWallMs, DEFAULT_REFLEX_LIMIT.maxWallMs),
+        maxSteps: rules.maxSteps ?? DEFAULT_REFLEX_LIMIT.maxSteps,
+        maxTicks: rules.maxTicks ?? DEFAULT_REFLEX_LIMIT.maxTicks,
+        maxWallMs: rules.maxWallMs ?? DEFAULT_REFLEX_LIMIT.maxWallMs,
       };
       this.state = {
         epoch: this.state.epoch + 1,
@@ -111,6 +111,9 @@ export class IdleReflex {
       this.onTrigger?.(this.state, ruleId);
       try {
         const result: ActionResult = await executor({ ...request, budget }, signal);
+        // L1/Flow subcalls may have drained the mailbox into their result HUD. Put
+        // those alerts back so the next external response is the single consumer.
+        for (const alert of result.hud?.alerts ?? []) this.alerts.push(alert);
         return result.controlStatus === 'cancelled' ? 'cancelled' as const : 'reflex' as const;
       } finally {
         this.bumpIntervention();

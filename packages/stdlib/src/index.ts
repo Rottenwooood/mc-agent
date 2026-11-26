@@ -3,7 +3,7 @@
 import type { ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
 import { deltaHasChange } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
-import type { BodyLease } from '@mc-agent/kernel';
+import { LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
 import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
 import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog } from './actions.js';
@@ -70,6 +70,7 @@ export class StdlibActions {
         hud: await this.fallbackHud(),
       };
     }
+    const mode = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
     const run = async (signal: AbortSignal): Promise<CompoundActionResult> => {
       const hud = await this.hud();
       const checkpoint = this.checkpoint();
@@ -89,11 +90,46 @@ export class StdlibActions {
         },
       });
       runner = new GlassBoxRunner(wrapped, this.store, signal, hud, this.selfName, this.diff);
-      const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
-      return executeL2(name, report, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
+      return executeL2(name, mode, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
-    if (this.lease) return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
+    if (this.lease) {
+      try {
+        return await this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
+      } catch (e) {
+        return this.leaseFailure(name, e, mode);
+      }
+    }
     return run(opts.signal ?? new AbortController().signal);
+  }
+
+  private async leaseFailure(
+    name: string,
+    error: unknown,
+    mode: 'detail' | 'compact',
+  ): Promise<CompoundActionResult> {
+    if (error instanceof LeaseBusyError) {
+      return {
+        tool: name,
+        effectStatus: 'unobservable',
+        controlStatus: 'blocked',
+        reason: 'precondition_failed',
+        reasonDetail: error.message,
+        reportMode: mode,
+        hud: await this.fallbackHud(),
+      };
+    }
+    if (error instanceof LeaseStepAbortedError) {
+      return {
+        tool: name,
+        effectStatus: 'unobservable',
+        controlStatus: error.reason === 'cancelled' ? 'cancelled' : 'interrupted',
+        reason: error.reason,
+        reasonDetail: error.detail ?? 'action aborted before dispatch',
+        reportMode: mode,
+        hud: await this.fallbackHud(),
+      };
+    }
+    throw error;
   }
 
   private checkpoint(): StateCheckpoint | undefined {

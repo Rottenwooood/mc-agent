@@ -78,12 +78,13 @@ export class KernelRuntime {
     this.sessionRules.install(configs);
   }
 
-  start(): void {
+  async start(): Promise<void> {
     this.guards.start();
     this.watchers.start();
     this.sessionRules.start();
     this.reflex.start();
     this.rules.start();
+    await this.sessionRules.flush();
   }
 
   async stop(): Promise<void> {

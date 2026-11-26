@@ -424,6 +424,29 @@ describe('S14 review regressions', () => {
     expect(cleanupRan).toBe(false);
     expect(body.stopCalls).toBeGreaterThan(0);
   });
+  it('keeps budget_exceeded when the physical stop is rejected', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    body.stopError = new Error('connection lost');
+    const lease = new BodyLease(body);
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async (_name, _args, opts) => {
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) { resolve(); return; }
+            opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud };
+        },
+      },
+      hud, lease, budget: { maxWallMs: 10 },
+    });
+    const result = await flow.run({ steps: [{ op: 'call', action: 'x' }] });
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('budget_exceeded');
+  });
   it('gives guard onTrip a fresh non-aborted cleanup signal', async () => {
     const store = new FakeStore([]);
     const body = new FakeBodyPort();
@@ -478,6 +501,18 @@ describe('S14 review regressions', () => {
     });
     await flow.run({ steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], finally: [{ op: 'call', action: 'cleanup' }] }] });
     expect(calls).toEqual(['x', 'cleanup']);
+  });
+  it('wraps finally cleanup in the assembly internal authorization scope', async () => {
+    const store = new FakeStore([]);
+    let scopes = 0;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: ['x', 'cleanup'], has: () => true, invoke: async (name) => actionOk(name) },
+      hud,
+      internalScope: async (fn) => { scopes += 1; return fn(); },
+    });
+    await flow.run({ steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], finally: [{ op: 'call', action: 'cleanup' }] }] });
+    expect(scopes).toBe(1);
   });
 });
 
@@ -2224,4 +2259,48 @@ describe('S15 batch4 strip completion boundary', () => {
     expect(childResult.reason).toBe('guard_tripped');
     expect(childResult.reasonDetail).toBe('original detail');
   });
+
+  it('uses the flow priority when the tick budget preempts a P0 reflex', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    let aborted = false;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async (_name, _args, opts) => new Promise((resolve) => {
+          entered();
+          let settled = false;
+          const finish = (interrupted: boolean): void => {
+            if (settled) return;
+            settled = true;
+            aborted = interrupted;
+            resolve({
+              tool: 'x',
+              effectStatus: interrupted ? 'unobservable' : 'pass',
+              controlStatus: interrupted ? 'interrupted' : 'completed',
+              ...(interrupted ? { reason: 'budget_exceeded' as const } : {}),
+              hud,
+            });
+          };
+          opts?.signal?.addEventListener('abort', () => finish(true), { once: true });
+          // A P3 preempt is rejected by the lease; this fallback turns that bug into a
+          // completed result instead of hanging the test.
+          setTimeout(() => finish(false), 300);
+        }),
+      },
+      hud, lease,
+    });
+    const running = flow.run({ steps: [{ op: 'call', action: 'x' }] }, {}, 'detail', { maxTicks: 1 }, hud, 0);
+    await started;
+    store.emitTick(101);
+    const result = await running;
+    expect(result.reason).toBe('budget_exceeded');
+    expect(result.controlStatus).toBe('interrupted');
+    expect(aborted).toBe(true);
+  });
+
 });

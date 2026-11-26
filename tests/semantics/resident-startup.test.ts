@@ -1,6 +1,6 @@
 import { rmSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import type { BodyPort, BodyState, MaybeFact, WorldPort, WorldSnapshot } from '@mc-agent/schema';
+import type { ActionResult, BodyPort, BodyState, MaybeFact, WorldPort, WorldSnapshot } from '@mc-agent/schema';
 import { ResidentRuntime } from '../../apps/agent/src/runtime.js';
 import { emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
@@ -98,8 +98,9 @@ describe('ResidentRuntime Phase 4A safety startup', () => {
     });
     try {
       await runtime.start();
-      await sleep(100);
-      expect(runtime.hud().observationVersion.intervention).toBeGreaterThan(0);
+      const startupHud = runtime.hud();
+      expect(startupHud.observationVersion.intervention).toBeGreaterThan(0);
+      expect(startupHud.alerts.some((a) => a.watchId === 'sys.low_hp')).toBe(true);
       const first = await runtime.call('body.motion.steer', { controls: { forward: true }, ticks: 2 });
       expect(first).toMatchObject({ reason: 'stale_intent' });
       expect(bodyPort.calls).not.toContain('steer');
@@ -107,6 +108,64 @@ describe('ResidentRuntime Phase 4A safety startup', () => {
       expect(second).not.toMatchObject({ reason: 'stale_intent' });
       expect(bodyPort.calls).toContain('steer');
     } finally {
+      await runtime.stop();
+    }
+  });
+});
+describe('ResidentRuntime Phase 4A reflex admission', () => {
+  it('returns busy immediately for external body tools while P0 is active', async () => {
+    const self = selfState({ hp: 4 });
+    const worldPort = {
+      async health() { return { ok: true, serverTick: 100, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 }; },
+      async tags() { return fact({ blocks: {}, entities: {}, items: {} }); },
+      async snapshot() {
+        return fact(emptySnapshot({
+          serverTick: 100,
+          self,
+          inventory: [],
+          window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+          entities: [],
+        }));
+      },
+      async events() { return { cursor: { epoch: 1, seq: 0 }, hasMore: false, events: [] }; },
+      async *stream(_cursor?: unknown, signal?: AbortSignal) {
+        if (!signal?.aborted) await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+      },
+      async raycast() { return fact({ block: undefined }); },
+      async recipes() { return fact({ recipes: [], fuelTicks: {} }); },
+    } as unknown as WorldPort;
+    const bodyPort = new FakeBodyPort();
+    const actionsPath = `/tmp/opencode/resident-admission-actions-${process.pid}.json`;
+    const skillsPath = `/tmp/opencode/resident-admission-skills-${process.pid}.json`;
+    rmSync(actionsPath, { force: true });
+    rmSync(skillsPath, { force: true });
+    const runtime = new ResidentRuntime(worldPort, bodyPort, {
+      username: 'AdmissionBot', actionsPath, skillsPath, freshnessMs: 5000,
+    });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    runtime.kernel.configureReflex(async (_request, signal) => {
+      entered();
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', resolve, { once: true });
+        void released.then(resolve);
+      });
+      return { tool: 'reflex', effectStatus: 'pass', controlStatus: 'completed', hud: {} as never } as ActionResult;
+    }, () => true);
+    const startup = runtime.start();
+    try {
+      await started;
+      const flow = await runtime.call('flow.run', { flow: 'lib.std.reflex_survival' }) as { reason?: string; controlStatus?: string };
+      expect(flow.controlStatus).toBe('blocked');
+      expect(flow.reason).toBe('precondition_failed');
+      const act = await runtime.call('act.nav.goto', { target: { x: 1, y: 64, z: 1 } }) as { reason?: string; controlStatus?: string };
+      expect(act.controlStatus).toBe('blocked');
+      expect(act.reason).toBe('precondition_failed');
+    } finally {
+      release();
+      await startup.catch(() => {});
       await runtime.stop();
     }
   });

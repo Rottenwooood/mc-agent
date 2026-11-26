@@ -87,6 +87,8 @@ describe('Phase 4A safety rules', () => {
     await sleep(60);
     expect(aborted).toBe(true);
     expect(calls).toBe(0);
+    const busyHud = (await runtime.l1.look()).hud;
+    expect(busyHud.alerts.some((a) => a.watchId === 'test.low_hp' && a.policy === 'preempt')).toBe(true);
     world.port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
     await sleep(40);
     expect(calls).toBe(0);
@@ -432,6 +434,58 @@ describe('Phase 4A session state edges', () => {
     world.store.stop();
   });
 });
+describe('Phase 4A rule sample boundaries', () => {
+  it('does not carry previous across a dimension boundary', async () => {
+    const world = await worldWithSelf(selfState({ hp: 4 }));
+    const body = new FakeBodyPort();
+    const runtime = new KernelRuntime({ store: world.store, body });
+    let calls = 0;
+    runtime.configureReflex(async () => { calls += 1; return pass(); }, () => true);
+    runtime.sessionRules.install([lowHpRule()]);
+    runtime.start();
+    await sleep();
+    expect(calls).toBe(1);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ hp: 3 }) });
+    await sleep();
+    expect(calls).toBe(2);
+    world.port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:the_nether', self: selfState({ hp: 2 }) });
+    await sleep();
+    expect(calls).toBe(2);
+    world.port.frames.push({ kind: 'self_tick', tick: 103, dimension: 'minecraft:the_nether', self: selfState({ hp: 1 }) });
+    await sleep();
+    expect(calls).toBe(3);
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
+  it('keeps session latch state instance-local', async () => {
+    const a = await worldWithSelf(selfState({ hp: 4 }));
+    const b = await worldWithSelf(selfState({ hp: 4 }));
+    const runtimeA = new KernelRuntime({ store: a.store, body: new FakeBodyPort() });
+    const runtimeB = new KernelRuntime({ store: b.store, body: new FakeBodyPort() });
+    let callsA = 0;
+    let callsB = 0;
+    runtimeA.configureReflex(async () => { callsA += 1; return pass(); }, () => true);
+    runtimeB.configureReflex(async () => { callsB += 1; return pass(); }, () => true);
+    runtimeA.sessionRules.install([lowHpRule()]);
+    runtimeB.sessionRules.install([lowHpRule()]);
+    runtimeA.start();
+    runtimeB.start();
+    await sleep();
+    expect(callsA).toBe(1);
+    expect(callsB).toBe(1);
+    expect(runtimeA.sessionRules.list()[0]?.latched).toBe(true);
+    expect(runtimeB.sessionRules.list()[0]?.latched).toBe(true);
+    runtimeA.stop();
+    runtimeB.stop();
+    a.bus.stop();
+    b.bus.stop();
+    a.store.stop();
+    b.store.stop();
+  });
+});
+
 describe('Phase 4A stale-reflex stop', () => {
   it('stops an in-flight P0 reflex when observation goes stale', async () => {
     const world = await worldWithSelf(selfState({ hp: 4 }), 80);
@@ -452,6 +506,32 @@ describe('Phase 4A stale-reflex stop', () => {
     expect(runtime.reflex.current.active).toBe(false);
     expect(body.stopCalls).toBeGreaterThan(0);
     runtime.stop();
+    world.store.stop();
+  });
+});
+describe('Phase 4A stale recovery', () => {
+  it('re-primes the fresh sample on recovery before the next self tick', async () => {
+    const world = await worldWithSelf(selfState({ hp: 20 }), 80);
+    const body = new FakeBodyPort();
+    const runtime = new KernelRuntime({ store: world.store, body });
+    let calls = 0;
+    runtime.configureReflex(async () => { calls += 1; return pass(); }, () => true);
+    runtime.sessionRules.install([lowHpRule()]);
+    runtime.start();
+    await sleep(180);
+    expect(calls).toBe(0);
+    world.port.snapshotHandler = () => fact(emptySnapshot({
+      serverTick: 200,
+      self: selfState({ hp: 4 }),
+      inventory: [],
+      window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+      entities: [],
+    }));
+    world.port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 50, reason: 'subscribed' });
+    await sleep(120);
+    expect(calls).toBe(1);
+    runtime.stop();
+    world.bus.stop();
     world.store.stop();
   });
 });

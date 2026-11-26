@@ -187,12 +187,46 @@ export class StaticValidator {
 
 
   private watchSpec(value: unknown, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
-    const spec = value as { kind?: string; predicate?: Expr; afterTicks?: Expr; serverTick?: Expr; branches?: unknown[] };
+    const spec = value as {
+      kind?: string;
+      predicate?: Expr;
+      afterTicks?: Expr;
+      serverTick?: Expr;
+      branches?: unknown[];
+      when?: Expr;
+      rearm?: Expr;
+      response?: { kind?: string; flow?: unknown; params?: Record<string, Expr> };
+    };
     if (!spec || typeof spec !== 'object') return;
     if (spec.kind === 'predicate' && spec.predicate) this.expr(spec.predicate, scope, `${path}.predicate`, issues);
     if (spec.kind === 'timer' && spec.afterTicks !== undefined && typeof spec.afterTicks !== 'number') this.expr(spec.afterTicks, scope, `${path}.afterTicks`, issues);
     if (spec.kind === 'at_tick' && spec.serverTick !== undefined && typeof spec.serverTick !== 'number') this.expr(spec.serverTick, scope, `${path}.serverTick`, issues);
     if (spec.kind === 'any_of' && Array.isArray(spec.branches)) spec.branches.forEach((branch, i) => this.watchSpec(branch, scope, `${path}.branches[${i}]`, issues));
+    if (spec.kind === 'session') {
+      if (spec.when !== undefined) this.expr(spec.when, scope, `${path}.when`, issues);
+      else issues.push({ path, message: 'session rule requires when' });
+      if (spec.rearm !== undefined) {
+        this.expr(spec.rearm, new Set([...scope, 'previous', 'current']), `${path}.rearm`, issues);
+      } else {
+        issues.push({ path, message: 'session rule requires rearm' });
+      }
+      const response = spec.response;
+      if (!response || (response.kind !== 'notify' && response.kind !== 'preempt' && response.kind !== 'reflex')) {
+        issues.push({ path, message: 'session response kind must be notify|preempt|reflex' });
+        return;
+      }
+      if (response.kind === 'reflex') {
+        if (typeof response.flow !== 'string' || response.flow.length === 0) {
+          issues.push({ path, message: 'session reflex requires flow' });
+        } else if (!this.actions.has(response.flow) && !this.resolveFlow?.(response.flow)) {
+          issues.push({ path, message: `unknown reflex flow ${response.flow}` });
+        }
+        const paramScope = new Set([...scope, 'previous', 'current']);
+        for (const [key, expr] of Object.entries(response.params ?? {})) {
+          this.expr(expr, paramScope, `${path}.response.params.${key}`, issues);
+        }
+      }
+    }
   }
 
   private expr(expr: Expr, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
