@@ -83,6 +83,8 @@ export class L1Kernel {
     this.lastReturnTicket = deps.reflex.ticket();
   }
 
+  get selfName(): string | undefined { return this.cfg.selfName; }
+
   get bodyLease(): BodyLease {
     return this.deps.lease;
   }

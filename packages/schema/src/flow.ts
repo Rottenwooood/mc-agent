@@ -70,6 +70,16 @@ export type Stmt =
   | { op: 'guard'; invariants: GuardSpec[]; extraInvariants?: Expr; body: Stmt[]; onTrip?: Stmt[] }
   | { op: 'try'; body: Stmt[]; catch?: Stmt[]; finally?: Stmt[] };
 
+
+/** Action arguments that carry delayed expressions into a watch/step monitor. */
+export const DELAYED_ACTION_ARGS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  'watch.await': new Set(['until']),
+  'watch.add': new Set(['spec']),
+  'body.motion.steer': new Set(['until']),
+  'body.motion.track': new Set(['until']),
+  'body.hand.hold': new Set(['until']),
+});
+
 export interface FlowBudget {
   /** Default 1000: one per statement entered. */
   maxSteps?: number;

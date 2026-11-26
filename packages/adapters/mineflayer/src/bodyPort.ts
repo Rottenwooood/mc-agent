@@ -48,13 +48,39 @@ const no = (code: NonNullable<Receipt['code']>, detail?: string): Receipt => ({ 
 const cancelled = (): Receipt => ({ accepted: true, code: 'cancelled' });
 
 
-function windowGuard(bot: any, opts?: WindowOpOpts): Receipt | null {
+function nativeWindow(bot: any): any {
+  // Window 0 is represented by bot.inventory with currentWindow === null.
+  return bot.currentWindow ?? bot.inventory;
+}
+
+function windowGuard(bot: any, opts?: WindowOpOpts, boundWindowId?: number): Receipt | null {
   if (opts?.signal?.aborted) return cancelled();
-  const expected = opts?.expectedWindowId;
-  if (expected !== undefined && bot.currentWindow?.id !== expected) {
-    return no('invalid_window', `window ${bot.currentWindow?.id ?? 'closed'} is not ${expected}`);
+  const expected = opts?.expectedWindowId ?? boundWindowId;
+  const current = nativeWindow(bot);
+  if (expected !== undefined && current?.id !== expected) {
+    return no('invalid_window', `window ${current?.id ?? 'closed'} is not ${expected}`);
   }
   return null;
+}
+
+async function sendWithWindowGuard<T>(bot: any, opts: WindowOpOpts | undefined, boundWindowId: number | undefined, send: () => Promise<T>): Promise<T> {
+  const originalWrite = bot._client.write.bind(bot._client);
+  bot._client.write = (name: string, data: any): void => {
+    if (name === 'window_click') {
+      const current = nativeWindow(bot);
+      const expected = opts?.expectedWindowId ?? boundWindowId;
+      if (opts?.signal?.aborted) throw new Error('window click cancelled');
+      if (expected !== undefined && (current?.id !== expected || data?.windowId !== expected)) {
+        throw new Error(`window ${current?.id ?? 'closed'} changed before packet (expected ${expected})`);
+      }
+    }
+    originalWrite(name, data);
+  };
+  try {
+    return await send();
+  } finally {
+    bot._client.write = originalWrite;
+  }
 }
 
 export class MineflayerBodyAdapter implements BodyPort {
@@ -314,14 +340,13 @@ export class MineflayerBodyAdapter implements BodyPort {
   readonly window: BodyPort['window'] = {
     click: async (menuSlot, mode: ClickMode, hotbar, opts) => {
       const bot = this.b();
-      const guard = windowGuard(bot, opts);
+      const boundWindowId = opts?.expectedWindowId ?? nativeWindow(bot)?.id;
+      const guard = windowGuard(bot, opts, boundWindowId);
       if (guard) return guard;
       const m = MODE[mode]!;
       try {
         const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
-        const before = windowGuard(bot, opts);
-        if (before) return before;
-        await bot.clickWindow(menuSlot, button, m.mode);
+        await sendWithWindowGuard(bot, opts, boundWindowId, () => bot.clickWindow(menuSlot, button, m.mode));
         await sleep(50);
         return ok();
       } catch (e) {

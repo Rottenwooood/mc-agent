@@ -43,6 +43,7 @@ export class StdlibActions {
     private readonly kernel: StdlibKernel,
     private readonly store: WorldStore,
     private readonly lease?: BodyLease,
+    private readonly selfName?: string,
   ) {
     this.diff = new StateDiffEngine(store);
   }
@@ -86,7 +87,7 @@ export class StdlibActions {
           };
         },
       });
-      runner = new GlassBoxRunner(wrapped, this.store, signal, hud);
+      runner = new GlassBoxRunner(wrapped, this.store, signal, hud, this.selfName);
       const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
       return executeL2(name, report, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };

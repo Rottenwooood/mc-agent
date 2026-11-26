@@ -1,7 +1,7 @@
 // The one Expr normalizer (spec §3.5). It only runs at Expr positions and rewrites
 // bare JSON/YAML objects to the explicit { object } form. Reserved-key mixing is rejected.
 
-import type { Expr, FlowProgram, GuardSpec, QuerySpec, Stmt } from './flow.js';
+import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardSpec, type QuerySpec, type Stmt, type WatchSpec } from './flow.js';
 
 const RESERVED = new Set(['var', 'op', 'query', 'array', 'object']);
 
@@ -66,6 +66,24 @@ export function normalizeFlowProgram(program: FlowProgram): FlowProgram {
   };
 }
 
+
+function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
+  if (!isRecord(value) || typeof value.kind !== 'string') throw new ExprNormalizationError(path, 'watch spec must have a kind');
+  switch (value.kind) {
+    case 'predicate':
+      return { kind: 'predicate', predicate: normalizeExpr(value.predicate, `${path}.predicate`) };
+    case 'timer':
+      return { kind: 'timer', afterTicks: Number(value.afterTicks) };
+    case 'at_tick':
+      return { kind: 'at_tick', serverTick: Number(value.serverTick) };
+    case 'any_of':
+      if (!Array.isArray(value.branches)) throw new ExprNormalizationError(path, 'any_of branches must be an array');
+      return { kind: 'any_of', branches: value.branches.map((branch, i) => normalizeWatchSpec(branch, `${path}.branches[${i}]`)) };
+    default:
+      throw new ExprNormalizationError(path, `unknown watch kind ${value.kind}`);
+  }
+}
+
 function normalizeStmt(stmt: Stmt, path: string): Stmt {
   if (!isRecord(stmt)) throw new ExprNormalizationError(path, 'statement must be an object');
   switch (stmt.op) {
@@ -73,7 +91,11 @@ function normalizeStmt(stmt: Stmt, path: string): Stmt {
       return { ...stmt, value: normalizeExpr(stmt.value, `${path}.value`) };
     case 'call': {
       const args: Record<string, Expr> = {};
-      for (const [key, value] of Object.entries(stmt.args ?? {})) args[key] = normalizeExpr(value, `${path}.args.${key}`);
+      for (const [key, value] of Object.entries(stmt.args ?? {})) {
+        args[key] = DELAYED_ACTION_ARGS[stmt.action]?.has(key)
+          ? (key === 'spec' && stmt.action === 'watch.add' ? normalizeWatchSpec(value, `${path}.args.${key}`) as unknown as Expr : normalizeExpr(value, `${path}.args.${key}`))
+          : normalizeExpr(value, `${path}.args.${key}`);
+      }
       return { ...stmt, ...(stmt.args ? { args } : {}) };
     }
     case 'seq':

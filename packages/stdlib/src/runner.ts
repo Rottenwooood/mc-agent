@@ -56,6 +56,7 @@ export class GlassBoxRunner {
     private readonly store: WorldStore,
     private readonly signal: AbortSignal,
     hud: AmbientHud,
+    private readonly selfName?: string,
   ) {
     this.currentHud = hud;
   }
@@ -65,6 +66,7 @@ export class GlassBoxRunner {
       kernel: this.kernel,
       store: this.store,
       signal: this.signal,
+      ...(this.selfName !== undefined ? { selfName: this.selfName } : {}),
       phase: (name, fn) => this.phase(name, fn),
       hud: () => this.mergedHud(),
     };

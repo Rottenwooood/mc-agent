@@ -66,6 +66,11 @@ class FakeStore {
     const spec = this.blocks.get(pos.join(',')) ?? { id: 'minecraft:air' };
     return { value: spec, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } };
   }
+  solidAt(pos: Vec3): boolean | undefined {
+    const id = this.blocks.get(pos.join(','))?.id ?? 'minecraft:air';
+    if (id.includes('torch')) return false;
+    return !id.includes('air');
+  }
   raycast(): Promise<MaybeFact<unknown>> {
     return Promise.resolve({ value: {}, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
   }

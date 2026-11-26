@@ -12,7 +12,7 @@ import type {
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { deltaHasChange, validateFlowParams } from '@mc-agent/schema';
+import { DELAYED_ACTION_ARGS, deltaHasChange, validateFlowParams } from '@mc-agent/schema';
 import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
@@ -52,23 +52,24 @@ export interface FlowEvaluatorOptions {
 }
 
 
-const DELAYED_ARGS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
-  'watch.await': new Set(['until']),
-  'watch.add': new Set(['spec']),
-  'body.motion.steer': new Set(['until']),
-  'body.motion.track': new Set(['until']),
-  'body.hand.hold': new Set(['until']),
-});
-
-function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }): unknown {
-  if (Array.isArray(value)) return value.map((item) => bindLexical(item, ctx));
+function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }, bound = new Set<string>()): unknown {
+  if (Array.isArray(value)) return value.map((item) => bindLexical(item, ctx, bound));
   if (!value || typeof value !== 'object') return value;
   const record = value as Record<string, unknown>;
   if (Object.keys(record).length === 1 && typeof record.var === 'string') {
-    return evalExpr({ var: record.var }, ctx);
+    return bound.has(record.var) ? value : evalExpr({ var: record.var }, ctx);
+  }
+  if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by') {
+    const inner = new Set(bound);
+    if (typeof record.as === 'string') inner.add(record.as);
+    return {
+      ...record,
+      source: bindLexical(record.source, ctx, bound),
+      expr: bindLexical(record.expr, ctx, inner),
+    };
   }
   const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(record)) out[key] = bindLexical(item, ctx);
+  for (const [key, item] of Object.entries(record)) out[key] = bindLexical(item, ctx, bound);
   return out;
 }
 
@@ -316,7 +317,7 @@ export class FlowEvaluator {
       // Some action arguments are delayed expressions owned by a watcher/step loop.
       // Keep the expression shape and bind only lexical variables now; world queries
       // continue to be evaluated by the existing tick monitor.
-      args[k] = DELAYED_ARGS[stmt.action]?.has(k)
+      args[k] = DELAYED_ACTION_ARGS[stmt.action]?.has(k)
         ? bindLexical(v, { store: this.opts.store, vars })
         : evalExpr(v, { store: this.opts.store, vars });
     }

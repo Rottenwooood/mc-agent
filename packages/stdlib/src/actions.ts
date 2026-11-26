@@ -468,7 +468,8 @@ export async function transfer(
   const openedWindowId = windowState(ctx)?.windowId;
   if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'container window id missing');
   const moved: Array<{ item: string; count: number }> = [];
-  let inFlightMoved = 0;
+  let currentItem: string | undefined;
+  let currentConfirmed = 0;
   let uncertain = false;
   let completed: RawExecutionResult | undefined;
   try {
@@ -490,6 +491,8 @@ export async function transfer(
       return true;
     };
     for (const want of args.items) {
+      currentItem = want.item;
+      currentConfirmed = 0;
       const count = Math.max(1, want.count ?? 1);
       const sourcePool = args.direction === 'deposit' ? invSlots() : containerSlots();
       const destPool = args.direction === 'deposit' ? containerSlots() : invSlots();
@@ -531,7 +534,7 @@ export async function transfer(
             uncertain = true;
             throw new Error(`destination slot ${dest} was not confirmed`);
           }
-          inFlightMoved += 1;
+          currentConfirmed += 1;
         }
         ensureWindow();
         if (win().carried) await checkedClick(ctx, src, 'left', undefined, openedWindowId);
@@ -540,7 +543,8 @@ export async function transfer(
         }
         left -= n;
         moved.push({ item: want.item, count: n });
-        inFlightMoved = 0;
+        currentItem = undefined;
+        currentConfirmed = 0;
       }
       if (left > 0) return fail(tool, hud, 'precondition_failed', `not enough ${want.item}`);
     }
@@ -555,7 +559,7 @@ export async function transfer(
     // lose items; the original receipt remains the reason.
     try { if (ctx.kernel.returnCursor) await ctx.kernel.returnCursor(undefined, openedWindowId); } catch { /* best-effort cleanup */ }
     if (uncertain) {
-      if (inFlightMoved > 0) moved.push({ item: args.items[0]?.item ?? '', count: inFlightMoved });
+      if (currentItem && currentConfirmed > 0) moved.push({ item: currentItem, count: currentConfirmed });
       return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: String((e as Error)?.message ?? e), hud, data: { moved, direction: args.direction } };
     }
     return fail(tool, hud, abortedFailure(ctx)?.reason ?? 'effect_not_observed', abortedFailure(ctx)?.detail ?? String((e as Error)?.message ?? e));
@@ -724,17 +728,23 @@ export async function trade(
     if (!offer) return fail(tool, hud, 'precondition_failed', `trade offer ${args.index} missing`);
     const out = state.slots.find((s) => s.section === 'trade_out')?.menuSlot;
     if (out === undefined) return fail(tool, hud, 'precondition_failed', 'trade output slot missing');
+    const in1 = state.slots.find((s) => s.section === 'trade_in1')?.menuSlot;
+    const in2 = state.slots.find((s) => s.section === 'trade_in2')?.menuSlot;
     const selected = await ctx.kernel.trade(args.index, openedWindowId);
     if (!succeeded(selected)) return fail(tool, hud, selected.reason ?? 'effect_not_observed', selected.reasonDetail ?? 'trade selection rejected');
-    // Vanilla selection itself fills the trade inputs from the offer. Do not duplicate
-    // that搬料 with player-source clicks; wait for this offer's output in the same menu.
+    // The select ACK only proves a packet was written. Require the same menu's input
+    // costs and output to match the offer before taking anything; this also permits an
+    // equal-valued refresh while rejecting a stale output from the previously selected offer.
     const outReady = await waitWindow(ctx, (w) => {
       if (!w || w.windowId !== openedWindowId) return false;
       const stack = w.slots.find((s) => s.menuSlot === out)?.stack;
       if (!stack || normalizeId(stack.item) !== normalizeId(offer.result.item) || stack.count < offer.result.count) return false;
-      // An already-selected offer can refresh the output to the same item/count.
-      // Selection itself is the new evidence; only a different/stale item is excluded.
-      return true;
+      const costOk = (slot: number | undefined, cost: { item: string; count: number } | undefined): boolean => {
+        if (slot === undefined) return true;
+        const now = w.slots.find((s) => s.menuSlot === slot)?.stack;
+        return !!cost && !!now && normalizeId(now.item) === normalizeId(cost.item) && now.count === cost.count;
+      };
+      return costOk(in1, offer.costA) && costOk(in2, offer.costB);
     }, 1500);
     const before = inventory(ctx);
     const outputStack = windowState(ctx)?.slots.find((s) => s.menuSlot === out)?.stack;
@@ -1041,8 +1051,7 @@ export async function goto(
   const solidState = (p: Vec3): boolean | undefined => {
     const f = ctx.store.blockAt(p);
     if (isUnknown(f)) return undefined;
-    if (ctx.store.solidAt) return ctx.store.solidAt(p);
-    return !AIR.has(normalizeId(f.value.id));
+    return ctx.store.solidAt(p);
   };
   const blockedByHazard = (p: Vec3): boolean => {
     const f = ctx.store.blockAt(p);
@@ -1320,20 +1329,21 @@ export async function smeltLoad(
     const targetInput = mode === 'add' ? existingInput + (args.input?.count ?? 0) : (args.input?.count ?? 1);
     const targetFuel = mode === 'add' ? existingFuel + (args.fuel?.count ?? 0) : (args.fuel?.count ?? 1);
     const fuelInventoryBefore = args.fuel ? itemCount(inventory(ctx), args.fuel.item) : 0;
-    let fuelConsumed = false;
+    let fuelConsumed = 0;
     const burnBefore = state.furnace?.litTime ?? 0;
     if (args.input) await loadSlot(ctx, inputSlot, args.input.item, args.input.count ?? 1, openedWindowId, mode);
     if (args.fuel) {
-      await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1, openedWindowId, mode, () => {
+      await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1, openedWindowId, mode, (beforeSlot, take) => {
         const now = windowState(ctx);
-        if (!now || now.windowId !== openedWindowId || now.carried !== null) return false;
-        const fuelNow = now.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
+        if (!now || now.windowId !== openedWindowId || now.carried !== null) return 0;
+        const nowCount = now.slots.find((s) => s.menuSlot === fuelSlot)?.stack?.count ?? 0;
+        const slotDelta = Math.max(0, nowCount - beforeSlot);
         const moved = fuelInventoryBefore - itemCount(inventory(ctx), args.fuel!.item);
         const burned = (now.furnace?.litTime ?? 0) > burnBefore
           || (now.furnace?.cookProgress ?? 0) > (state.furnace?.cookProgress ?? 0);
-        const ok = fuelNow === null && moved >= 1 && burned;
-        if (ok) fuelConsumed = true;
-        return ok;
+        if (!burned) return 0;
+        const consumed = Math.max(0, Math.min(take, moved - slotDelta));
+        return consumed;
       });
     }
     const filled = await waitWindow(ctx, (w) => {
@@ -1341,7 +1351,7 @@ export async function smeltLoad(
       const inStack = w.slots.find((s) => s.menuSlot === inputSlot)?.stack;
       const fuelStack = w.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
       const okInput = !args.input || (!!inStack && sameItem(inStack, args.input.item) && inStack.count >= targetInput);
-      const okFuel = !args.fuel || fuelConsumed || (!!fuelStack && sameItem(fuelStack, args.fuel.item) && fuelStack.count >= targetFuel);
+      const okFuel = !args.fuel || fuelConsumed >= targetFuel || (!!fuelStack && sameItem(fuelStack, args.fuel.item) && fuelStack.count + fuelConsumed >= targetFuel);
       return okInput && okFuel;
     }, 2000);
     if (!filled) return fail(tool, hud, 'effect_not_observed', 'furnace load was not confirmed');
@@ -1354,7 +1364,7 @@ export async function smeltLoad(
     if (args.input && (!inNow || !sameItem(inNow, args.input.item) || inNow.count < targetInput)) {
       return fail(tool, hud, 'effect_not_observed', 'input slot did not reach requested count');
     }
-    if (args.fuel && !fuelConsumed && targetFuel > 0 && (!fuelNow || !sameItem(fuelNow, args.fuel.item) || fuelNow.count < targetFuel)) {
+    if (args.fuel && targetFuel > 0 && (!fuelNow || !sameItem(fuelNow, args.fuel.item) || fuelNow.count + fuelConsumed < targetFuel)) {
       return fail(tool, hud, 'effect_not_observed', 'fuel slot did not reach requested count');
     }
     if (after.carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after loading furnace');
@@ -1450,14 +1460,15 @@ async function loadSlot(
   count: number,
   expectedWindowId?: number,
   mode: 'add' | 'ensure_at_least' = 'ensure_at_least',
-  confirmConsumed?: () => boolean,
-): Promise<void> {
+  confirmConsumed?: (beforeSlot: number, take: number) => number,
+): Promise<number> {
   const first = windowState(ctx);
   const existing = first?.slots.find((s) => s.menuSlot === menuSlot)?.stack ?? null;
   if (existing && !sameItem(existing, item)) throw new Error(`slot ${menuSlot} already holds ${existing.item}`);
   const target = mode === 'add' ? (existing?.count ?? 0) + Math.max(0, count) : Math.max(0, count);
   let missing = Math.max(0, target - (existing?.count ?? 0));
-  if (missing === 0) return;
+  if (missing === 0) return 0;
+  let confirmedTotal = 0;
   const windowId = expectedWindowId ?? first?.windowId;
   const ensureWindow = (): void => {
     if (ctx.signal.aborted) throw new Error('load cancelled');
@@ -1489,11 +1500,16 @@ async function loadSlot(
         const now = w.slots.find((s) => s.menuSlot === menuSlot)?.stack;
         return !!now && sameItem(now, item) && now.count === before + take;
       }, 1000);
+      let confirmedCount = take;
       if (!confirmed) {
-        if (confirmConsumed?.()) { missing = 0; break; }
-        throw new Error(`slot ${menuSlot} did not confirm ${take} ${item}`);
+        const nowCount = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
+        const slotDelta = Math.max(0, nowCount - before);
+        const consumed = confirmConsumed?.(before, take) ?? 0;
+        confirmedCount = Math.min(take, slotDelta + consumed);
+        if (confirmedCount <= 0) throw new Error(`slot ${menuSlot} did not confirm ${take} ${item}`);
       }
-      missing -= take;
+      confirmedTotal += confirmedCount;
+      missing -= confirmedCount;
     }
   } catch (e) {
     if (heldSource !== undefined) {
@@ -1501,6 +1517,7 @@ async function loadSlot(
     }
     throw e;
   }
+  return confirmedTotal;
 }
 
 async function waitInventory(ctx: L2Context, pred: (inv: InvItemStack[]) => boolean, ms: number): Promise<boolean> {
@@ -1583,6 +1600,16 @@ export async function stripLog(
   if (!ray.value.block || !samePos(ray.value.block.pos, pos)) return fail(tool, hud, 'blocked_by_obstacle', 'log is not directly visible');
   const used = await ctx.kernel.useBlock(pos, ray.value.block.face);
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'strip interaction rejected');
+  const change = used.delta?.blocks.changes.find((entry) => samePos(entry.pos, pos));
+  if (!change) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'no target-cell change event for strip', hud };
+  }
+  if (change.actor && ctx.selfName && change.actor !== ctx.selfName) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target changed by ${change.actor}`, hud };
+  }
+  if (normalizeId(change.after.id) !== expectedId) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target became ${normalizeId(change.after.id)}`, hud };
+  }
   const after = await waitBlock(ctx, pos, (spec) => normalizeId(spec.id) === expectedId, 1500);
   if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `expected ${expectedId}`, hud };
   const result = ok(tool, hud, { resolvedPos: pos, block: after, from: before.value.id }, used.delta);

@@ -32,6 +32,11 @@ class Store {
   blockAt(pos) {
     return { value: this.blocks.get(pos.join(',')) ?? { id: 'minecraft:air' }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } };
   }
+  solidAt(pos) {
+    const id = this.blocks.get(pos.join(','))?.id ?? 'minecraft:air';
+    if (id.includes('torch')) return false;
+    return !id.includes('air');
+  }
   raycast() { return Promise.resolve({ value: {}, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } }); }
   recipes() { return Promise.resolve({ value: { recipes: [], fuelTicks: {} }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } }); }
   entityList() { return []; }

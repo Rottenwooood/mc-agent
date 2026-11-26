@@ -17,7 +17,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
   private readonly l2: StdlibActions;
 
   constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
-    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease);
+    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName);
   }
 
   readonly names = [...L1_NAMES, ...L2_ACTIONS];

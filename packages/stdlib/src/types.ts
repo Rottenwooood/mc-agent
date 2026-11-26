@@ -58,6 +58,8 @@ export interface L2Context {
   signal: AbortSignal;
   /** The active body lease, when L2 is called through StdlibActions. */
   lease?: BodyLease;
+  /** The configured self actor for event attribution, when known. */
+  selfName?: string;
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;
