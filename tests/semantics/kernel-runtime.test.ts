@@ -57,6 +57,49 @@ describe('GuardEngine', () => {
     store.stop();
   });
 
+  it('allows only the bounded cursor-return primitive under a persistent false guard', async () => {
+    const { port, bus, store, body } = await boot();
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    const remove = runtime.guards.pushScope({
+      id: 'persistent-false',
+      guards: [{ id: 'hp>99', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 99] } }],
+    });
+    expect(runtime.guards.safetyCheck().safe).toBe(false);
+    port.frames.push({
+      kind: 'window_changed',
+      seq: 1,
+      tick: 101,
+      window: {
+        windowId: 0,
+        type: 'minecraft:inventory',
+        carried: { item: 'minecraft:stone', count: 4 },
+        slots: [{ menuSlot: 9, section: 'main', invIndex: 9, stack: null }],
+      },
+    });
+    await sleep(15);
+    const timer = setInterval(() => {
+      port.frames.push({
+        kind: 'window_changed', seq: 2, tick: 102,
+        window: {
+          windowId: 0,
+          type: 'minecraft:inventory',
+          carried: null,
+          slots: [{ menuSlot: 9, section: 'main', invIndex: 9, stack: { item: 'minecraft:stone', count: 4 } }],
+        },
+      });
+    }, 5);
+    const result = await runtime.l1.returnCursor(9);
+    clearInterval(timer);
+    expect(result.effectStatus).toBe('pass');
+    expect(body.calls).toContain('click');
+    expect(store.window?.value.carried).toBeNull();
+    remove();
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
   it('trips a scope guard on false and after three unknown ticks', async () => {
     const falseGuard: GuardSpec = { id: 'hp>10', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 10] } };
     const unknownGuard: GuardSpec = { id: 'crosshair', when: { query: { kind: 'crosshair' } } };

@@ -30,6 +30,8 @@ export interface StdlibKernel {
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   select(slot: number): Promise<ActionResult>;
   click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number): Promise<ActionResult>;
+  /** Bounded L1 cursor return used only by cleanup scopes. */
+  returnCursor?(menuSlot?: number): Promise<ActionResult>;
   button(buttonId: number): Promise<ActionResult>;
   rename(text: string): Promise<ActionResult>;
   trade(index: number): Promise<ActionResult>;

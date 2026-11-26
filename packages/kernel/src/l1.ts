@@ -63,8 +63,8 @@ export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
   maxTicks: 1200,
 });
 
-const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn', 'body.window.close']);
-const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn', 'body.window.close']);
+const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn', 'body.window.close', 'body.window.return_cursor']);
+const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn', 'body.window.close', 'body.window.return_cursor']);
 type EffectMode = 'generic' | 'mine' | 'window' | 'close';
 
 class SafetyBlocked extends Error {
@@ -259,6 +259,34 @@ export class L1Kernel {
     return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async () =>
       this.deps.body.window.trade(index),
     undefined, undefined, 'window');
+  }
+
+  /** Return only the currently held cursor stack to its bounded player-inventory slot. */
+  async returnCursor(menuSlot?: number): Promise<ActionResult> {
+    const win = this.deps.store.window?.value;
+    if (!win || !this.deps.store.isFresh()) {
+      return this.fail('body.window.return_cursor', 'insufficient_evidence', 'window not observed');
+    }
+    if (!win.carried) return this.ok('body.window.return_cursor', { windowId: win.windowId, carried: null }, true);
+    const target = menuSlot ?? emptyPlayerSlot(win);
+    if (target === undefined) {
+      return this.fail('body.window.return_cursor', 'precondition_failed', 'cursor full and no empty player slot');
+    }
+    const slot = win.slots.find((s) => s.menuSlot === target);
+    if (!slot || (slot.section !== 'main' && slot.section !== 'hotbar')) {
+      return this.fail('body.window.return_cursor', 'precondition_failed', 'cursor target is not a player inventory slot');
+    }
+    if (slot.stack !== null) {
+      return this.fail('body.window.return_cursor', 'precondition_failed', 'cursor target is not empty');
+    }
+    const windowId = win.windowId;
+    return this.bodyAction('body.window.return_cursor', 3, 'window.return_cursor', true, null, async () => {
+      const clicked = await this.deps.body.window.click(target, 'left');
+      if (!clicked.accepted) return clicked;
+      const cleared = await this.waitForWindow((w) => w?.windowId === windowId && w.carried === null, 500);
+      if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
+      return clicked;
+    });
   }
 
   async close(onCursorFull: 'abort' | 'drop' = 'abort'): Promise<ActionResult> {

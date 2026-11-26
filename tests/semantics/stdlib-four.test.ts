@@ -17,8 +17,9 @@ import type { WorldStore } from '@mc-agent/world/v2';
 import { StdlibActions, formatReport } from '@mc-agent/stdlib';
 import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
 import { deltaHasChange } from '@mc-agent/schema';
-import { BodyLease } from '@mc-agent/kernel';
+import { BodyLease, KernelRuntime } from '@mc-agent/kernel';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
+import { kernelWorld } from '../helpers/fakeWorld.js';
 
 const hud: AmbientHud = {
   tick: 100,
@@ -604,11 +605,27 @@ describe('S15 L2 craft and farm target regressions', () => {
     grid = new Map<number, number>();
     carried: { item: string; count: number } | null = null;
     blockedGrid = false;
+    blockClose = false;
     readonly clickLog: string[] = [];
     constructor(private readonly craftStore: CraftStore) { super(craftStore); }
+    override async close(): Promise<ActionResult> {
+      if (this.blockClose) return actionFail('body.window.close', 'close blocked');
+      return super.close();
+    }
     private setCarried(carried: { item: string; count: number } | null): void {
       this.carried = carried;
       this.craftStore.window.value = { ...this.craftStore.window.value, carried };
+    }
+    override async returnCursor(menuSlot?: number): Promise<ActionResult> {
+      const inv = this.craftStore.inventory.value;
+      const invSlot = menuSlot === undefined ? 0 : menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
+      if (this.carried) {
+        const existing = inv.find((s) => s.invSlot === invSlot);
+        if (existing) existing.count += this.carried.count;
+        else inv.push({ invSlot, ...this.carried });
+        this.setCarried(null);
+      }
+      return actionOk('body.window.return_cursor');
     }
     override async click(menuSlot: number, mode: string): Promise<ActionResult> {
       this.clickLog.push(`${menuSlot}:${mode}`);
@@ -653,6 +670,14 @@ describe('S15 L2 craft and farm target regressions', () => {
     private setCarried(carried: { item: string; count: number } | null): void {
       this.carried = carried;
       this.distributeStore.window.value = { ...this.distributeStore.window.value, carried };
+    }
+    override async returnCursor(): Promise<ActionResult> {
+      const inv = this.distributeStore.inventory.value;
+      if (this.carried) {
+        inv.push({ invSlot: 9, ...this.carried });
+        this.setCarried(null);
+      }
+      return actionOk('body.window.return_cursor');
     }
     override async click(menuSlot: number, mode: string): Promise<ActionResult> {
       const inv = this.distributeStore.inventory.value;
@@ -705,6 +730,33 @@ describe('S15 L2 craft and farm target regressions', () => {
     expect(store.window.value.carried).toBeNull();
   });
 
+  it('marks a gained craft as not closed when the close receipt is blocked', async () => {
+    const store = new CraftStore([{ invSlot: 0, item: 'minecraft:planks', count: 4 }]);
+    store.response = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'crafting_shaped',
+        result: { item: 'minecraft:out', count: 1 },
+        requiresTable: true,
+        width: 2,
+        height: 2,
+        ingredients: [{ slot: 0, items: ['minecraft:planks'], count: 4 }],
+      }],
+    };
+    const kernel = new CraftKernel(store);
+    kernel.blockClose = true;
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.craft', {
+      item: 'minecraft:out',
+      count: 1,
+      table: { kind: 'cell', pos: [0, 64, 0] },
+    });
+    expect(result.effectStatus).toBe('ambiguous');
+    expect(result.reasonDetail).toBe('window close not confirmed');
+    expect(result.data).toMatchObject({ item: 'minecraft:out', gained: 1, windowClosed: false });
+    expect(store.window.value.windowId).toBe(1);
+  });
+
   it('fills one recipe slot from several inventory stacks', async () => {
     const store = new CraftStore([
       { invSlot: 0, item: 'minecraft:planks', count: 2 },
@@ -736,6 +788,15 @@ describe('S15 L2 craft and farm target regressions', () => {
     private setCarried(carried: { item: string; count: number } | null): void {
       this.carried = carried;
       this.stopStore.window.value = { ...this.stopStore.window.value, carried };
+    }
+    override async returnCursor(): Promise<ActionResult> {
+      const inv = this.stopStore.inventory.value;
+      if (this.carried) {
+        this.cleanupAt = Date.now();
+        inv.push({ invSlot: 9, ...this.carried });
+        this.setCarried(null);
+      }
+      return actionOk('body.window.return_cursor');
     }
     override async click(menuSlot: number, mode: string): Promise<ActionResult> {
       const inv = this.stopStore.inventory.value;
@@ -800,6 +861,103 @@ describe('S15 L2 craft and farm target regressions', () => {
       return actionOk('body.hand.use_block');
     }
   }
+
+  it('uses the real L1 return primitive after a guard preemption and keeps guard_tripped', async () => {
+    const world = kernelWorld();
+    await world.store.bootstrap();
+    world.bus.start();
+    const rawBody = new FakeBodyPort();
+    let seq = 0;
+    let carried: { item: string; count: number } | null = null;
+    const inv = new Map<number, { item: string; count: number }>();
+    for (const stack of world.store.inventory?.value ?? []) inv.set(stack.invSlot, { item: stack.item, count: stack.count });
+    const window = (): WindowState => ({
+      windowId: 0,
+      type: 'minecraft:inventory',
+      carried,
+      slots: Array.from({ length: 36 }, (_, i) => ({
+        menuSlot: i < 9 ? 36 + i : i,
+        section: i < 9 ? 'hotbar' as const : 'main' as const,
+        invIndex: i,
+        stack: inv.get(i) ?? null,
+      })),
+    });
+    const pushWindow = (): void => {
+      world.port.frames.push({ kind: 'window_changed', seq: ++seq, tick: 200 + seq, window: window() });
+    };
+    const pushSlot = (invSlot: number, before: { item: string; count: number } | null, after: { item: string; count: number } | null): void => {
+      world.port.frames.push({ kind: 'inventory_changed', seq: ++seq, tick: 200 + seq, slotDiffs: [{ invSlot, before, after }] });
+    };
+    pushWindow();
+    let preempted = false;
+    let runtime: KernelRuntime;
+    let removeGuard: (() => void) | undefined;
+    const body = new Proxy(rawBody, {
+      get: (target, prop) => {
+        if (prop === 'window') {
+          return {
+            ...target.window,
+            click: async (menuSlot: number, mode: string): Promise<{ accepted: boolean; code: 'ok' }> => {
+              if (menuSlot === 10 && mode === 'right' && !preempted) {
+                preempted = true;
+                removeGuard = runtime.guards.pushScope({
+                  id: 'real-false',
+                  guards: [{ id: 'hp>99', when: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 99] } }],
+                });
+                await new Promise((r) => setTimeout(r, 25));
+              }
+              const invSlot = menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
+              if (mode === 'left') {
+                if (carried) {
+                  const before = inv.get(invSlot) ?? null;
+                  const after = before
+                    ? { ...before, count: before.count + carried.count }
+                    : { item: carried.item, count: carried.count };
+                  inv.set(invSlot, after);
+                  pushSlot(invSlot, before, after);
+                  carried = null;
+                } else {
+                  const before = inv.get(invSlot) ?? null;
+                  if (before) {
+                    carried = { ...before };
+                    inv.delete(invSlot);
+                    pushSlot(invSlot, before, null);
+                  }
+                }
+              } else if (mode === 'right' && carried) {
+                const before = inv.get(invSlot) ?? null;
+                const after = before ? { ...before, count: before.count + 1 } : { item: carried.item, count: 1 };
+                inv.set(invSlot, after);
+                pushSlot(invSlot, before, after);
+                carried = { ...carried, count: carried.count - 1 };
+                if (carried.count <= 0) carried = null;
+              }
+              pushWindow();
+              return { accepted: true, code: 'ok' };
+            },
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    runtime = new KernelRuntime({ store: world.store, body });
+    runtime.start();
+    const stdlib = new StdlibActions(runtime.l1 as never, world.store as unknown as WorldStore, runtime.lease);
+    const result = await stdlib.invoke('act.inv.distribute', {
+      item: 'minecraft:stone',
+      layout: [{ slot: 10, count: 2 }],
+    });
+    expect(preempted).toBe(true);
+    expect(result.reason).toBe('guard_tripped');
+    expect(carried).toBeNull();
+    expect(world.store.inventory?.value.filter((s) => s.item === 'minecraft:stone').reduce((n, s) => n + s.count, 0)).toBe(24);
+    expect(runtime.lease.idle).toBe(true);
+    removeGuard?.();
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
 
   it('checks the crop cell above the farmland target', async () => {
     const store = new FarmStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 1 }]);

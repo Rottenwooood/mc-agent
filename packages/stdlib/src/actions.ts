@@ -96,19 +96,7 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
   return tags.some((id: string) => normalizeId(id) === normalizeId(stack.item));
 }
 
-async function click(
-  ctx: L2Context,
-  invSlot: number,
-  mode: Parameters<L2Context['kernel']['click']>[1],
-  hotbar?: number,
-): Promise<void> {
-  checkActive(ctx);
-  const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
-  if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
-}
-
-/** Click a menu slot directly; grid/output slots are not inventory indices. */
-async function clickMenu(
+async function checkedClick(
   ctx: L2Context,
   menuSlot: number,
   mode: Parameters<L2Context['kernel']['click']>[1],
@@ -119,13 +107,36 @@ async function clickMenu(
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? `window click rejected at menu slot ${menuSlot}`);
 }
 
-async function waitCursorEmpty(ctx: L2Context, ms: number): Promise<boolean> {
+async function click(
+  ctx: L2Context,
+  invSlot: number,
+  mode: Parameters<L2Context['kernel']['click']>[1],
+  hotbar?: number,
+): Promise<void> {
+  await checkedClick(ctx, menuForInv(ctx, invSlot), mode, hotbar);
+}
+
+/** Click a menu slot directly; grid/output slots are not inventory indices. */
+async function clickMenu(
+  ctx: L2Context,
+  menuSlot: number,
+  mode: Parameters<L2Context['kernel']['click']>[1],
+  hotbar?: number,
+): Promise<void> {
+  await checkedClick(ctx, menuSlot, mode, hotbar);
+}
+
+async function waitCursorEmpty(ctx: L2Context, windowId: number, ms: number): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    if ((windowState(ctx)?.carried ?? null) === null) return true;
+    const win = windowState(ctx);
+    if (!win) return false;
+    if (win.windowId !== windowId) return false;
+    if (win.carried === null) return true;
     await new Promise((r) => setTimeout(r, 25));
   }
-  return (windowState(ctx)?.carried ?? null) === null;
+  const win = windowState(ctx);
+  return !!win && win.windowId === windowId && win.carried === null;
 }
 
 /**
@@ -155,20 +166,35 @@ async function cleanupScope(
 }
 
 async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>): Promise<boolean> {
-  if ((windowState(ctx)?.carried ?? null) === null) return true;
+  const before = windowState(ctx);
+  if (!before) return false;
+  if (before.carried === null) return true;
   const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
   if (destination === undefined) return false;
-  const moved = await cleanupScope(ctx, 'l2:cursor', async (cleanCtx) => {
-    await click(cleanCtx, destination, 'left');
+  let menuSlot: number;
+  try {
+    menuSlot = menuForInv(ctx, destination);
+  } catch {
+    return false;
+  }
+  if (!ctx.kernel.returnCursor) return false;
+  return cleanupScope(ctx, 'l2:cursor', async (cleanCtx) => {
+    const returned = await cleanCtx.kernel.returnCursor!(menuSlot);
+    if (!succeeded(returned)) throw new Error(returned.reasonDetail ?? returned.reason ?? 'cursor return rejected');
+    if (!(await waitCursorEmpty(cleanCtx, before.windowId, 1000))) throw new Error('cursor did not clear in the same window');
   });
-  return moved && (await waitCursorEmpty(ctx, 1000));
 }
 
 async function closeWindowCleanup(ctx: L2Context): Promise<boolean> {
-  if ((windowState(ctx)?.windowId ?? 0) === 0) return true;
+  const before = windowState(ctx);
+  if (!before) return false;
+  if (before.windowId === 0) return true;
   return cleanupScope(ctx, 'l2:close', async (cleanCtx) => {
     const closed = await cleanCtx.kernel.close();
     if (!succeeded(closed)) throw new Error(closed.reasonDetail ?? closed.reason ?? 'window close rejected');
+    if (!(await waitWindow(cleanCtx, (w) => w !== undefined && w.windowId === 0, 1000))) {
+      throw new Error('window close not observed');
+    }
   });
 }
 
@@ -254,9 +280,18 @@ export async function distribute(
         heldSource = undefined;
       }
     }
+  } catch (e) {
+    const aborted = abortedFailure(ctx);
+    return {
+      ...fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e)),
+      failedPhase: 'distribute',
+    };
   } finally {
     if (!(await clearCursor(ctx, heldSource, targetSlots))) {
-      return fail(tool, hud, 'insufficient_evidence', 'cursor could not be returned safely');
+      const aborted = abortedFailure(ctx);
+      return aborted
+        ? { ...fail(tool, hud, aborted.reason, `${aborted.detail}; cursor cleanup failed`), failedPhase: 'distribute' }
+        : fail(tool, hud, 'insufficient_evidence', 'cursor could not be returned safely');
     }
   }
 
@@ -264,14 +299,16 @@ export async function distribute(
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
     checkActive(ctx);
-    const carried = windowState(ctx)?.carried ?? null;
+    const win = windowState(ctx);
     const inv2 = inventory(ctx);
-    const ready = carried === null && args.layout.every((l) => (inv2.find((s) => s.invSlot === l.slot)?.count ?? 0) === l.count);
+    const ready = win !== undefined && win.carried === null
+      && args.layout.every((l) => (inv2.find((s) => s.invSlot === l.slot)?.count ?? 0) === l.count);
     if (ready) break;
     await new Promise((r) => setTimeout(r, 50));
   }
-  const carried = windowState(ctx)?.carried ?? null;
-  if (carried !== null) {
+  const win = windowState(ctx);
+  if (!win) return fail(tool, hud, 'insufficient_evidence', 'window not observed after distribute');
+  if (win.carried !== null) {
     return fail(tool, hud, 'effect_not_observed', 'cursor is not empty after distribute');
   }
   const after = inventory(ctx);
@@ -809,6 +846,7 @@ export async function craft(
 
   const before = inventory(ctx);
   const beforeCount = itemCount(before, args.item);
+  let lastResult: RawExecutionResult | undefined;
   try {
     // Place each recipe position once; a position may require several items and those
     // items may arrive as several inventory stacks. Keep the cursor return in a finally
@@ -847,17 +885,44 @@ export async function craft(
     const after = inventory(ctx);
     const gained = itemCount(after, args.item) - beforeCount;
     if (gained < count) {
-      return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `gained ${gained}/${count}`, hud, data: { plan: plan.recipe, after } };
+      lastResult = { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `gained ${gained}/${count}`, hud, data: { plan: plan.recipe, after } };
+      return lastResult;
     }
-    return ok(tool, hud, { item: args.item, gained, plan: plan.recipe });
+    lastResult = ok(tool, hud, { item: args.item, gained, plan: plan.recipe });
+    return lastResult;
   } catch (e) {
     const aborted = abortedFailure(ctx);
-    return {
+    lastResult = {
       ...fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e)),
       failedPhase: 'open_and_craft',
     };
+    return lastResult;
   } finally {
-    await closeWindowCleanup(ctx);
+    const closed = await closeWindowCleanup(ctx);
+    if (!closed) {
+      if (lastResult?.reason) return lastResult;
+      const aborted = abortedFailure(ctx);
+      if (aborted) {
+        return {
+          ...fail(tool, hud, aborted.reason, aborted.detail),
+          failedPhase: 'close_window',
+          ...(lastResult?.data !== undefined ? { data: lastResult.data } : {}),
+        };
+      }
+      if (!lastResult || lastResult.effectStatus === 'pass' || lastResult.effectStatus === 'no_op') {
+        const base = lastResult ?? fail(tool, hud, 'effect_not_observed', 'window close not confirmed');
+        const data = typeof base.data === 'object' && base.data !== null ? base.data : {};
+        return {
+          ...base,
+          effectStatus: 'ambiguous',
+          controlStatus: 'completed',
+          reason: 'effect_not_observed',
+          reasonDetail: 'window close not confirmed',
+          data: { ...data, windowClosed: false },
+          failedPhase: 'close_window',
+        };
+      }
+    }
   }
 }
 
