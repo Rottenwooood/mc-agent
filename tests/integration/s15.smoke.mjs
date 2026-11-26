@@ -134,7 +134,12 @@ const noChange = {
   steps: [{ op: 'let', name: 'x', value: 1 }],
 };
 await runtime.call('flow.define', { program: noChange });
-for (let i = 0; i < 3; i++) await runtime.call('flow.test', { name: 'lib.agent.no_change' });
+runtime.kernel.alerts.push({ watchId: 'hud-test', tick: 100, policy: 'notify', reason: 'hud alert' });
+const noChangeFirst = await runtime.call('flow.test', { name: 'lib.agent.no_change' });
+if (!noChangeFirst.hud?.alerts?.some((a) => a.watchId === 'hud-test')) throw new Error('alert was not attached to the no-child HUD');
+const noChangeSecond = await runtime.call('flow.test', { name: 'lib.agent.no_change' });
+if (noChangeSecond.hud?.alerts?.length) throw new Error('alert was drained twice');
+await runtime.call('flow.test', { name: 'lib.agent.no_change' });
 const noChangePromote = await runtime.call('flow.promote', { name: 'lib.agent.no_change' });
 if (noChangePromote.effectStatus === 'pass') throw new Error('no-op-only flow was promoted without positive effect');
 
