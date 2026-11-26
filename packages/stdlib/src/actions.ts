@@ -503,9 +503,13 @@ export async function transfer(
         const stack = win().slots.find((s) => s.menuSlot === src)?.stack;
         if (!matches(stack, want.item, want.metaFilter)) continue;
         const n = Math.min(left, stack!.count);
+        const sourceCapacity = stack!.meta?.maxStack;
         const candidates = destPool.filter((slot) => slot !== src).filter((slot) => {
           const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
-          return !s || normalizeId(s.item) === normalizeId(want.item);
+          if (!s) return true;
+          if (normalizeId(s.item) !== normalizeId(want.item)) return false;
+          const capacity = s.meta?.maxStack ?? sourceCapacity;
+          return capacity === undefined || s.count < capacity;
         }).sort((a, b) => {
           const aEmpty = !win().slots.find((x) => x.menuSlot === a)?.stack;
           const bEmpty = !win().slots.find((x) => x.menuSlot === b)?.stack;
@@ -543,7 +547,6 @@ export async function transfer(
         }
         left -= n;
         moved.push({ item: want.item, count: n });
-        currentItem = undefined;
         currentConfirmed = 0;
       }
       if (left > 0) return fail(tool, hud, 'precondition_failed', `not enough ${want.item}`);
@@ -742,7 +745,8 @@ export async function trade(
       const costOk = (slot: number | undefined, cost: { item: string; count: number } | undefined): boolean => {
         if (slot === undefined) return true;
         const now = w.slots.find((s) => s.menuSlot === slot)?.stack;
-        return !!cost && !!now && normalizeId(now.item) === normalizeId(cost.item) && now.count === cost.count;
+        if (!cost) return !now;
+        return !!now && normalizeId(now.item) === normalizeId(cost.item) && now.count === cost.count;
       };
       return costOk(in1, offer.costA) && costOk(in2, offer.costB);
     }, 1500);
@@ -1239,7 +1243,7 @@ export async function craft(
     // shift-click the output once; vanilla expands that one receipt into as many
     // crafts as the grouped grid ingredients allow. Clicking once per craft would
     // return a partial product for a batched request and inflate the click budget.
-    await clickMenu(ctx, 0, 'shift_left');
+    await clickMenu(ctx, 0, 'shift_left', undefined, openedWindowId);
     await waitInventory(ctx, (inv) => itemCount(inv, args.item) >= beforeCount + count, 2000);
     const after = inventory(ctx);
     const gained = itemCount(after, args.item) - beforeCount;
@@ -1343,6 +1347,7 @@ export async function smeltLoad(
           || (now.furnace?.cookProgress ?? 0) > (state.furnace?.cookProgress ?? 0);
         if (!burned) return 0;
         const consumed = Math.max(0, Math.min(take, moved - slotDelta));
+        fuelConsumed += consumed;
         return consumed;
       });
     }
@@ -1485,7 +1490,7 @@ async function loadSlot(
       if (!stack) throw new Error(`missing ${item}`);
       const take = Math.min(missing, stack.count);
       const before = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
-      await click(ctx, stack.invSlot, 'left');
+      await click(ctx, stack.invSlot, 'left', undefined, windowId);
       heldSource = stack.invSlot;
       ensureWindow();
       for (let i = 0; i < take; i += 1) {
@@ -1604,8 +1609,8 @@ export async function stripLog(
   if (!change) {
     return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'no target-cell change event for strip', hud };
   }
-  if (change.actor && ctx.selfName && change.actor !== ctx.selfName) {
-    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target changed by ${change.actor}`, hud };
+  if (!ctx.selfName || !change.actor || change.actor !== ctx.selfName) {
+    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target changed by ${change.actor ?? 'unknown'}`, hud };
   }
   if (normalizeId(change.after.id) !== expectedId) {
     return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target became ${normalizeId(change.after.id)}`, hud };

@@ -27,6 +27,7 @@ export interface WireItem {
   count: number;
   damage?: number;
   max_damage?: number;
+  max_stack?: number;
   enchants?: Record<string, number>;
   custom_name?: string;
   potion?: string;

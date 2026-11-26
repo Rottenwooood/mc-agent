@@ -63,23 +63,27 @@ function windowGuard(bot: any, opts?: WindowOpOpts, boundWindowId?: number): Rec
   return null;
 }
 
-async function sendWithWindowGuard<T>(bot: any, opts: WindowOpOpts | undefined, boundWindowId: number | undefined, send: () => Promise<T>): Promise<T> {
-  const originalWrite = bot._client.write.bind(bot._client);
-  bot._client.write = (name: string, data: any): void => {
-    if (name === 'window_click') {
-      const current = nativeWindow(bot);
-      const expected = opts?.expectedWindowId ?? boundWindowId;
-      if (opts?.signal?.aborted) throw new Error('window click cancelled');
-      if (expected !== undefined && (current?.id !== expected || data?.windowId !== expected)) {
-        throw new Error(`window ${current?.id ?? 'closed'} changed before packet (expected ${expected})`);
-      }
+async function clickWithWindowGuard<T>(bot: any, opts: WindowOpOpts | undefined, boundWindowId: number | undefined, send: () => Promise<T>): Promise<T> {
+  const expected = opts?.expectedWindowId ?? boundWindowId;
+  const check = (click: any): void => {
+    if (opts?.signal?.aborted) throw new Error('window click cancelled');
+    const current = nativeWindow(bot);
+    if (expected !== undefined && (current?.id !== expected || click?.windowId !== expected)) {
+      throw new Error(`window ${current?.id ?? 'closed'} changed before prediction (expected ${expected})`);
     }
-    originalWrite(name, data);
   };
+  const windows = [bot.currentWindow, bot.inventory].filter((w): w is any => !!w && typeof w.acceptClick === 'function');
+  const originals = windows.map((w) => w.acceptClick);
+  windows.forEach((w) => {
+    w.acceptClick = (click: any) => {
+      check(click);
+      return originals[windows.indexOf(w)](click);
+    };
+  });
   try {
     return await send();
   } finally {
-    bot._client.write = originalWrite;
+    windows.forEach((w, i) => { w.acceptClick = originals[i]; });
   }
 }
 
@@ -346,7 +350,7 @@ export class MineflayerBodyAdapter implements BodyPort {
       const m = MODE[mode]!;
       try {
         const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
-        await sendWithWindowGuard(bot, opts, boundWindowId, () => bot.clickWindow(menuSlot, button, m.mode));
+        await clickWithWindowGuard(bot, opts, boundWindowId, () => bot.clickWindow(menuSlot, button, m.mode));
         await sleep(50);
         return ok();
       } catch (e) {

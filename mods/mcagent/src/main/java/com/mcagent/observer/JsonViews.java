@@ -118,6 +118,7 @@ public final class JsonViews {
         if (stack.getMaxDamage() > 0) {
             o.addProperty("max_damage", stack.getMaxDamage());
         }
+        o.addProperty("max_stack", stack.getMaxStackSize());
         Map<Enchantment, Integer> enchants = EnchantmentHelper.getEnchantments(stack);
         if (!enchants.isEmpty()) {
             JsonObject e = new JsonObject();

@@ -29,6 +29,7 @@ export interface BlockSpec {
 export interface ItemMeta {
   damage?: number;
   maxDamage?: number;
+  maxStack?: number;
   enchants?: Record<string, number>;
   customName?: string;
   potion?: string;

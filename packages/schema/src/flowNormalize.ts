@@ -73,9 +73,9 @@ function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
     case 'predicate':
       return { kind: 'predicate', predicate: normalizeExpr(value.predicate, `${path}.predicate`) };
     case 'timer':
-      return { kind: 'timer', afterTicks: Number(value.afterTicks) };
+      return { kind: 'timer', afterTicks: value.afterTicks as unknown as number };
     case 'at_tick':
-      return { kind: 'at_tick', serverTick: Number(value.serverTick) };
+      return { kind: 'at_tick', serverTick: value.serverTick as unknown as number };
     case 'any_of':
       if (!Array.isArray(value.branches)) throw new ExprNormalizationError(path, 'any_of branches must be an array');
       return { kind: 'any_of', branches: value.branches.map((branch, i) => normalizeWatchSpec(branch, `${path}.branches[${i}]`)) };

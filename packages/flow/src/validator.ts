@@ -107,7 +107,10 @@ export class StaticValidator {
         return;
       case 'call': {
         const target = this.resolveFlow?.(stmt.action) ?? stack.get(stmt.action);
-        for (const [k, v] of Object.entries(stmt.args ?? {})) this.expr(v, scope, `${path}.args.${k}`, issues);
+        for (const [k, v] of Object.entries(stmt.args ?? {})) {
+          if (stmt.action === 'watch.add' && k === 'spec') this.watchSpec(v, scope, `${path}.args.${k}`, issues);
+          else this.expr(v, scope, `${path}.args.${k}`, issues);
+        }
         if (stmt.save) scope.add(stmt.save);
         if (target) {
           const supplied = stmt.args ?? {};
@@ -180,6 +183,16 @@ export class StaticValidator {
         if (stmt.finally) this.steps(stmt.finally, new Set(scope), `${path}.finally`, depth + 1, stack, issues);
         return;
     }
+  }
+
+
+  private watchSpec(value: unknown, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
+    const spec = value as { kind?: string; predicate?: Expr; afterTicks?: Expr; serverTick?: Expr; branches?: unknown[] };
+    if (!spec || typeof spec !== 'object') return;
+    if (spec.kind === 'predicate' && spec.predicate) this.expr(spec.predicate, scope, `${path}.predicate`, issues);
+    if (spec.kind === 'timer' && spec.afterTicks !== undefined && typeof spec.afterTicks !== 'number') this.expr(spec.afterTicks, scope, `${path}.afterTicks`, issues);
+    if (spec.kind === 'at_tick' && spec.serverTick !== undefined && typeof spec.serverTick !== 'number') this.expr(spec.serverTick, scope, `${path}.serverTick`, issues);
+    if (spec.kind === 'any_of' && Array.isArray(spec.branches)) spec.branches.forEach((branch, i) => this.watchSpec(branch, scope, `${path}.branches[${i}]`, issues));
   }
 
   private expr(expr: Expr, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {

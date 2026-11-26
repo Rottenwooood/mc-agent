@@ -59,6 +59,12 @@ function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap
   if (Object.keys(record).length === 1 && typeof record.var === 'string') {
     return bound.has(record.var) ? value : evalExpr({ var: record.var }, ctx);
   }
+  if (record.kind === 'timer' && typeof record.afterTicks !== 'number') {
+    return { ...record, afterTicks: evalExpr(record.afterTicks as Expr, ctx) };
+  }
+  if (record.kind === 'at_tick' && typeof record.serverTick !== 'number') {
+    return { ...record, serverTick: evalExpr(record.serverTick as Expr, ctx) };
+  }
   if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by') {
     const inner = new Set(bound);
     if (typeof record.as === 'string') inner.add(record.as);

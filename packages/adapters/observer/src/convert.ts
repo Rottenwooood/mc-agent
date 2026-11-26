@@ -65,6 +65,7 @@ export function itemStack(s: WireItem | null | undefined): ItemStackData | null 
   const meta: ItemMeta = {};
   if (s.damage !== undefined) meta.damage = s.damage;
   if (s.max_damage !== undefined) meta.maxDamage = s.max_damage;
+  if (s.max_stack !== undefined) meta.maxStack = s.max_stack;
   if (s.enchants) meta.enchants = { ...s.enchants };
   if (s.custom_name !== undefined) meta.customName = s.custom_name;
   if (s.potion !== undefined) meta.potion = s.potion;

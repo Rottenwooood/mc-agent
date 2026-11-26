@@ -5,7 +5,8 @@
   "mixins": [
     "BlockItemPlaceMixin",
     "LevelChunkSetBlockMixin",
-    "AbstractFurnaceMenuAccessor"
+    "AbstractFurnaceMenuAccessor",
+    "ServerPlayerGameModeUseMixin"
   ],
   "injectors": {
     "defaultRequire": 1
