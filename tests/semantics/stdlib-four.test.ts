@@ -177,6 +177,7 @@ describe('S14 four special acceptance paths', () => {
   it('act.work.smelt_load registers an async timer-or-dark watcher without holding the body', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 4 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
     const kernel = new FakeKernel(store);
+    store.blocks.set('0,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
     store.window.value = {
       windowId: 2, type: 'minecraft:furnace', carried: null,
       slots: [
@@ -978,40 +979,7 @@ describe('S15 L2 craft and farm target regressions', () => {
 });
 
 
-describe('S15 L2 interaction approach regressions', () => {
-  class ApproachKernel extends FakeKernel {
-    readonly walked: Vec3[] = [];
-    constructor(private readonly approachStore: FakeStore) { super(approachStore); }
-    override async walk(target: Target): Promise<ActionResult> {
-      if (target.kind === 'cell') this.walked.push(target.pos);
-      return actionOk('body.motion.walk');
-    }
-  }
-
-  it('approaches a distant furnace before opening it', async () => {
-    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
-    store.blocks.set('10,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
-    store.window.value = {
-      windowId: 2, type: 'minecraft:furnace', carried: null,
-      slots: [
-        { menuSlot: 0, section: 'input', stack: null },
-        { menuSlot: 1, section: 'fuel', stack: null },
-        { menuSlot: 2, section: 'output', stack: null },
-      ],
-    };
-    const kernel = new ApproachKernel(store);
-    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
-    const result = await stdlib.invoke('act.work.smelt_load', {
-      target: { kind: 'cell', pos: [10, 64, 0] },
-      input: { item: 'minecraft:raw_iron', count: 1 },
-    });
-    expect(result.effectStatus).toBe('pass');
-    expect(kernel.walked).toContainEqual([10, 64, 0]);
-  });
-});
-
-
-describe('S15 L2 mining tool and hazard regressions', () => {
+describe('S15 L2 interaction and furnace regressions', () => {
   class ToolKernel extends FakeKernel {
     readonly selected: number[] = [];
     constructor(private readonly toolStore: FakeStore) { super(toolStore); }
@@ -1051,5 +1019,58 @@ describe('S15 L2 mining tool and hazard regressions', () => {
     const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [0, 64, 0] } });
     expect(result.reason).toBe('blocked_by_obstacle');
     expect(kernel.selected).toHaveLength(0);
+  });
+
+  class ApproachKernel extends FakeKernel {
+    readonly walked: Vec3[] = [];
+    constructor(private readonly approachStore: FakeStore) { super(approachStore); }
+    override async walk(target: Target): Promise<ActionResult> {
+      if (target.kind === 'cell') this.walked.push(target.pos);
+      return actionOk('body.motion.walk');
+    }
+  }
+
+  it('approaches a distant furnace before opening it', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
+    store.blocks.set('10,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new ApproachKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [10, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.walked).toContainEqual([10, 64, 0]);
+  });
+
+  it('uses blast-furnace recipe timing and matches its own lit predicate', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }, { invSlot: 1, item: 'minecraft:coal', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:blast_furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:blast_furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(result.data).toMatchObject({ expectedTicks: 100, furnace: 'minecraft:blast_furnace', recipeKind: 'blasting' });
+    const spec = kernel.watches[0]!.spec as { branches: Array<{ predicate?: { query?: { expect?: { object?: { id?: string } } } } }> };
+    expect(spec.branches[1]!.predicate?.query?.expect?.object?.id).toBe('minecraft:blast_furnace');
   });
 });

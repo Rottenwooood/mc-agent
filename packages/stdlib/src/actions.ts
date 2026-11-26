@@ -104,6 +104,18 @@ function toolRank(item: string): number {
   return 0;
 }
 
+const FURNACE_KINDS: Record<string, { recipeKind: 'smelting' | 'blasting' | 'smoking'; ticks: number }> = {
+  'minecraft:furnace': { recipeKind: 'smelting', ticks: 200 },
+  'minecraft:blast_furnace': { recipeKind: 'blasting', ticks: 100 },
+  'minecraft:smoker': { recipeKind: 'smoking', ticks: 100 },
+};
+
+function furnaceKind(id: string): { id: string; recipeKind: 'smelting' | 'blasting' | 'smoking'; ticks: number } | undefined {
+  const normalized = normalizeId(id);
+  const kind = FURNACE_KINDS[normalized];
+  return kind ? { id: normalized, ...kind } : undefined;
+}
+
 function hazardNeighbor(ctx: L2Context, pos: Vec3): { pos: Vec3; id: string } | undefined {
   for (const d of [[0,0,0],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] as const) {
     const p: Vec3 = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
@@ -1035,6 +1047,10 @@ export async function smeltLoad(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
+  const target = ctx.store.blockAt(pos);
+  if (isUnknown(target)) return fail(tool, hud, 'insufficient_evidence', target.reason);
+  const furnace = furnaceKind(target.value.id);
+  if (!furnace) return fail(tool, hud, 'precondition_failed', `target is not a furnace: ${normalizeId(target.value.id)}`);
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
@@ -1084,21 +1100,21 @@ export async function smeltLoad(
     await ctx.kernel.close();
   }
   const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
-  let cookingTicks = 200;
+  let cookingTicks = furnace.ticks;
   if (args.input) {
     const rec = await ctx.kernel.recipes(args.input.item, { includeSmelting: true });
     const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
-    cookingTicks = recipes.find((r) => r.kind === 'smelting')?.cookingTicks ?? 200;
+    cookingTicks = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks ?? furnace.ticks;
   }
   const ticks = Math.max(1, Math.max(1, loadedInput) * cookingTicks);
   ctx.kernel.addWatch(watchId, {
     kind: 'any_of',
     branches: [
       { kind: 'timer', afterTicks: ticks },
-      { kind: 'predicate', predicate: { query: { kind: 'match_block', pos: { array: [pos[0], pos[1], pos[2]] }, expect: { object: { id: 'minecraft:furnace', props: { object: { lit: 'false' } } } } } } },
+      { kind: 'predicate', predicate: { query: { kind: 'match_block', pos: { array: [pos[0], pos[1], pos[2]] }, expect: { object: { id: furnace.id, props: { object: { lit: 'false' } } } } } } },
     ],
   }, 'notify');
-  return ok(tool, hud, { watchId, expectedTicks: ticks });
+  return ok(tool, hud, { watchId, expectedTicks: ticks, furnace: furnace.id, recipeKind: furnace.recipeKind });
 }
 
 export async function smeltTake(
@@ -1109,6 +1125,10 @@ export async function smeltTake(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
+  const target = ctx.store.blockAt(pos);
+  if (isUnknown(target)) return fail(tool, hud, 'insufficient_evidence', target.reason);
+  const furnace = furnaceKind(target.value.id);
+  if (!furnace) return fail(tool, hud, 'precondition_failed', `target is not a furnace: ${normalizeId(target.value.id)}`);
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');

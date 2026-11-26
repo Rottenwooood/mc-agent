@@ -105,6 +105,7 @@ if (bp.effectStatus !== 'pass' || placed.join('|') !== '0,64,0|1,64,0') throw ne
 console.log('ok   blueprint3d expanded, placed and asserted');
 
 const smeltStore = new Store([{ invSlot: 0, item: 'minecraft:raw_iron', count: 4 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
+smeltStore.blocks.set('0,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
 smeltStore.window.value = {
   windowId: 2, type: 'minecraft:furnace', carried: null,
   slots: [
