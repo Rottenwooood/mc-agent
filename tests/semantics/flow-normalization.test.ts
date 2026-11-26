@@ -31,6 +31,24 @@ describe('Flow Expr normalization', () => {
     expect(evalNoWorld({ op: 'range', args: [6, 2] })).toEqual([]);
   });
 
+  it('validates flow call depth across definitions and rejects cycles', () => {
+    const chain: Record<string, FlowProgram> = {};
+    for (let i = 0; i < 10; i += 1) {
+      chain[`lib.agent.f${i}`] = {
+        name: `lib.agent.f${i}`,
+        steps: [{ op: 'call', action: i === 9 ? 'body.motion.walk' : `lib.agent.f${i + 1}` }],
+      };
+    }
+    const names = new Set([...Object.keys(chain), 'body.motion.walk']);
+    const validator = new StaticValidator(names, (name) => chain[name]);
+    expect(() => validator.validate(chain['lib.agent.f0']!)).toThrow(/depth exceeds 8/);
+
+    const a: FlowProgram = { name: 'lib.agent.a', steps: [{ op: 'call', action: 'lib.agent.b' }] };
+    const b: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'call', action: 'lib.agent.a' }] };
+    const cyclic = new StaticValidator(new Set(['lib.agent.a', 'lib.agent.b']), (name) => ({ 'lib.agent.a': a, 'lib.agent.b': b })[name]);
+    expect(() => cyclic.validate(a)).toThrow(/cyclic flow call/);
+  });
+
   it('normalizes the real seed and get_wood assets before validation', () => {
     const seed = JSON.parse(readFileSync('scenarios/actions.seed.json', 'utf8')) as {
       actions: Array<{ name: string; versions: Array<{ program: FlowProgram }> }>;

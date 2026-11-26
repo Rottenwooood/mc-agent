@@ -462,7 +462,10 @@ export class ResidentRuntime {
   }
 
   private validator(): StaticValidator {
-    return new StaticValidator(new Set([...this.invoker.names, ...this.library.list().map((a) => a.name)]));
+    return new StaticValidator(
+      new Set([...this.invoker.names, ...this.library.list().map((a) => a.name)]),
+      (name) => this.library.version(name)?.program,
+    );
   }
 
   private programFrom(args: Record<string, unknown>): FlowProgram | null {

@@ -14,9 +14,13 @@ export class FlowValidationError extends Error {
 }
 
 const PARAM_KINDS = new Set(['string', 'number', 'integer', 'boolean', 'vec3', 'cardinal_dir', 'block_spec', 'target', 'guard_spec', 'array', 'object']);
+const MAX_DEPTH = 8;
 
 export class StaticValidator {
-  constructor(private readonly actions: ReadonlySet<string>) {}
+  constructor(
+    private readonly actions: ReadonlySet<string>,
+    private readonly resolveFlow?: (name: string) => FlowProgram | undefined,
+  ) {}
 
   validate(program: FlowProgram): FlowProgram {
     const issues: FlowValidationIssue[] = [];
@@ -30,13 +34,32 @@ export class StaticValidator {
       }
       throw e;
     }
-    for (const [name, schema] of Object.entries(normalized.params ?? {})) this.param(schema, `params.${name}`, issues);
-    const scope = new Set(Object.keys(normalized.params ?? {}));
-    for (const [i, expr] of (normalized.preconditions ?? []).entries()) this.expr(expr, scope, `preconditions[${i}]`, issues);
-    this.steps(normalized.steps, scope, 'steps', 0, issues);
-    for (const [i, expr] of (normalized.postconditions ?? []).entries()) this.expr(expr, scope, `postconditions[${i}]`, issues);
+    const stack = new Map<string, FlowProgram>();
+    if (normalized.name) stack.set(normalized.name, normalized);
+    this.definition(normalized, '', 0, stack, issues);
     if (issues.length > 0) throw new FlowValidationError(issues);
     return normalized;
+  }
+
+  private definition(
+    program: FlowProgram,
+    path: string,
+    depth: number,
+    stack: Map<string, FlowProgram>,
+    issues: FlowValidationIssue[],
+  ): void {
+    const prefix = path.length > 0 ? `${path}.` : '';
+    for (const [name, schema] of Object.entries(program.params ?? {})) {
+      this.param(schema, `${prefix}params.${name}`, issues);
+    }
+    const scope = new Set(Object.keys(program.params ?? {}));
+    for (const [i, expr] of (program.preconditions ?? []).entries()) {
+      this.expr(expr, scope, `${prefix}preconditions[${i}]`, issues);
+    }
+    this.steps(program.steps, scope, `${prefix}steps`, depth, stack, issues);
+    for (const [i, expr] of (program.postconditions ?? []).entries()) {
+      this.expr(expr, scope, `${prefix}postconditions[${i}]`, issues);
+    }
   }
 
   private param(schema: ParamSchema, path: string, issues: FlowValidationIssue[]): void {
@@ -45,27 +68,65 @@ export class StaticValidator {
     if (schema.kind === 'object') for (const [k, v] of Object.entries(schema.properties)) this.param(v, `${path}.${k}`, issues);
   }
 
-  private steps(stmts: Stmt[], scope: Set<string>, path: string, depth: number, issues: FlowValidationIssue[]): void {
-    if (depth > 8) {
+  private steps(
+    stmts: Stmt[],
+    scope: Set<string>,
+    path: string,
+    depth: number,
+    stack: Map<string, FlowProgram>,
+    issues: FlowValidationIssue[],
+  ): void {
+    if (depth > MAX_DEPTH) {
       issues.push({ path, message: 'nesting depth exceeds 8' });
       return;
     }
-    for (const [i, stmt] of stmts.entries()) this.stmt(stmt, scope, `${path}[${i}]`, depth, issues);
+    for (const [i, stmt] of stmts.entries()) this.stmt(stmt, scope, `${path}[${i}]`, depth, stack, issues);
   }
 
-  private stmt(stmt: Stmt, scope: Set<string>, path: string, depth: number, issues: FlowValidationIssue[]): void {
+  private stmt(
+    stmt: Stmt,
+    scope: Set<string>,
+    path: string,
+    depth: number,
+    stack: Map<string, FlowProgram>,
+    issues: FlowValidationIssue[],
+  ): void {
     switch (stmt.op) {
       case 'let':
         this.expr(stmt.value, scope, `${path}.value`, issues);
         scope.add(stmt.name);
         return;
-      case 'call':
-        if (!this.actions.has(stmt.action)) issues.push({ path, message: `unknown action ${stmt.action}` });
+      case 'call': {
+        const target = this.resolveFlow?.(stmt.action) ?? stack.get(stmt.action);
         for (const [k, v] of Object.entries(stmt.args ?? {})) this.expr(v, scope, `${path}.args.${k}`, issues);
         if (stmt.save) scope.add(stmt.save);
+        if (target) {
+          if (stack.has(stmt.action)) {
+            issues.push({ path, message: `cyclic flow call ${stmt.action}` });
+          } else if (depth + 1 > MAX_DEPTH) {
+            issues.push({ path, message: 'flow nesting depth exceeds 8' });
+          } else {
+            let normalizedTarget: FlowProgram;
+            try {
+              normalizedTarget = normalizeFlowProgram(target);
+            } catch (e) {
+              if (e instanceof ExprNormalizationError) {
+                issues.push({ path: `${path}.flow`, message: e.message });
+                return;
+              }
+              throw e;
+            }
+            const innerStack = new Map(stack);
+            innerStack.set(stmt.action, normalizedTarget);
+            this.definition(normalizedTarget, `${path}.flow`, depth + 1, innerStack, issues);
+          }
+        } else if (!this.actions.has(stmt.action)) {
+          issues.push({ path, message: `unknown action ${stmt.action}` });
+        }
         return;
+      }
       case 'seq':
-        this.steps(stmt.steps, scope, `${path}.steps`, depth + 1, issues);
+        this.steps(stmt.steps, scope, `${path}.steps`, depth + 1, stack, issues);
         return;
       case 'for_each': {
         if (stmt.maxRetries !== undefined && (stmt.maxRetries < 0 || stmt.maxRetries > 3)) issues.push({ path, message: 'maxRetries must be 0..3' });
@@ -73,35 +134,35 @@ export class StaticValidator {
         const inner = new Set(scope);
         inner.add(stmt.as);
         if (stmt.indexAs) inner.add(stmt.indexAs);
-        this.steps(stmt.body, inner, `${path}.body`, depth + 1, issues);
+        this.steps(stmt.body, inner, `${path}.body`, depth + 1, stack, issues);
         return;
       }
       case 'loop':
         this.expr(stmt.maxIters, scope, `${path}.maxIters`, issues);
         if (stmt.until) this.expr(stmt.until, scope, `${path}.until`, issues);
-        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, stack, issues);
         return;
       case 'branch':
         this.expr(stmt.cond, scope, `${path}.cond`, issues);
-        this.steps(stmt.then, new Set(scope), `${path}.then`, depth + 1, issues);
-        if (stmt.else) this.steps(stmt.else, new Set(scope), `${path}.else`, depth + 1, issues);
-        if (Array.isArray(stmt.onUnknown)) this.steps(stmt.onUnknown, new Set(scope), `${path}.onUnknown`, depth + 1, issues);
+        this.steps(stmt.then, new Set(scope), `${path}.then`, depth + 1, stack, issues);
+        if (stmt.else) this.steps(stmt.else, new Set(scope), `${path}.else`, depth + 1, stack, issues);
+        if (Array.isArray(stmt.onUnknown)) this.steps(stmt.onUnknown, new Set(scope), `${path}.onUnknown`, depth + 1, stack, issues);
         return;
       case 'assert':
         this.expr(stmt.predicate, scope, `${path}.predicate`, issues);
         if (stmt.onFail === 'recover' && (!stmt.recover || stmt.recover.length === 0)) issues.push({ path, message: 'recover is required' });
-        if (stmt.recover) this.steps(stmt.recover, new Set(scope), `${path}.recover`, depth + 1, issues);
+        if (stmt.recover) this.steps(stmt.recover, new Set(scope), `${path}.recover`, depth + 1, stack, issues);
         return;
       case 'guard':
         for (const [i, g] of stmt.invariants.entries()) this.expr(g.when, scope, `${path}.invariants[${i}]`, issues);
         if (stmt.extraInvariants) this.expr(stmt.extraInvariants, scope, `${path}.extraInvariants`, issues);
-        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
-        if (stmt.onTrip) this.steps(stmt.onTrip, new Set(scope), `${path}.onTrip`, depth + 1, issues);
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, stack, issues);
+        if (stmt.onTrip) this.steps(stmt.onTrip, new Set(scope), `${path}.onTrip`, depth + 1, stack, issues);
         return;
       case 'try':
-        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, issues);
-        if (stmt.catch) this.steps(stmt.catch, new Set(scope), `${path}.catch`, depth + 1, issues);
-        if (stmt.finally) this.steps(stmt.finally, new Set(scope), `${path}.finally`, depth + 1, issues);
+        this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, stack, issues);
+        if (stmt.catch) this.steps(stmt.catch, new Set(scope), `${path}.catch`, depth + 1, stack, issues);
+        if (stmt.finally) this.steps(stmt.finally, new Set(scope), `${path}.finally`, depth + 1, stack, issues);
         return;
     }
   }

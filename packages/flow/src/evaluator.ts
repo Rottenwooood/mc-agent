@@ -69,7 +69,7 @@ export class FlowEvaluator {
 
   constructor(private readonly opts: FlowEvaluatorOptions) {
     this.knownActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
-    this.validator = new StaticValidator(this.knownActions);
+    this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name));
     this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
     this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
     this.hud = opts.hud;
