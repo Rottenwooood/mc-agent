@@ -35,6 +35,22 @@ function abortedFailure(ctx: L2Context): { reason: ActionResult['reason'] & stri
   };
 }
 
+async function approach(
+  ctx: L2Context,
+  tool: string,
+  hud: AmbientHud,
+  pos: Vec3,
+  range = 3.5,
+): Promise<RawExecutionResult | undefined> {
+  const self = ctx.store.self?.value;
+  if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
+  const distance = Math.hypot(self.pos[0] - pos[0] - 0.5, self.pos[1] - pos[1], self.pos[2] - pos[2] - 0.5);
+  if (distance <= range) return undefined;
+  const nav = await goto(ctx, { target: { kind: 'cell', pos }, range });
+  if (succeeded(nav)) return undefined;
+  return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach target');
+}
+
 function playerMenuSlot(invSlot: number): number {
   if (invSlot === 39) return INVENTORY_MENU.armor.head;
   if (invSlot === 38) return INVENTORY_MENU.armor.chest;
@@ -347,6 +363,8 @@ export async function transfer(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'container target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open container');
   if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
@@ -410,6 +428,8 @@ export async function enchant(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'enchanting table target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open enchanting table');
   if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'enchant window did not open');
@@ -439,6 +459,8 @@ export async function anvil(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'anvil target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open anvil');
   if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'anvil window did not open');
@@ -566,10 +588,9 @@ export async function placeBlock(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
-  const self0 = ctx.store.self?.value;
-  if (args.autoApproach !== false && self0 && Math.hypot(self0.pos[0] - pos[0] - 0.5, self0.pos[1] - pos[1], self0.pos[2] - pos[2] - 0.5) > 4.5) {
-    const nav = await ctx.kernel.walk({ kind: 'cell', pos }, 3.5);
-    if (!succeeded(nav)) return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach placement');
+  if (args.autoApproach !== false) {
+    const approached = await approach(ctx, tool, hud, pos);
+    if (approached) return approached;
   }
   const current = ctx.store.blockAt(pos);
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
@@ -673,11 +694,8 @@ export async function mineBlock(
     if (!succeeded(equipped) && args.equipBest) return equipped;
   }
   if (args.autoApproach !== false) {
-    const self = ctx.store.self?.value;
-    if (self && Math.hypot(self.pos[0] - pos[0], self.pos[1] - pos[1], self.pos[2] - pos[2]) > 4.5) {
-      const nav = await ctx.kernel.walk({ kind: 'cell', pos }, 3.5);
-      if (!succeeded(nav)) return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach');
-    }
+    const approached = await approach(ctx, tool, hud, pos);
+    if (approached) return approached;
   }
   const ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
   if (isUnknown(ray)) return fail(tool, hud, 'insufficient_evidence', ray.reason);
@@ -797,7 +815,7 @@ export async function goto(
     }
     const floor = ctx.store.blockAt([next[0], next[1] - 1, next[2]]);
     if (!isUnknown(floor) && AIR.has(normalizeId(floor.value.id))) {
-      const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: 'minecraft:cobblestone' } });
+      const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: 'minecraft:cobblestone' }, autoApproach: false });
       if (!succeeded(placed)) return placed;
     }
     const step = await ctx.kernel.walk({ kind: 'cell', pos: next }, 0.45);
@@ -841,6 +859,8 @@ export async function craft(
       }
     }
     if (!tablePos) return { ...fail(tool, hud, 'precondition_failed', 'crafting table required'), failedPhase: 'acquire_table' };
+    const approached = await approach(ctx, tool, hud, tablePos);
+    if (approached) return { ...approached, failedPhase: 'acquire_table' };
     const opened = await ctx.kernel.useBlock(tablePos, 'up');
     if (!succeeded(opened)) return { ...fail(tool, opened.hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open table'), failedPhase: 'acquire_table' };
     const ready = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
@@ -955,6 +975,8 @@ export async function smeltLoad(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open furnace');
   const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
@@ -1027,6 +1049,8 @@ export async function smeltTake(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open furnace');
   const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
@@ -1165,6 +1189,8 @@ export async function farmTill(ctx: L2Context, args: { target: Target }): Promis
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const equipped = await equip(ctx, { item: { kind: 'any_of', ids: ['minecraft:wooden_hoe', 'minecraft:stone_hoe', 'minecraft:iron_hoe', 'minecraft:diamond_hoe', 'minecraft:netherite_hoe'] } });
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
@@ -1180,6 +1206,8 @@ export async function farmPlant(ctx: L2Context, args: { target: Target; seed: st
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const approached = await approach(ctx, tool, hud, pos);
+  if (approached) return approached;
   const equipped = await equip(ctx, { item: args.seed });
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
@@ -1198,6 +1226,6 @@ export async function farmHarvest(ctx: L2Context, args: { target: Target }): Pro
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
-  const mined = await mineBlock(ctx, { target: { kind: 'cell', pos }, autoApproach: false, breakThrough: false });
+  const mined = await mineBlock(ctx, { target: { kind: 'cell', pos }, breakThrough: false });
   return { ...mined, tool };
 }

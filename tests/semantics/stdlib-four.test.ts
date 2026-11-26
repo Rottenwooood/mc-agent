@@ -976,3 +976,36 @@ describe('S15 L2 craft and farm target regressions', () => {
     expect(result.data).toMatchObject({ crop: 'minecraft:wheat', cropPos: [0, 65, 0] });
   });
 });
+
+
+describe('S15 L2 interaction approach regressions', () => {
+  class ApproachKernel extends FakeKernel {
+    readonly walked: Vec3[] = [];
+    constructor(private readonly approachStore: FakeStore) { super(approachStore); }
+    override async walk(target: Target): Promise<ActionResult> {
+      if (target.kind === 'cell') this.walked.push(target.pos);
+      return actionOk('body.motion.walk');
+    }
+  }
+
+  it('approaches a distant furnace before opening it', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }, { invSlot: 1, item: 'minecraft:oak_log', count: 1 }]);
+    store.blocks.set('10,64,0', { id: 'minecraft:furnace', props: { lit: 'false' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new ApproachKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [10, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.walked).toContainEqual([10, 64, 0]);
+  });
+});
