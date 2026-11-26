@@ -44,5 +44,19 @@ describe('ParamSchema shared expansion and validation', () => {
     expect(validateParamValue(closed, {})).toBe(false);
     expect(validateParamValue(closed, { amount: 1, extra: true })).toBe(false);
     expect(validateFlowParams({ amount: { kind: 'integer', required: true, default: 1 } }, {})).toMatch(/missing/);
+
+    const block: ParamSchema = { kind: 'block_spec' };
+    const waterlogged = {
+      id: 'minecraft:oak_stairs',
+      props: { facing: 'north', waterlogged: 'true' },
+      fluid: { amount: 1, falling: false, source: true },
+    };
+    expect(validateParamValue(block, waterlogged)).toBe(true);
+    const blockJson = paramSchemaToJsonSchema(block);
+    const blockProps = blockJson.properties as Record<string, Record<string, unknown>>;
+    expect(blockProps.props?.additionalProperties).toEqual({ type: 'string' });
+    expect(blockProps.fluid?.required).toEqual(['amount', 'falling', 'source']);
+    expect(validateParamValue(block, { ...waterlogged, extra: true })).toBe(false);
+    expect(validateParamValue(block, { id: 'minecraft:stone', props: { bad: 1 } })).toBe(false);
   });
 });

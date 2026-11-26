@@ -38,9 +38,10 @@ export function validateParamValue(schema: ParamSchema, value: unknown): boolean
       return typeof value === 'string' && ['north', 'east', 'south', 'west'].includes(value);
     case 'block_spec':
       return isRecord(value)
-        && Object.keys(value).every((key) => key === 'id' || key === 'props')
+        && Object.keys(value).every((key) => key === 'id' || key === 'props' || key === 'fluid')
         && typeof value.id === 'string'
-        && (value.props === undefined || isRecord(value.props));
+        && (value.props === undefined || (isRecord(value.props) && Object.values(value.props).every((v) => typeof v === 'string')))
+        && (value.fluid === undefined || validFluid(value.fluid));
     case 'target':
     case 'guard_spec':
       return isRecord(value);
@@ -107,7 +108,17 @@ function innerSchema(schema: ParamSchema): JsonSchema {
         type: 'object',
         properties: {
           id: { type: 'string' },
-          props: { type: 'object', additionalProperties: true },
+          props: { type: 'object', additionalProperties: { type: 'string' } },
+          fluid: {
+            type: 'object',
+            properties: {
+              amount: { type: 'number' },
+              falling: { type: 'boolean' },
+              source: { type: 'boolean' },
+            },
+            required: ['amount', 'falling', 'source'],
+            additionalProperties: false,
+          },
         },
         required: ['id'],
         additionalProperties: false,
@@ -143,6 +154,14 @@ function innerSchema(schema: ParamSchema): JsonSchema {
     default:
       return {};
   }
+}
+
+function validFluid(value: unknown): boolean {
+  return isRecord(value)
+    && Object.keys(value).every((key) => key === 'amount' || key === 'falling' || key === 'source')
+    && typeof value.amount === 'number' && Number.isFinite(value.amount)
+    && typeof value.falling === 'boolean'
+    && typeof value.source === 'boolean';
 }
 
 function withMeta(schema: JsonSchema, source: ParamSchema): JsonSchema {
