@@ -11,7 +11,7 @@ import type {
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { deltaHasChange } from '@mc-agent/schema';
+import { deltaHasChange, validateFlowParams } from '@mc-agent/schema';
 import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
@@ -167,7 +167,7 @@ export class FlowEvaluator {
       if (e instanceof FlowValidationError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', e.message);
       throw e;
     }
-    const argError = validateArgs(prog.params, params);
+    const argError = validateFlowParams(prog.params, params);
     if (argError) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', argError);
     const vars = new Map<string, unknown>(Object.entries(defaults(prog.params, params)));
     if (prog.steps.length === 0) return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', 'flow has no steps');
@@ -254,7 +254,7 @@ export class FlowEvaluator {
         let result: FlowActionResult;
         if (this.flows.has(stmt.action)) {
           const sub = this.flows.get(stmt.action)!;
-          const argError = validateArgs(sub.params, args);
+          const argError = validateFlowParams(sub.params, args);
           if (argError) return { failed: true, reason: 'precondition_failed' };
           const subVars = new Map<string, unknown>(Object.entries(defaults(sub.params, args)));
           for (const [i, expr] of (sub.preconditions ?? []).entries()) {
@@ -479,33 +479,6 @@ function actionSucceeded(result: FlowActionResult): boolean {
 
 function isGuard(value: unknown): value is GuardSpec {
   return !!value && typeof value === 'object' && 'id' in value && 'when' in value;
-}
-
-function validateArgs(params: Record<string, ParamSchema> | undefined, args: Record<string, unknown>): string | null {
-  for (const [name, schema] of Object.entries(params ?? {})) {
-    if (args[name] === undefined) {
-      if (schema.required && schema.default === undefined) return `missing parameter ${name}`;
-      continue;
-    }
-    const value = args[name];
-    if (schema.nullable && value === null) continue;
-    if (!validParam(schema, value)) return `invalid parameter ${name}`;
-  }
-  return null;
-}
-
-function validParam(schema: ParamSchema, value: unknown): boolean {
-  switch (schema.kind) {
-    case 'string': return typeof value === 'string' && (!schema.enum || schema.enum.includes(value));
-    case 'number': return typeof value === 'number' && Number.isFinite(value);
-    case 'integer': return Number.isInteger(value);
-    case 'boolean': return typeof value === 'boolean';
-    case 'vec3': return Array.isArray(value) && value.length === 3 && value.every((v) => typeof v === 'number');
-    case 'cardinal_dir': return typeof value === 'string' && ['north', 'east', 'south', 'west'].includes(value);
-    case 'array': return Array.isArray(value) && value.every((v) => validParam(schema.items, v));
-    case 'object': return !!value && typeof value === 'object' && Object.entries(schema.properties).every(([k, v]) => validParam(v, (value as Record<string, unknown>)[k]));
-    default: return value !== undefined;
-  }
 }
 
 function defaults(params: Record<string, ParamSchema> | undefined, args: Record<string, unknown>): Record<string, unknown> {

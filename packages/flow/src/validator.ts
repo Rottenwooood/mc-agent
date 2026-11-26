@@ -1,5 +1,5 @@
 import type { Expr, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
-import { ExprNormalizationError, normalizeFlowProgram } from '@mc-agent/schema';
+import { ExprNormalizationError, normalizeFlowProgram, paramSchemaToJsonSchema } from '@mc-agent/schema';
 
 export interface FlowValidationIssue {
   path: string;
@@ -63,7 +63,16 @@ export class StaticValidator {
   }
 
   private param(schema: ParamSchema, path: string, issues: FlowValidationIssue[]): void {
-    if (!PARAM_KINDS.has(schema.kind)) issues.push({ path, message: `unknown param kind ${schema.kind}` });
+    if (!PARAM_KINDS.has(schema.kind)) {
+      issues.push({ path, message: `unknown param kind ${schema.kind}` });
+      return;
+    }
+    try {
+      paramSchemaToJsonSchema(schema);
+    } catch (e) {
+      issues.push({ path, message: String((e as Error)?.message ?? e) });
+      return;
+    }
     if (schema.kind === 'array') this.param(schema.items, `${path}.items`, issues);
     if (schema.kind === 'object') for (const [k, v] of Object.entries(schema.properties)) this.param(v, `${path}.${k}`, issues);
   }

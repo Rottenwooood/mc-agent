@@ -6,9 +6,9 @@ import type {
   BodyPort,
   FlowBudget,
   FlowProgram,
-  ParamSchema,
   WorldPort,
 } from '@mc-agent/schema';
+import { paramSchemaToJsonSchema } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { KernelRuntime } from '@mc-agent/kernel';
 import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS } from '@mc-agent/flow';
@@ -41,29 +41,8 @@ const target = {
 };
 const report = { enum: ['detail', 'compact'], default: 'detail' };
 
-function paramJson(schema: ParamSchema): Record<string, unknown> {
-  switch (schema.kind) {
-    case 'string': return { type: 'string', ...(schema.enum ? { enum: [...schema.enum] } : {}), ...(schema.description ? { description: schema.description } : {}), ...(schema.default !== undefined ? { default: schema.default } : {}) };
-    case 'number':
-    case 'integer': return { type: schema.kind === 'integer' ? 'integer' : 'number', ...(schema.min !== undefined ? { minimum: schema.min } : {}), ...(schema.max !== undefined ? { maximum: schema.max } : {}), ...(schema.default !== undefined ? { default: schema.default } : {}) };
-    case 'boolean': return { type: 'boolean', ...(schema.default !== undefined ? { default: schema.default } : {}) };
-    case 'vec3': return vec3;
-    case 'cardinal_dir': return { enum: ['north', 'east', 'south', 'west', 'up', 'down'] };
-    case 'block_spec': return { type: 'object', additionalProperties: true };
-    case 'target': return target;
-    case 'guard_spec': return { type: 'object', additionalProperties: true };
-    case 'array': return { type: 'array', items: paramJson(schema.items), ...(schema.maxItems !== undefined ? { maxItems: schema.maxItems } : {}) };
-    case 'object': {
-      const props = Object.fromEntries(Object.entries(schema.properties).map(([k, v]) => [k, paramJson(v)]));
-      const required = Object.entries(schema.properties).filter(([, v]) => (v as { required?: boolean }).required === true).map(([k]) => k);
-      return { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false };
-    }
-    default: return {};
-  }
-}
-
 function flowSchema(program: FlowProgram | undefined): Record<string, unknown> {
-  const props = Object.fromEntries(Object.entries(program?.params ?? {}).map(([k, v]) => [k, paramJson(v)]));
+  const props = Object.fromEntries(Object.entries(program?.params ?? {}).map(([k, v]) => [k, paramSchemaToJsonSchema(v)]));
   const required = Object.entries(program?.params ?? {}).filter(([, v]) => (v as { required?: boolean }).required === true).map(([k]) => k);
   return object({ ...props, report }, required);
 }
