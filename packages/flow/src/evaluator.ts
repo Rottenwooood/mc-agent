@@ -303,8 +303,12 @@ export class FlowEvaluator {
         try {
           const out = await this.execSteps(stmt.body, vars, tool);
           const unsafe = this.opts.guards?.safetyCheck();
-          const tripped = out.result?.reason === 'guard_tripped' || out.result?.controlStatus === 'interrupted' ||
-            (out.failed && unsafe !== undefined && !unsafe.safe);
+          const detail = out.result?.reasonDetail;
+          const localGuardTrip = out.result?.reason === 'guard_tripped' &&
+            (!detail || detail.startsWith(`${id}/`) || detail.startsWith(`${id}:`));
+          const localSafetyTrip = out.failed && unsafe !== undefined && !unsafe.safe &&
+            (unsafe.detail?.startsWith(`${id}/`) === true);
+          const tripped = localGuardTrip || localSafetyTrip;
           if (tripped) {
             // The triggering scope must not block its own onTrip rescue; other scopes and
             // the kernel safety baseline remain active.
@@ -360,6 +364,10 @@ export class FlowEvaluator {
       return this.activeLease
         ? await this.activeLease.runCleanup(3, `flow.cleanup:${tool}`, run)
         : await run(new AbortController().signal);
+    } catch {
+      // A preemption without a physical stop acknowledgement must keep its original
+      // interrupted result and must not run recovery side effects.
+      return { failed: true, reason: 'backend_error' };
     } finally {
       this.activeSignal = savedSignal;
       this.startWall = savedWall;

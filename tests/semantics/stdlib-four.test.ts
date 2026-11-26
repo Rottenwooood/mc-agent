@@ -299,27 +299,74 @@ describe('S14 review regressions', () => {
     const body = new FakeBodyPort();
     const lease = new BodyLease(body);
     let aborted = false;
+    let cleanupRan = false;
     const flow = new FlowEvaluator({
       store: store as unknown as WorldStore,
       actions: {
-        names: ['x'], has: () => true,
-        invoke: async (_name, _args, opts) => new Promise((resolve) => {
-          if (opts?.signal?.aborted) { aborted = true; resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud }); return; }
-          opts?.signal?.addEventListener('abort', () => {
-            aborted = true;
-            resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud });
-          }, { once: true });
-        }),
+        names: ['x', 'cleanup'], has: () => true,
+        invoke: async (name, _args, opts) => {
+          if (name === 'cleanup') { cleanupRan = true; return actionOk(name); }
+          return new Promise((resolve) => {
+            if (opts?.signal?.aborted) { aborted = true; resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud }); return; }
+            opts?.signal?.addEventListener('abort', () => {
+              aborted = true;
+              resolve({ tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud });
+            }, { once: true });
+          });
+        },
       },
       hud, lease, budget: { maxTicks: 1, maxWallMs: 1000 },
     });
-    const running = flow.run({ steps: [{ op: 'call', action: 'x' }] });
+    const running = flow.run({
+      steps: [{
+        op: 'guard', invariants: [{ id: 'healthy', when: true }],
+        body: [{ op: 'call', action: 'x' }],
+        onTrip: [{ op: 'call', action: 'cleanup' }],
+      }],
+    });
     await new Promise((r) => setTimeout(r, 20));
     store.emitTick(101);
     const result = await running;
     expect(result.controlStatus).toBe('interrupted');
     expect(result.reason).toBe('budget_exceeded');
     expect(aborted).toBe(true);
+    expect(cleanupRan).toBe(false);
+    expect(body.stopCalls).toBeGreaterThan(0);
+  });
+
+  it('skips cleanup when the physical stop is rejected', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    body.stopError = new Error('connection lost');
+    const lease = new BodyLease(body);
+    let cleanupRan = false;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x', 'cleanup'], has: () => true,
+        invoke: async (name, _args, opts) => {
+          if (name === 'cleanup') { cleanupRan = true; return actionOk(name); }
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) { resolve(); return; }
+            opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud };
+        },
+      },
+      hud, lease,
+    });
+    const trip = setTimeout(() => { void lease.preempt(1, 'guard_tripped', 'test guard').catch(() => {}); }, 10);
+    const result = await flow.run({
+      steps: [{
+        op: 'guard', invariants: [{ id: 'hp', when: true }],
+        body: [{ op: 'call', action: 'x' }],
+        onTrip: [{ op: 'call', action: 'cleanup' }],
+      }],
+    });
+    clearTimeout(trip);
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+    expect(cleanupRan).toBe(false);
     expect(body.stopCalls).toBeGreaterThan(0);
   });
   it('gives guard onTrip a fresh non-aborted cleanup signal', async () => {
@@ -349,7 +396,7 @@ describe('S14 review regressions', () => {
       hud, lease,
     });
     const t0 = Date.now();
-    const trip = setTimeout(() => { void lease.preempt(1, 'guard_tripped', 'test guard'); }, 10);
+    const trip = setTimeout(() => { void lease.preempt(1, 'guard_tripped', 'test guard').catch(() => {}); }, 10);
     const result = await flow.run({
       steps: [{
         op: 'guard', invariants: [{ id: 'hp', when: true }],

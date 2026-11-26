@@ -42,7 +42,7 @@ export class BodyLease {
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
   private barrierOwner: LeaseEntry | null = null;
-  private stopAck: Promise<void> | null = null;
+  private stopAck: { promise: Promise<boolean>; error?: unknown } | null = null;
   private readonly scopeContext = new AsyncLocalStorage<true>();
 
   constructor(private readonly body: BodyPort) {}
@@ -143,8 +143,12 @@ export class BodyLease {
     const original = this.current;
     if (!original || !original.controller.signal.aborted) return this.runScoped(priority, label, fn);
     // A preemption's barrier also waits for the outer flow scope, so cleanup may only
-    // wait for the physical stop acknowledgement here.
-    if (this.stopAck) await withTimeout(this.stopAck, 2000, 'body stop timed out');
+    // wait for the physical stop acknowledgement here. A failed stop must remain failed:
+    // no cleanup with body side effects may run without that acknowledgement.
+    if (this.stopAck) {
+      const ok = await withTimeout(this.stopAck.promise, 2000, 'body stop timed out');
+      if (!ok) throw new Error('body stop was not acknowledged');
+    }
     const controller = new AbortController();
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
@@ -186,13 +190,20 @@ export class BodyLease {
   }
 
   private async hardStop(entry: LeaseEntry): Promise<void> {
-    const stop = this.body.motion.stop();
-    this.stopAck = stop;
-    try {
-      await withTimeout(Promise.all([stop, entry.done]), 2000, 'body stop timed out');
-    } finally {
-      if (this.stopAck === stop) this.stopAck = null;
+    const ack: { promise: Promise<boolean>; error?: unknown } = { promise: Promise.resolve(false) };
+    ack.promise = this.body.motion.stop().then(
+      () => true,
+      (error: unknown) => {
+        ack.error = error;
+        return false;
+      },
+    );
+    this.stopAck = ack;
+    const ok = await withTimeout(ack.promise, 2000, 'body stop timed out');
+    if (!ok) {
+      throw ack.error instanceof Error ? ack.error : new Error('body stop was not acknowledged');
     }
+    await withTimeout(entry.done, 2000, 'body stop timed out');
   }
 
   private async stopOnly(): Promise<void> {
