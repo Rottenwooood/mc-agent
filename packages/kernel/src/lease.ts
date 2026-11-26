@@ -130,6 +130,34 @@ export class BodyLease {
     }
   }
 
+  /**
+   * Short cleanup scope after a preemption. The original lease is aborted, so cleanup gets
+   * one fresh controller on the same single BodyLease and restores the original owner.
+   */
+  async runCleanup<T>(
+    priority: LeasePriority,
+    label: string,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    const original = this.current;
+    if (!original || !original.controller.signal.aborted) return this.runScoped(priority, label, fn);
+    const controller = new AbortController();
+    const entry: LeaseEntry = {
+      id: `cleanup-${this.nextId++}`,
+      priority,
+      label,
+      controller,
+      done: Promise.resolve(),
+      resolveDone: () => {},
+    };
+    this.current = entry;
+    try {
+      return await this.scopeContext.run(true, () => fn(controller.signal, controller));
+    } finally {
+      if (this.current === entry) this.current = original;
+    }
+  }
+
   get scoped(): boolean {
     return this.scopeContext.getStore() === true && this.current !== null;
   }

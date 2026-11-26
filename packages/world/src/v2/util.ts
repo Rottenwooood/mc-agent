@@ -13,6 +13,11 @@ export const FACE_DELTA: Readonly<Record<Face, Vec3>> = {
   west: [-1, 0, 0],
 };
 
+export function isAirSpec(spec: BlockSpec): boolean {
+  const id = spec.id;
+  return id === 'minecraft:air' || id === 'minecraft:cave_air' || id === 'minecraft:void_air';
+}
+
 export function key(pos: Vec3): string {
   return `${pos[0]},${pos[1]},${pos[2]}`;
 }

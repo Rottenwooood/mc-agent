@@ -27,7 +27,7 @@ import { DiscoveryGraph } from './discovery.js';
 import { HazardRegistry } from './hazard.js';
 import { SurfaceShell, computeFaces } from './surfaceShell.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
-import { expandBox, inBox, key } from './util.js';
+import { expandBox, inBox, isAirSpec, key } from './util.js';
 
 export interface WorldStoreOptions {
   shellRadius?: number;
@@ -491,9 +491,9 @@ export class WorldStore implements ShellSource {
     const res = await this.snapshotBox(dimension, expanded, { includeProps: true });
     if (isUnknown(res)) return res;
     if (res.value.truncated) return unknown('extended scan truncated');
-    const present = new Set(res.value.cells.map((c) => key(c.pos)));
+    const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
     const cells: ExposedCell[] = res.value.cells
-      .filter((c) => inBox(c.pos, box))
+      .filter((c) => !isAirSpec(c.spec) && inBox(c.pos, box))
       .map((c) => ({ ...c, faces: computeFaces(c.pos, present) }));
     return {
       value: { tick: res.value.tick, cells, extended: true, truncated: res.value.truncated },
@@ -534,8 +534,9 @@ export class WorldStore implements ShellSource {
         return { value: entry.after, source: 'observed', observedTick: entry.tick, coverage: FACT_COVERAGE };
       }
     }
-    if (shell.isOpen(pos)) {
-      return { value: { id: 'minecraft:air' }, source: 'observed', observedTick: this.tick, coverage: FACT_COVERAGE };
+    const air = shell.airAt(pos);
+    if (air) {
+      return { value: air, source: 'observed', observedTick: this.tick, coverage: FACT_COVERAGE };
     }
     return unknown('not observed in the active shell');
   }

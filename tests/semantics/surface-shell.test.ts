@@ -155,4 +155,23 @@ describe('HazardRegistry', () => {
     expect(hazards.fluidFlowDir({ get: () => cell(8, false, true) }, [0, 64, 0])).toBeUndefined();
     expect(hazards.fluidFlowDir({ get: () => cell(8, true, true) }, [0, 64, 0])).toBe('down');
   });
+  it('keeps buried missing cells unknown and accepts only explicit air evidence', async () => {
+    const cells = new Map<string, ExposedCell>();
+    for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
+      if (x === 0 && y === 0 && z === 0) continue;
+      cells.set(key([x, 64 + y, z]), { pos: [x, 64 + y, z], spec: { id: 'minecraft:stone' }, faces: [] });
+    }
+    const source = new FakeSource(cells);
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });
+    await shell.refresh([0, 64, 0]);
+    expect(shell.get([0, 64, 0])).toBeUndefined();
+    expect(shell.airAt([0, 64, 0])).toBeUndefined();
+
+    cells.set(key([2, 64, 0]), { pos: [2, 64, 0], spec: { id: 'minecraft:air' }, faces: [] });
+    source.set(cells);
+    await shell.refresh([0, 64, 0]);
+    expect(shell.airAt([2, 64, 0])?.id).toBe('minecraft:air');
+    expect(shell.get([2, 64, 0])).toBeUndefined();
+  });
+
 });

@@ -13,6 +13,8 @@ import type {
 import type { WorldStore } from '@mc-agent/world/v2';
 import { StdlibActions, formatReport } from '@mc-agent/stdlib';
 import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+import { BodyLease } from '@mc-agent/kernel';
+import { FakeBodyPort } from '../helpers/fakeBody.js';
 
 const hud: AmbientHud = {
   tick: 100,
@@ -249,8 +251,79 @@ describe('S14 review regressions', () => {
     });
     const result = await slow.run({ steps: [{ op: 'call', action: 'x' }] });
     expect(result.reason).toBe('budget_exceeded');
+
+    const programBudget = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: ['x'], has: () => true, invoke: async () => { await new Promise((r) => setTimeout(r, 25)); return actionOk('x'); } },
+      hud,
+    });
+    const fromProgram = await programBudget.run({ budget: { maxWallMs: 5 }, steps: [{ op: 'call', action: 'x' }] });
+    expect(fromProgram.reason).toBe('budget_exceeded');
   });
 
+
+  it('aborts an over-budget body action through BodyLease and reports interrupted progress', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    let aborted = false;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x'], has: () => true,
+        invoke: async (_name, _args, opts) => {
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) { aborted = true; resolve(); return; }
+            opts?.signal?.addEventListener('abort', () => { aborted = true; resolve(); }, { once: true });
+          });
+          return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'budget_exceeded', hud };
+        },
+      },
+      hud, lease, budget: { maxWallMs: 10 },
+    });
+    const result = await flow.run({ steps: [{ op: 'call', action: 'x' }] });
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('budget_exceeded');
+    expect(aborted).toBe(true);
+    expect(body.stopCalls).toBeGreaterThan(0);
+  });
+
+  it('gives guard onTrip a fresh non-aborted cleanup signal', async () => {
+    const store = new FakeStore([]);
+    const body = new FakeBodyPort();
+    const lease = new BodyLease(body);
+    let cleanupAborted: boolean | undefined;
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: {
+        names: ['x', 'cleanup'], has: () => true,
+        invoke: async (name, _args, opts) => {
+          if (name === 'x') {
+            await new Promise<void>((resolve) => {
+              if (opts?.signal?.aborted) { resolve(); return; }
+              opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+            });
+            return { tool: 'x', effectStatus: 'unobservable', controlStatus: 'interrupted', reason: 'guard_tripped', hud };
+          }
+          cleanupAborted = opts?.signal?.aborted ?? true;
+          return actionOk(name);
+        },
+      },
+      hud, lease,
+    });
+    const trip = setTimeout(() => { void lease.preempt(1, 'guard_tripped', 'test guard'); }, 10);
+    const result = await flow.run({
+      steps: [{
+        op: 'guard', invariants: [{ id: 'hp', when: true }],
+        body: [{ op: 'call', action: 'x' }],
+        onTrip: [{ op: 'call', action: 'cleanup' }],
+      }],
+    });
+    clearTimeout(trip);
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+    expect(cleanupAborted).toBe(false);
+  });
   it('runs finally even when a child action throws', async () => {
     const store = new FakeStore([]);
     const calls: string[] = [];

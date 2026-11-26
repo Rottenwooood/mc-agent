@@ -296,6 +296,7 @@ public final class HttpApi {
         boolean truncated = false;
         if (loaded && want.contains("blocks")) {
             JsonArray blocks = new JsonArray();
+            List<BlockPos> exposedPositions = new java.util.ArrayList<>();
             outer:
             for (BlockPos pos : BlockPos.betweenClosed(min[0], min[1], min[2], max[0], max[1], max[2])) {
                 BlockState st = level.getBlockState(pos);
@@ -318,7 +319,35 @@ public final class HttpApi {
                 b.add("spec", JsonViews.spec(st, includeProps));
                 b.addProperty("exposed", true);
                 blocks.add(b);
+                exposedPositions.add(pos.immutable());
                 emitted += 1;
+            }
+            // The shell must distinguish a visible empty cell from a buried unknown cell.
+            // Emit only actual air directly adjacent to an authoritative exposed solid.
+            if (blockFilter.isEmpty() && !truncated) {
+                Set<String> seen = new HashSet<>();
+                for (JsonElement e : blocks) {
+                    JsonArray p = e.getAsJsonObject().getAsJsonArray("pos");
+                    seen.add(p.get(0).getAsInt() + "," + p.get(1).getAsInt() + "," + p.get(2).getAsInt());
+                }
+                for (BlockPos solid : exposedPositions) {
+                    for (Direction dir : Direction.values()) {
+                        BlockPos n = solid.relative(dir);
+                        if (n.getX() < min[0] || n.getX() > max[0] || n.getY() < min[1] || n.getY() > max[1] || n.getZ() < min[2] || n.getZ() > max[2]) continue;
+                        String k = n.getX() + "," + n.getY() + "," + n.getZ();
+                        if (!seen.add(k)) continue;
+                        BlockState st = level.getBlockState(n);
+                        if (!st.isAir()) continue;
+                        if (emitted >= maxItems) { truncated = true; break; }
+                        JsonObject b = new JsonObject();
+                        b.add("pos", JsonViews.vec(n.getX(), n.getY(), n.getZ()));
+                        b.add("spec", JsonViews.spec(st, includeProps));
+                        b.addProperty("exposed", true);
+                        blocks.add(b);
+                        emitted += 1;
+                    }
+                    if (truncated) break;
+                }
             }
             out.add("blocks", blocks);
             out.addProperty("block_count", emitted);

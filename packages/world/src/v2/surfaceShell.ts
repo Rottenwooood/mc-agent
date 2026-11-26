@@ -2,12 +2,10 @@
 // authoritative (server exposed-only scans). Faces are best-effort because the frozen
 // observation port never reveals buried occupancy.
 
-import type { Box, Face, Vec3 } from '@mc-agent/schema';
+import type { BlockSpec, Box, Face, Vec3 } from '@mc-agent/schema';
 import { isUnknown } from '@mc-agent/schema';
 import type { ExposedCell, ShellSnapshot, ShellSource } from './types.js';
-import { FACE_DELTA, FACE_ORDER, bboxOf, boxDiff, expandBox, inBox, key } from './util.js';
-
-const OPPOSITE: Record<Face, Face> = { up: 'down', down: 'up', north: 'south', south: 'north', east: 'west', west: 'east' };
+import { FACE_DELTA, FACE_ORDER, bboxOf, boxDiff, expandBox, inBox, isAirSpec, key } from './util.js';
 
 export interface SurfaceShellOptions {
   radius?: number;
@@ -20,6 +18,7 @@ export class SurfaceShell {
   readonly halfHeight: number;
 
   private readonly cells = new Map<string, ExposedCell>();
+  private readonly air = new Map<string, BlockSpec>();
   private centerPos: Vec3 | null = null;
   /** Region actually filled by the last refresh/recenter (not the desired window). */
   private coverage: Box | null = null;
@@ -64,6 +63,11 @@ export class SurfaceShell {
     return this.cells.get(key(pos));
   }
 
+  /** Air evidence is authoritative only at the exposed boundary emitted by the observer. */
+  airAt(pos: Vec3): BlockSpec | undefined {
+    return this.air.get(key(pos));
+  }
+
   all(): ExposedCell[] {
     return [...this.cells.values()];
   }
@@ -74,17 +78,6 @@ export class SurfaceShell {
 
   contains(pos: Vec3): boolean {
     return this.cells.has(key(pos));
-  }
-
-  /** A covered cell with no exposed solid but a neighbouring exposed face is visible empty space. */
-  isOpen(pos: Vec3): boolean {
-    if (!this.valid || !this.coverage || !inBox(pos, this.coverage) || this.cells.has(key(pos))) return false;
-    for (const face of FACE_ORDER) {
-      const d = FACE_DELTA[face];
-      const n = this.cells.get(key([pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]));
-      if (n && n.faces.includes(OPPOSITE[face])) return true;
-    }
-    return false;
   }
 
   /**
@@ -144,14 +137,17 @@ export class SurfaceShell {
       this.valid = false;
       this.coverage = null;
       this.cells.clear();
+      this.air.clear();
       return false;
     }
     this.tick = res.value.tick;
     this.cells.clear();
-    const present = new Set(res.value.cells.map((c) => key(c.pos)));
+    this.air.clear();
+    const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
     for (const cell of res.value.cells) {
       if (!inBox(cell.pos, window)) continue;
-      this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+      if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
+      else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
     }
     this.centerPos = center;
     this.coverage = window;
@@ -182,14 +178,21 @@ export class SurfaceShell {
         return false;
       }
       this.tick = Math.max(this.tick, res.value.tick);
-      const present = new Set(res.value.cells.map((c) => key(c.pos)));
+      const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
       for (const cell of res.value.cells) {
         if (!inBox(cell.pos, addition)) continue;
-        this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+        this.air.delete(key(cell.pos));
+        this.cells.delete(key(cell.pos));
+        if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
+        else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
       }
     }
     for (const [k, cell] of this.cells) {
       if (!inBox(cell.pos, next)) this.cells.delete(k);
+    }
+    for (const k of this.air.keys()) {
+      const pos = k.split(',').map(Number) as [number, number, number];
+      if (!inBox(pos, next)) this.air.delete(k);
     }
     this.centerPos = center;
     this.coverage = next;
@@ -236,13 +239,18 @@ export class SurfaceShell {
         return;
       }
       this.tick = Math.max(this.tick, res.value.tick);
-      const present = new Set(res.value.cells.map((c) => key(c.pos)));
+      const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
       for (const [k, cell] of this.cells) {
         if (inBox(cell.pos, region)) this.cells.delete(k);
       }
+      for (const [k] of this.air) {
+        const p = k.split(',').map(Number) as [number, number, number];
+        if (inBox(p, region)) this.air.delete(k);
+      }
       for (const cell of res.value.cells) {
         if (!inBox(cell.pos, region)) continue;
-        this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+        if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
+        else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
       }
     }
     this.finish(token);

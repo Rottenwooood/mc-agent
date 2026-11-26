@@ -63,8 +63,8 @@ export const DEFAULT_L1_CONFIG: L1Config = Object.freeze({
   maxTicks: 1200,
 });
 
-const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn']);
-const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn']);
+const DEFENSIVE = new Set(['body.hand.attack', 'body.hand.hold', 'body.motion.steer', 'body.motion.stop', 'body.session.respawn', 'body.window.close']);
+const SAFETY_EXEMPT = new Set(['body.motion.stop', 'body.session.join', 'body.session.leave', 'body.session.respawn', 'body.window.close']);
 type EffectMode = 'generic' | 'mine' | 'window' | 'close';
 
 class SafetyBlocked extends Error {
