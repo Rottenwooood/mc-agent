@@ -244,13 +244,12 @@ export class FlowEvaluator {
         }, report) as CompoundActionResult;
       }
       const delta = checkpoint ? this.finalDelta(checkpoint) : undefined;
-      const changed = delta !== undefined && deltaHasChange(delta);
-      const effect = changed || this.positive ? 'pass' : 'no_op';
+      // The aggregate delta is for the caller's inspection. It is not proof that this
+      // Flow's own action caused the change; effect status still needs a positive,
+      // non-control-only child receipt.
+      const effect = this.positive ? 'pass' : 'no_op';
       const result = this.raw(prog.name ?? 'flow.run', effect, 'completed', outcome.result?.data);
-      if (delta) {
-        result.delta = delta;
-        if (changed) result.evidence = [...(result.evidence ?? []), { claim: 'state_changed', source: 'authoritative', value: true }];
-      }
+      if (delta) result.delta = delta;
       return formatReport(result, report) as CompoundActionResult;
     } catch (e) {
       return this.failResult(prog.name ?? 'flow.run', 'backend_error', String((e as Error)?.message ?? e));

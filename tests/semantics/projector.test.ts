@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import type { MaybeFact, SnapshotRequest, WorldSnapshot } from '@mc-agent/schema';
 import { evalExpr, resolveTarget } from '@mc-agent/kernel';
+import { projectObjects, type ExposedCell } from '@mc-agent/world/v2';
 import { isUnknown } from '@mc-agent/schema';
 import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 
@@ -23,6 +24,9 @@ function world(): Cell[] {
     { pos: [1, 64, -1], spec: { id: 'minecraft:oak_stairs', props: { facing: 'north', half: 'bottom' } } },
     { pos: [-6, 64, -1], spec: { id: 'minecraft:oak_log' } },
     { pos: [-5, 64, -1], spec: { id: 'minecraft:coal_ore' } },
+    { pos: [2, 65, 0], spec: { id: 'minecraft:oak_log' } },
+    { pos: [3, 65, 0], spec: { id: 'minecraft:oak_log' } },
+    { pos: [-27, 64, 0], spec: { id: 'minecraft:diamond_ore' } },
     { pos: [0, 65, 0], spec: { id: 'minecraft:air' } },
   ];
   const index = new Map(cells.map((c) => [c.pos.join(','), c]));
@@ -205,6 +209,69 @@ describe('ObservationProjector', () => {
     expect(store.resolveObject(oldLogHandle)).toBeUndefined();
     bus.stop();
     store.stop();
+  });
+
+  it('binds handles to the full shell while the view radius only selects display', async () => {
+    const { port, bus, store, projector } = await make();
+    const narrow = await projector.projectLook({ detail: 'standard', radius: 2 });
+    expect(isUnknown(narrow)).toBe(false);
+    if (isUnknown(narrow)) return;
+    const line = narrow.value.text.split('\n').find((candidate) => candidate.startsWith('- obj:log:2,65,0'));
+    expect(line).toBeDefined();
+    const handle = line!.slice(2).split(' ')[0]!;
+    expect(store.resolveObject(handle)?.cells.map((cell) => cell.pos).sort()).toEqual([[2, 65, 0], [3, 65, 0]]);
+    expect(evalExpr({ query: { kind: 'object_cells', handle } }, { store })).toHaveLength(2);
+
+    const wide = await projector.projectLook({ detail: 'standard', radius: 32 });
+    expect(isUnknown(wide)).toBe(false);
+    if (isUnknown(wide)) return;
+    expect(wide.value.text).not.toContain('obj:ore:-27,64,0');
+    expect(store.resolveObject('obj:ore:-27,64,0:bad:bad')).toBeUndefined();
+    expect(evalExpr({ query: { kind: 'object_cells', handle: 'obj:ore:-27,64,0:bad:bad' } }, { store })).toBeUndefined();
+
+    // Replacing a one-cell oak_log with birch_log changes the identity, not just its position.
+    const smallLine = wide.value.text.split('\n').find((candidate) => candidate.startsWith('- obj:log:-6,64,-1'));
+    expect(smallLine).toBeDefined();
+    const smallHandle = smallLine!.slice(2).split(' ')[0]!;
+    const replacement = world().map((cell) => cell.pos[0] === -6 && cell.pos[1] === 64 && cell.pos[2] === -1
+      ? { ...cell, spec: { id: 'minecraft:birch_log' } }
+      : cell);
+    const originalHandler = port.snapshotHandler;
+    port.snapshotHandler = (req) => {
+      if (!req.want.includes('blocks')) return originalHandler(req);
+      const box = req.scope.kind === 'box' ? req.scope : { min: [-24, 48, -24] as const, max: [24, 80, 24] as const };
+      const blocks = replacement
+        .filter((c) => c.pos[0] >= box.min[0] && c.pos[0] <= box.max[0] && c.pos[1] >= box.min[1] && c.pos[1] <= box.max[1] && c.pos[2] >= box.min[2] && c.pos[2] <= box.max[2])
+        .map((c) => ({ pos: c.pos, spec: c.spec, exposed: true }));
+      return fact(emptySnapshot({ serverTick: 100, blocks }));
+    };
+    await store.activeShell!.refresh(store.self!.value.feetCell);
+    expect(store.resolveObject(smallHandle)).toBeUndefined();
+    bus.stop();
+    store.stop();
+  });
+
+  it('builds one object index instead of one map per disconnected component', () => {
+    const cells: ExposedCell[] = Array.from({ length: 625 }, (_, i) => ({
+      pos: [i * 2, 64, 0],
+      spec: { id: 'minecraft:stone' },
+      faces: [],
+      solid: true,
+    }));
+    const stats = { indexBuilds: 0, componentVisits: 0 };
+    const objects = projectObjects(
+      cells,
+      { pos: [0, 64, 0], feetCell: [0, 64, 0], dimension: 'minecraft:overworld' },
+      [],
+      { isHazard: () => false },
+      () => false,
+      'general',
+      undefined,
+      stats,
+    );
+    expect(objects).toHaveLength(625);
+    expect(stats.indexBuilds).toBe(1);
+    expect(stats.componentVisits).toBe(625);
   });
 
   it('serves the default standard view after walking five cells inside one chunk', async () => {

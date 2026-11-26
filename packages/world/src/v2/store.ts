@@ -551,10 +551,12 @@ export class WorldStore implements ShellSource {
     });
     if (isUnknown(res)) return res;
     if (!res.value.coverage.loaded) return unknown('region not loaded');
-    const cells: ExposedCell[] = (res.value.blocks ?? []).map((b) => {
-      const raw = b as typeof b & { solid?: boolean };
-      return { pos: b.pos, spec: b.spec, faces: [], ...(raw.solid !== undefined ? { solid: raw.solid } : {}) };
-    });
+    const cells: ExposedCell[] = (res.value.blocks ?? []).map((b) => ({
+      pos: b.pos,
+      spec: b.spec,
+      faces: [],
+      ...(b.solid !== undefined ? { solid: b.solid } : {}),
+    }));
     return {
       value: { tick: res.value.serverTick, cells, truncated: res.value.coverage.truncated },
       source: 'authoritative',
@@ -647,9 +649,10 @@ export class WorldStore implements ShellSource {
   }
 
   /** Object cells in the same order and membership as a successful handle resolution. */
-  objectCells(handle: string): Cell[] {
+  objectCells(handle: string): Cell[] | undefined {
     const object = this.resolveObject(handle);
-    return object ? object.cells.map((cell, index) => ({ pos: cell.pos, spec: cell.spec, index })) : [];
+    if (!object) return undefined;
+    return object.cells.map((cell, index) => ({ pos: cell.pos, spec: cell.spec, index }));
   }
 
   /** Authoritative collision presence for one observed cell; absent evidence stays Unknown. */

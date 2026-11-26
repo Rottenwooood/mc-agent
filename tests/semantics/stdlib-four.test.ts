@@ -766,15 +766,17 @@ describe('S15 batch3 Flow assert and full-flow delta', () => {
     const flow = new FlowEvaluator({
       store: world.store,
       actions: {
-        names: ['test.mutate'],
-        has: (name) => name === 'test.mutate',
+        names: ['test.mutate', 'test.read'],
+        has: (name) => name === 'test.mutate' || name === 'test.read',
         invoke: async (name) => {
+          const pos: Vec3 = name === 'test.read' ? [1, 64, 0] : [0, 64, 0];
           world.port.frames.push({
-            kind: 'block_changed', seq: 1, tick: 101, dimension: 'minecraft:overworld',
-            pos: [0, 64, 0], before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: 'Agent',
+            kind: 'block_changed', seq: name === 'test.read' ? 2 : 1, tick: 101, dimension: 'minecraft:overworld',
+            pos, before: { id: 'minecraft:stone' }, after: { id: 'minecraft:air' }, actor: name === 'test.read' ? 'OtherPlayer' : 'Agent',
           });
           await new Promise((resolve) => setTimeout(resolve, 30));
-          return actionOk(name);
+          if (name === 'test.read') return { ...actionOk(name), controlOnly: true };
+          return { ...actionOk(name), evidence: [{ claim: 'state_changed', source: 'authoritative' as const, value: true }] };
         },
       },
       hud,
@@ -786,6 +788,11 @@ describe('S15 batch3 Flow assert and full-flow delta', () => {
     const unchanged = await flow.run({ steps: [{ op: 'let', name: 'x', value: 1 }] });
     expect(unchanged.controlStatus).toBe('completed');
     expect(unchanged.effectStatus).toBe('no_op');
+
+    const readOnly = await flow.run({ steps: [{ op: 'call', action: 'test.read' }] });
+    expect(readOnly.controlStatus).toBe('completed');
+    expect(readOnly.effectStatus).toBe('no_op');
+    expect(readOnly.delta?.blocks.changes.some((change) => change.actor === 'OtherPlayer')).toBe(true);
     world.bus.stop();
     world.store.stop();
   });

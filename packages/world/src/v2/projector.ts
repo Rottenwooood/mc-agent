@@ -83,7 +83,8 @@ export class ObservationProjector {
     const base = { detail, tick: fact.value.tick, radius, height: detail === 'voxel' ? height : undefined, extended: fact.value.extended, cells: cells.length };
     if (detail === 'brief') return { value: this._brief(self, cells, base, params.maxChars ?? LOOK_DEFAULTS.briefMaxChars), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
     if (detail === 'voxel') return { value: this._voxel(self, cells, fact.value.air ?? [], box, radius, height, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
-    return { value: this._standard(self, cells, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
+    const identityCells = this.store.activeShell?.ready ? this.store.activeShell.all() : [];
+    return { value: this._standard(self, cells, identityCells, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
   }
 
   projectInventory(detail: 'summary' | 'slots' = 'summary'): MaybeFact<InventoryProjection> {
@@ -206,7 +207,7 @@ export class ObservationProjector {
 
   // ---- standard ----
 
-  private _standard(self: SelfState, cells: ExposedCell[], params: LookParams, base: Omit<LookResult, 'text'>): LookResult {
+  private _standard(self: SelfState, cells: ExposedCell[], identityCells: ExposedCell[], params: LookParams, base: Omit<LookResult, 'text'>): LookResult {
     const counts = new Map<string, number>();
     for (const cell of cells) counts.set(normalizeId(cell.spec.id), (counts.get(normalizeId(cell.spec.id)) ?? 0) + 1);
     const folded = new Set<string>();
@@ -218,7 +219,8 @@ export class ObservationProjector {
       ? [...folded].sort().map((id) => `${shortId(id)}×${counts.get(id) ?? 0}`).join(' ')
       : undefined;
 
-    const objects = this._objects(self, remaining, params.focus ?? 'general');
+    const identityRemaining = identityCells.filter((c) => !folded.has(normalizeId(c.spec.id)));
+    const objects = this._objects(self, identityRemaining, new Set(remaining.map((c) => key(c.pos))), params.focus ?? 'general');
     const limit = params.maxChars ?? LOOK_DEFAULTS.standardMaxChars;
     const header = [
       `look standard r=${base.radius} cells=${cells.length}${base.extended ? ' extended' : ''}`,
@@ -242,7 +244,7 @@ export class ObservationProjector {
     };
   }
 
-  private _objects(self: SelfState, cells: ExposedCell[], focus: string): WorldObject[] {
+  private _objects(self: SelfState, cells: ExposedCell[], visible: ReadonlySet<string>, focus: string): WorldObject[] {
     return projectObjects(
       cells,
       self,
@@ -250,6 +252,7 @@ export class ObservationProjector {
       this.store.hazards,
       (pos) => this._hazardAdjacent(pos),
       focus,
+      visible,
     );
   }
 

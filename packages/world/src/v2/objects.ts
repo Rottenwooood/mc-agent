@@ -62,6 +62,12 @@ export interface ResolvedObject {
   cells: ExposedCell[];
 }
 
+/** Optional instrumentation for regression tests; production callers omit it. */
+export interface ObjectBuildStats {
+  indexBuilds: number;
+  componentVisits: number;
+}
+
 export function classifyBlock(id: string, spec: BlockSpec): string {
   if (spec.fluid) return 'fluid';
   if (id.endsWith('_ore') || id === 'minecraft:ancient_debris') return 'ore';
@@ -85,7 +91,7 @@ function hashText(value: string): string {
 }
 
 export function fingerprintCells(cells: readonly ExposedCell[]): string {
-  return hashText(cells.map((c) => key(c.pos)).sort().join('|'));
+  return hashText(cells.map((c) => `${key(c.pos)}:${normalizeId(c.spec.id)}`).sort().join('|'));
 }
 
 export function objectHandle(kind: string, anchor: Vec3, dimension: string, cells: readonly ExposedCell[]): string {
@@ -108,9 +114,15 @@ export function parseObjectHandle(handle: string): ParsedObjectHandle | undefine
 }
 
 /** The exact-id 6-neighbour component rooted at `seed`. Adjacent different ids never merge. */
-export function componentCells(cells: readonly ExposedCell[], seed: ExposedCell): ExposedCell[] {
+export function componentCells(
+  cells: readonly ExposedCell[],
+  seed: ExposedCell,
+  byKey?: ReadonlyMap<string, ExposedCell>,
+  stats?: ObjectBuildStats,
+): ExposedCell[] {
   const id = normalizeId(seed.spec.id);
-  const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
+  const index = byKey ?? new Map(cells.map((cell) => [key(cell.pos), cell]));
+  if (!byKey && stats) stats.indexBuilds += 1;
   const seen = new Set<string>();
   const out: ExposedCell[] = [];
   const queue: ExposedCell[] = [seed];
@@ -120,8 +132,9 @@ export function componentCells(cells: readonly ExposedCell[], seed: ExposedCell)
     if (seen.has(cellKey) || normalizeId(cell.spec.id) !== id) continue;
     seen.add(cellKey);
     out.push(cell);
+    if (stats) stats.componentVisits += 1;
     for (const [dx, dy, dz] of NEIGHBOURS) {
-      const next = byKey.get(key([cell.pos[0] + dx, cell.pos[1] + dy, cell.pos[2] + dz]));
+      const next = index.get(key([cell.pos[0] + dx, cell.pos[1] + dy, cell.pos[2] + dz]));
       if (next) queue.push(next);
     }
   }
@@ -136,9 +149,10 @@ export function resolveObjectHandle(
 ): ResolvedObject | undefined {
   const parsed = parseObjectHandle(handle);
   if (!parsed || parsed.dimensionHash !== hashText(dimension)) return undefined;
-  const seed = cells.find((cell) => key(cell.pos) === key(parsed.anchor));
+  const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
+  const seed = byKey.get(key(parsed.anchor));
   if (!seed) return undefined;
-  const component = componentCells(cells, seed);
+  const component = componentCells(cells, seed, byKey);
   if (fingerprintCells(component) !== parsed.fingerprint) return undefined;
   if (classifyBlock(normalizeId(seed.spec.id), seed.spec) !== parsed.kind) return undefined;
   return { kind: parsed.kind, anchor: seed.pos, cells: component };
@@ -152,8 +166,11 @@ export function projectObjects(
   hazards: { isHazard(spec: BlockSpec): boolean },
   adjacentHazard: (pos: Vec3) => boolean,
   focus: string,
+  visible?: ReadonlySet<string>,
+  stats?: ObjectBuildStats,
 ): WorldObject[] {
   const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
+  if (stats) stats.indexBuilds += 1;
   const seen = new Set<string>();
   const objects: WorldObject[] = [];
   const haveTool = (tool: string | null): boolean =>
@@ -167,8 +184,9 @@ export function projectObjects(
   };
   for (const cell of cells) {
     if (seen.has(key(cell.pos))) continue;
-    const component = componentCells(cells, cell);
+    const component = componentCells(cells, cell, byKey, stats);
     for (const member of component) seen.add(key(member.pos));
+    if (visible && !component.some((member) => visible.has(key(member.pos)))) continue;
     const anchorCell = component.reduce((best, c) => dist(c.pos, self.pos) < dist(best.pos, self.pos) ? c : best);
     const id = normalizeId(anchorCell.spec.id);
     const kind = classifyBlock(id, anchorCell.spec);

@@ -334,7 +334,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     }
     case 'object_cells': {
       const handle = evalExpr(q.handle, ctx);
-      if (typeof handle !== 'string') return [];
+      if (typeof handle !== 'string') return undefined;
       return store.objectCells(handle);
     }
     case 'area_cells': {

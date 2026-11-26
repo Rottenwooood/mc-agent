@@ -38,7 +38,7 @@ export interface WorldSnapshot {
   serverTick: number;
   dimension: string;
   self?: SelfState;
-  blocks?: Array<{ pos: Vec3; spec: BlockSpec; exposed?: boolean }>;
+  blocks?: Array<{ pos: Vec3; spec: BlockSpec; exposed?: boolean; solid?: boolean }>;
   entities?: EntityFact[];
   inventory?: InvItemStack[];
   window?: WindowState;
