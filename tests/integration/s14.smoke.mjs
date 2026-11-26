@@ -55,6 +55,20 @@ class Kernel {
   addWatch(id, spec) { this.watches.push({ id, spec }); return ok('watch.add'); }
   awaitWatch() { return Promise.resolve(ok('watch.await')); }
   click(menuSlot, mode) {
+    const targetWindowSlot = this.store.window.value.slots.find((s) => s.menuSlot === menuSlot);
+    if (targetWindowSlot && targetWindowSlot.invIndex === undefined) {
+      const carried = this.store.window.value.carried;
+      if (mode === 'left' && carried) {
+        targetWindowSlot.stack = { ...carried };
+        this.store.window.value.carried = null;
+      } else if (mode === 'right' && carried) {
+        if (targetWindowSlot.stack && targetWindowSlot.stack.item === carried.item) targetWindowSlot.stack.count += 1;
+        else targetWindowSlot.stack = { item: carried.item, count: 1 };
+        carried.count -= 1;
+        if (carried.count <= 0) this.store.window.value.carried = null;
+      }
+      return ok('body.window.click');
+    }
     const invSlot = menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
     const inv = this.store.inventory.value;
     const stack = inv.find((s) => s.invSlot === invSlot);

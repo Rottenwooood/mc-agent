@@ -6,7 +6,7 @@ import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agen
 import type { BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
 import type { L2Context, RawExecutionResult, StdlibKernel } from './types.js';
-import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade } from './actions.js';
+import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog } from './actions.js';
 
 export { formatReport, GlassBoxRunner, executeL2 } from './runner.js';
 export { PhaseFailure } from './types.js';
@@ -31,6 +31,7 @@ const HANDLERS: Record<string, L2Handler> = {
   'act.farm.till': (ctx, a) => farmTill(ctx, a as never),
   'act.farm.plant': (ctx, a) => farmPlant(ctx, a as never),
   'act.farm.harvest': (ctx, a) => farmHarvest(ctx, a as never),
+  'act.work.strip': (ctx, a) => stripLog(ctx, a as never),
 };
 
 export const L2_ACTIONS = Object.freeze(Object.keys(HANDLERS));

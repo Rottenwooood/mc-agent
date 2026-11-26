@@ -24,6 +24,12 @@ export interface WatchDescription extends WatchRegistration {
   lastBranches?: Array<true | false | undefined>;
 }
 
+
+function flattenLeaves(spec: WatchSpec): WatchSpec[] {
+  if (spec.kind !== 'any_of') return [spec];
+  return spec.branches.flatMap((branch) => flattenLeaves(branch));
+}
+
 export interface AwaitResult {
   matched: boolean;
   ticks: number;
@@ -72,7 +78,10 @@ export class WatcherManager {
       ? undefined
       : this.evaluateSpec(spec, record, this.store.serverTick);
     if (spec.kind === 'any_of') {
-      record.lastBranches = spec.branches.map((branch) => this.evaluateSpec(branch, record, this.store.serverTick));
+      record.lastBranches = flattenLeaves(spec).map((branch) =>
+        branch.kind === 'timer' || branch.kind === 'at_tick'
+          ? undefined
+          : this.evaluateSpec(branch, record, this.store.serverTick));
     }
     this.watches.set(id, record);
     this.evaluate();
@@ -176,14 +185,21 @@ export class WatcherManager {
       if (record.once) {
         if (record.fired) continue;
         if (record.spec.kind === 'any_of') {
-          const levels = record.spec.branches.map((branch) => this.evaluateSpec(branch, record, tick));
+          const leaves = flattenLeaves(record.spec);
+          const levels = leaves.map((branch) => this.evaluateSpec(branch, record, tick));
           const rising = levels.some((level, i) => {
             if (level !== true) return false;
-            const branch = record.spec.kind === 'any_of' ? record.spec.branches[i] : undefined;
+            const branch = leaves[i];
             const timed = branch?.kind === 'timer' || branch?.kind === 'at_tick';
             return timed ? record.lastBranches?.[i] !== true : record.lastBranches?.[i] === false;
           });
-          record.lastBranches = levels;
+          // Keep the last determined level across an Unknown sample. A lit→unknown→dark
+          // sequence must still see the previous lit=false predicate level and fire.
+          const next = (record.lastBranches ?? []).slice();
+          levels.forEach((level, i) => {
+            if (level !== undefined) next[i] = level;
+          });
+          record.lastBranches = next;
           if (!rising) continue;
         } else {
           if (value !== true) {

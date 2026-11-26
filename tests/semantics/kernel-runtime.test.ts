@@ -812,6 +812,38 @@ describe('L1Kernel', () => {
     world.store.stop();
   });
 
+  it('keeps the last determined predicate across Unknown and lets timer(0) fire', async () => {
+    const { port, bus, store, lease } = await boot();
+    const alerts = new AlertMailbox();
+    const watchers = new WatcherManager(store, lease, alerts);
+    watchers.start();
+    port.frames.push({ kind: 'self_tick', tick: 110, dimension: 'minecraft:overworld', self: selfState({ hp: 19 }) });
+    await sleep(10);
+    watchers.add('after-unknown', {
+      kind: 'any_of',
+      branches: [{ kind: 'predicate', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'hp' } }, 20] } }],
+    });
+    port.frames.push({ kind: 'self_tick', tick: 111, dimension: 'minecraft:overworld', self: selfState({ hp: undefined as unknown as number }) });
+    await sleep(10);
+    expect(alerts.drain()).toHaveLength(0);
+    port.frames.push({ kind: 'self_tick', tick: 112, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
+    await sleep(15);
+    expect(alerts.drain().map((a) => a.watchId)).toContain('after-unknown');
+
+    watchers.add('immediate-timer', {
+      kind: 'any_of',
+      branches: [
+        { kind: 'timer', afterTicks: 0 },
+        { kind: 'predicate', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'hp' } }, 20] } },
+      ],
+    });
+    await sleep(15);
+    expect(alerts.drain().map((a) => a.watchId)).toContain('immediate-timer');
+    watchers.stop();
+    bus.stop();
+    store.stop();
+  });
+
   it('routes body.motion.stop through the P0 lease entry and keeps watch state instance-local', async () => {
     const world = await boot();
     const kernel = l1(world);
@@ -914,6 +946,40 @@ describe('S15 batch4 window close', () => {
     const result = await runtime.l1.close();
     expect(result.effectStatus).toBe('pass');
     expect(store.window?.value.carried).toBeNull();
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
+
+  it('does not send close after a P0 stop arrives during cursor cleanup', async () => {
+    const { port, bus, store, body } = await boot();
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    port.frames.push({
+      kind: 'window_changed', seq: 20, tick: 120,
+      window: {
+        windowId: 0, type: 'minecraft:inventory',
+        carried: { item: 'minecraft:stone', count: 4 },
+        slots: [{ menuSlot: 9, section: 'main', invIndex: 9, stack: null }],
+      },
+    });
+    await sleep(15);
+    let release!: () => void;
+    body.window.click = async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { accepted: true, code: 'ok' };
+    };
+    const closing = runtime.l1.close();
+    await sleep(10);
+    const preempting = runtime.lease.preempt(1, 'guard_tripped', 'test preempt');
+    await sleep(10);
+    release();
+    await preempting;
+    const result = await closing;
+    expect(result.controlStatus).toBe('interrupted');
+    expect(result.reason).toBe('guard_tripped');
+    expect(body.calls).not.toContain('close');
     runtime.stop();
     bus.stop();
     store.stop();

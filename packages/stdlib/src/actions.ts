@@ -263,7 +263,7 @@ async function cleanupScope(
   }
 }
 
-async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>): Promise<boolean> {
+async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>, expectedWindowId?: number): Promise<boolean> {
   const before = windowState(ctx);
   if (!before) return false;
   if (before.carried === null) return true;
@@ -281,29 +281,28 @@ async function clearCursor(ctx: L2Context, preferred: number | undefined, target
     if (!current) throw new Error('window not observed before cursor cleanup');
     if (current.windowId !== before.windowId) throw new Error('window changed before cursor cleanup');
     if (current.carried === null) return;
-    const returned = await cleanCtx.kernel.returnCursor!(menuSlot);
+    const returned = await cleanCtx.kernel.returnCursor!(menuSlot, expectedWindowId ?? before.windowId);
     if (!(await waitCursorEmpty(cleanCtx, before.windowId, 1000))) {
       throw new Error(returned.reasonDetail ?? returned.reason ?? 'cursor did not clear in the same window');
     }
   });
 }
 
-async function closeWindowCleanup(ctx: L2Context): Promise<boolean> {
+async function closeWindowCleanup(ctx: L2Context, expectedWindowId?: number): Promise<boolean> {
   const before = windowState(ctx);
   if (!before) return false;
   if (before.windowId === 0) return true;
-  const expected = before.windowId;
+  const expected = expectedWindowId ?? before.windowId;
   return cleanupScope(ctx, 'l2:close', async (cleanCtx) => {
     const current = windowState(cleanCtx);
     if (!current) throw new Error('window not observed before close');
-    if (current.windowId !== expected) {
-      if (current.windowId === 0) return;
-      throw new Error('window changed before close');
-    }
-    const closed = await cleanCtx.kernel.close();
+    if (current.windowId === 0) return;
+    if (current.windowId !== expected) throw new Error('window changed before close');
+    if (cleanCtx.signal.aborted) throw new Error('window close cancelled');
+    const closed = await cleanCtx.kernel.close(undefined, expected);
     if (!succeeded(closed)) throw new Error(closed.reasonDetail ?? closed.reason ?? 'window close rejected');
     if (!(await waitWindow(cleanCtx, (w) => w !== undefined && w.windowId === 0, 1000))) {
-      throw new Error('window close not observed');
+      throw new Error(cleanCtx.signal.aborted ? 'window close cancelled' : 'window close not observed');
     }
   });
 }
@@ -322,7 +321,7 @@ export async function distribute(
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.distribute';
   const hud = ctx.hud();
-  const inv = inventory(ctx);
+  let inv = [...inventory(ctx)];
   const item = normalizeId(args.item);
   if (args.layout.some((l) => !Number.isInteger(l.slot) || l.slot < 0 || l.slot > 35 || l.count < 0 || l.count > 64)) {
     return fail(tool, hud, 'precondition_failed', 'layout slot must be 0..35 and count 0..64');
@@ -333,8 +332,9 @@ export async function distribute(
   if (itemCount(inv, item) < total) return fail(tool, hud, 'precondition_failed', `need ${total} ${item}`);
 
   if (windowState(ctx)?.windowId !== 0) {
-    const closed = await ctx.kernel.close();
-    if (!succeeded(closed)) return fail(tool, hud, 'precondition_failed', 'could not close open window');
+    const currentId = windowState(ctx)?.windowId;
+    const closed = await closeWindowCleanup(ctx, currentId);
+    if (!closed) return fail(tool, hud, 'precondition_failed', 'could not close open window');
   }
 
   // A satisfied layout is a no-op: do not pick up and park stacks that already sit in
@@ -363,8 +363,7 @@ export async function distribute(
         heldSource = slot;
         await click(ctx, park, 'left');
         heldSource = undefined;
-        inv.splice(inv.findIndex((s) => s.invSlot === slot), 1);
-        inv.push({ ...stack, invSlot: park });
+        inv = [...inventory(ctx)];
       }
     }
 
@@ -373,8 +372,11 @@ export async function distribute(
       checkActive(ctx);
       let cursor = model.get(source) ?? 0;
       if (cursor <= 0) continue;
+      if (target.has(source) && cursor <= (target.get(source) ?? 0)) continue;
+      if (args.layout.every((entry) => (model.get(entry.slot) ?? 0) >= entry.count)) break;
       await click(ctx, source, 'left');
       heldSource = source;
+      inv = inv.filter((s) => s.invSlot !== source);
       model.set(source, 0);
       for (const [slot, desired] of target) {
         let current = model.get(slot) ?? 0;
@@ -389,7 +391,9 @@ export async function distribute(
         if (cursor <= 0) break;
       }
       if (cursor > 0) {
-        const park = emptySlot(inv, targetSlots);
+        // The source slot is the natural return slot when it is not itself a target.
+        // A target source may only receive its desired count, so any excess parks elsewhere.
+        const park = targetSlots.has(source) ? emptySlot(inv, targetSlots) : source;
         if (park === undefined) return fail(tool, hud, 'precondition_failed', 'leftover items have no safe parking slot');
         await click(ctx, park, 'left');
         heldSource = undefined;
@@ -406,7 +410,7 @@ export async function distribute(
       failedPhase: 'distribute',
     };
   } finally {
-    if (!(await clearCursor(ctx, heldSource, targetSlots))) {
+    if (!(await clearCursor(ctx, heldSource, targetSlots, 0))) {
       const aborted = abortedFailure(ctx);
       return aborted
         ? { ...fail(tool, hud, aborted.reason, `${aborted.detail}; cursor cleanup failed`), failedPhase: 'distribute' }
@@ -458,10 +462,19 @@ export async function transfer(
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open container');
-  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'container'), 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'container window id missing');
   const moved: Array<{ item: string; count: number }> = [];
+  let completed: RawExecutionResult | undefined;
   try {
     const win = (): WindowState => windowState(ctx)!;
+    const ensureWindow = (): void => {
+      if (ctx.signal.aborted) throw new Error('transfer cancelled');
+      const current = windowState(ctx);
+      if (!current || current.windowId !== openedWindowId) throw new Error('window changed during transfer');
+    };
     const containerSlots = (): number[] => win().slots.filter((s) => s.section === 'container').map((s) => s.menuSlot);
     const invSlots = (): number[] => win().slots.filter((s) => s.invIndex !== undefined && (s.section === 'main' || s.section === 'hotbar')).map((s) => s.menuSlot);
     const matches = (stack: { item: string; count: number; meta?: { damage?: number; enchants?: Record<string, number> } } | null | undefined, item: string, filter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean }): boolean => {
@@ -479,38 +492,48 @@ export async function transfer(
       const destPool = args.direction === 'deposit' ? containerSlots() : invSlots();
       let left = count;
       for (const src of sourcePool) {
+        ensureWindow();
         if (left <= 0) break;
         const stack = win().slots.find((s) => s.menuSlot === src)?.stack;
         if (!matches(stack, want.item, want.metaFilter)) continue;
         const n = Math.min(left, stack!.count);
+        const candidates = destPool.filter((slot) => slot !== src).filter((slot) => {
+          const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
+          return !s || (normalizeId(s.item) === normalizeId(want.item) && s.count < 64);
+        }).sort((a, b) => {
+          const aEmpty = !win().slots.find((x) => x.menuSlot === a)?.stack;
+          const bEmpty = !win().slots.find((x) => x.menuSlot === b)?.stack;
+          return Number(bEmpty) - Number(aEmpty);
+        });
+        if (candidates.length === 0) {
+          return { ...fail(tool, hud, 'precondition_failed', 'no destination slot'), data: { moved, direction: args.direction } };
+        }
         // A left click picks the stack up; right clicks place one item at a time.
         // Every receipt is checked and every placement must produce an authoritative
-        // slot/cursor change. A no-op click (e.g. a non-64 stack already at capacity)
-        // must never be counted as a moved item.
+        // destination count increase. A no-op click (e.g. a non-64 stack already at
+        // capacity) must never be counted; try the next eligible destination instead.
         await checkedClick(ctx, src, 'left');
         for (let i = 0; i < n; i += 1) {
-          const dest = destPool.find((slot) => {
-            const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
-            return !s || (normalizeId(s.item) === normalizeId(want.item) && s.count < 64);
-          });
-          if (dest === undefined) {
-            if (win().carried) await checkedClick(ctx, src, 'left');
-            return fail(tool, hud, 'precondition_failed', 'no destination slot');
+          ensureWindow();
+          let accepted = false;
+          for (const dest of candidates) {
+            ensureWindow();
+            const beforeDest = win().slots.find((x) => x.menuSlot === dest)?.stack;
+            await checkedClick(ctx, dest, 'right');
+            const advanced = await waitWindow(ctx, (w) => {
+              if (!w || w.windowId !== openedWindowId) return false;
+              const now = w.slots.find((x) => x.menuSlot === dest)?.stack;
+              const nowCount = now && normalizeId(now.item) === normalizeId(want.item) ? now.count : 0;
+              const oldCount = beforeDest && normalizeId(beforeDest.item) === normalizeId(want.item) ? beforeDest.count : 0;
+              return nowCount > oldCount;
+            }, 750);
+            if (advanced) { accepted = true; break; }
           }
-          const beforeDest = win().slots.find((x) => x.menuSlot === dest)?.stack;
-          const beforeCarried = win().carried?.count ?? 0;
-          await checkedClick(ctx, dest, 'right');
-          const advanced = await waitWindow(ctx, (w) => {
-            if (!w || w.windowId === 0) return false;
-            const now = w.slots.find((x) => x.menuSlot === dest)?.stack;
-            const nowCount = now && normalizeId(now.item) === normalizeId(want.item) ? now.count : 0;
-            const oldCount = beforeDest && normalizeId(beforeDest.item) === normalizeId(want.item) ? beforeDest.count : 0;
-            return nowCount > oldCount || (w.carried?.count ?? 0) < beforeCarried;
-          }, 1000);
-          if (!advanced) throw new Error(`destination slot ${dest} did not accept ${want.item}`);
+          if (!accepted) throw new Error(`no destination accepted ${want.item}`);
         }
+        ensureWindow();
         if (win().carried) await checkedClick(ctx, src, 'left');
-        if (!(await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000))) {
+        if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId === openedWindowId && w.carried === null, 1000))) {
           throw new Error('cursor did not clear after transfer');
         }
         left -= n;
@@ -518,16 +541,22 @@ export async function transfer(
       }
       if (left > 0) return fail(tool, hud, 'precondition_failed', `not enough ${want.item}`);
     }
-    await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000);
+    if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId === openedWindowId && w.carried === null, 1000))) {
+      throw new Error('window changed or cursor did not clear after transfer');
+    }
     if (win().carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after transfer');
-    return ok(tool, hud, { moved, direction: args.direction });
+    completed = ok(tool, hud, { moved, direction: args.direction });
+    return completed;
   } catch (e) {
     // Return a held stack before reporting failure so a rejected destination cannot
     // lose items; the original receipt remains the reason.
-    try { if (ctx.kernel.returnCursor) await ctx.kernel.returnCursor(); } catch { /* best-effort cleanup */ }
+    try { if (ctx.kernel.returnCursor) await ctx.kernel.returnCursor(undefined, openedWindowId); } catch { /* best-effort cleanup */ }
     return fail(tool, hud, abortedFailure(ctx)?.reason ?? 'effect_not_observed', abortedFailure(ctx)?.detail ?? String((e as Error)?.message ?? e));
   } finally {
-    await ctx.kernel.close();
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
+    if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+      throw new Error('window close not confirmed');
+    }
   }
 }
 
@@ -543,7 +572,11 @@ export async function enchant(
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open enchanting table');
-  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'enchant window did not open');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'enchant_item') && w.slots.some((s) => s.section === 'enchant_lapis'), 1500))) return fail(tool, hud, 'insufficient_evidence', 'enchant window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'enchant window id missing');
+  let completed: RawExecutionResult | undefined;
   try {
     const state = windowState(ctx)!;
     const itemSlot = state.slots.find((s) => s.section === 'enchant_item')?.menuSlot;
@@ -552,13 +585,13 @@ export async function enchant(
     const option = args.option ?? 0;
     const requiredLapis = Math.min(3, Math.max(1, Math.floor(option) + 1));
     const lapisNow = state.slots.find((s) => s.menuSlot === lapisSlot)?.stack;
-    if (args.lapis) await loadSlot(ctx, lapisSlot, args.lapis, requiredLapis);
+    if (args.lapis) await loadSlot(ctx, lapisSlot, args.lapis, requiredLapis, openedWindowId);
     else if (!lapisNow || lapisNow.count < requiredLapis) {
       return fail(tool, hud, 'precondition_failed', `option ${option} needs ${requiredLapis} lapis`);
     }
     const lapisBefore = windowState(ctx)?.slots.find((s) => s.menuSlot === lapisSlot)?.stack?.count ?? 0;
     if (lapisBefore < requiredLapis) return fail(tool, hud, 'precondition_failed', `option ${option} needs ${requiredLapis} lapis`);
-    if (args.item) await loadSlot(ctx, itemSlot, args.item, 1);
+    if (args.item) await loadSlot(ctx, itemSlot, args.item, 1, openedWindowId);
     const beforeEnchants = JSON.stringify(windowState(ctx)?.slots.find((s) => s.menuSlot === itemSlot)?.stack?.meta?.enchants ?? {});
     const button = await ctx.kernel.button(option);
     if (!succeeded(button)) return fail(tool, hud, button.reason ?? 'effect_not_observed', button.reasonDetail ?? 'enchant button rejected');
@@ -582,12 +615,16 @@ export async function enchant(
     if (lapisAfter > lapisBefore - requiredLapis) {
       return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'lapis was not consumed for the selected option', hud };
     }
-    return ok(tool, hud, { item: after.item, enchants: after.meta?.enchants ?? {}, option, lapisBefore, lapisAfter });
+    completed = ok(tool, hud, { item: after.item, enchants: after.meta?.enchants ?? {}, option, lapisBefore, lapisAfter });
+    return completed;
   } catch (e) {
     const aborted = abortedFailure(ctx);
     return fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e));
   } finally {
-    await ctx.kernel.close();
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
+    if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+      throw new Error('window close not confirmed');
+    }
   }
 }
 
@@ -603,26 +640,34 @@ export async function anvil(
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open anvil');
-  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'anvil window did not open');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'anvil_out'), 1500))) return fail(tool, hud, 'insufficient_evidence', 'anvil window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'anvil window id missing');
+  let completed: RawExecutionResult | undefined;
   try {
     const state = windowState(ctx)!;
     const in1 = state.slots.find((s) => s.section === 'anvil_in1')?.menuSlot;
     const in2 = state.slots.find((s) => s.section === 'anvil_in2')?.menuSlot;
     const out = state.slots.find((s) => s.section === 'anvil_out')?.menuSlot;
     if (in1 === undefined || in2 === undefined || out === undefined) return fail(tool, hud, 'precondition_failed', 'anvil slots missing');
-    if (args.item) await loadSlot(ctx, in1, args.item, args.count ?? 1);
-    if (args.material) await loadSlot(ctx, in2, args.material, 1);
+    if (args.item) await loadSlot(ctx, in1, args.item, args.count ?? 1, openedWindowId);
+    if (args.material) await loadSlot(ctx, in2, args.material, 1, openedWindowId);
     if (args.name) {
       const renamed = await ctx.kernel.rename(args.name);
       if (!succeeded(renamed)) return fail(tool, hud, renamed.reason ?? 'effect_not_observed', renamed.reasonDetail ?? 'rename rejected');
     }
+    const wantedName = args.name;
     const resultReady = await waitWindow(ctx, (w) => {
-      if (!w || w.windowId === 0) return false;
-      return !!w.slots.find((s) => s.menuSlot === out)?.stack;
+      if (!w || w.windowId !== openedWindowId) return false;
+      const stack = w.slots.find((s) => s.menuSlot === out)?.stack;
+      return !!stack && (wantedName === undefined || stack.meta?.customName === wantedName);
     }, 1500);
     const before = inventory(ctx);
     const result = windowState(ctx)?.slots.find((s) => s.menuSlot === out)?.stack;
-    if (!resultReady || !result) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'anvil output not produced', hud };
+    if (!resultReady || !result || (wantedName !== undefined && result.meta?.customName !== wantedName)) {
+      return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'anvil output not produced', hud };
+    }
     const beforeCount = before.filter((s) => normalizeId(s.item) === normalizeId(result.item)).reduce((n, s) => n + s.count, 0);
     const clicked = await ctx.kernel.click(out, 'shift_left');
     if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'anvil output rejected');
@@ -633,12 +678,16 @@ export async function anvil(
       return name === undefined || inv.some((s) => normalizeId(s.item) === normalizeId(result.item) && s.meta?.customName === name);
     }, 1500);
     if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'anvil output not observed', hud };
-    return ok(tool, hud, { result });
+    completed = ok(tool, hud, { result });
+    return completed;
   } catch (e) {
     const aborted = abortedFailure(ctx);
     return fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e));
   } finally {
-    await ctx.kernel.close();
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
+    if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+      throw new Error('window close not confirmed');
+    }
   }
 }
 
@@ -657,27 +706,34 @@ export async function trade(
   if (approached) return approached;
   const used = await ctx.kernel.useEntity(entityId);
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'precondition_failed', used.reasonDetail ?? 'could not open trade');
-  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'trade window did not open');
+  if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'trade_out'), 1500))) return fail(tool, hud, 'insufficient_evidence', 'trade window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'trade window id missing');
+  let completed: RawExecutionResult | undefined;
   try {
     const state = windowState(ctx)!;
     const offer = state.merchant?.offers[args.index];
     if (!offer) return fail(tool, hud, 'precondition_failed', `trade offer ${args.index} missing`);
-    const selected = await ctx.kernel.trade(args.index);
-    if (!succeeded(selected)) return fail(tool, hud, selected.reason ?? 'effect_not_observed', selected.reasonDetail ?? 'trade selection rejected');
-    // Use the server offer's own cost stacks rather than a hardcoded trade layout.
-    const in1 = state.slots.find((s) => s.section === 'trade_in1')?.menuSlot;
-    const in2 = state.slots.find((s) => s.section === 'trade_in2')?.menuSlot;
-    if (in1 !== undefined) await loadSlot(ctx, in1, offer.costA.item, offer.costA.count);
-    if (in2 !== undefined && offer.costB) await loadSlot(ctx, in2, offer.costB.item, offer.costB.count);
     const out = state.slots.find((s) => s.section === 'trade_out')?.menuSlot;
     if (out === undefined) return fail(tool, hud, 'precondition_failed', 'trade output slot missing');
+    const prior = state.slots.find((s) => s.menuSlot === out)?.stack;
+    const priorKey = prior ? JSON.stringify(prior) : null;
+    const selected = await ctx.kernel.trade(args.index);
+    if (!succeeded(selected)) return fail(tool, hud, selected.reason ?? 'effect_not_observed', selected.reasonDetail ?? 'trade selection rejected');
+    // Vanilla selection itself fills the trade inputs from the offer. Do not duplicate
+    // that搬料 with player-source clicks; wait for this offer's output in the same menu.
     const outReady = await waitWindow(ctx, (w) => {
-      if (!w || w.windowId === 0) return false;
-      return !!w.slots.find((s) => s.menuSlot === out)?.stack;
+      if (!w || w.windowId !== openedWindowId) return false;
+      const stack = w.slots.find((s) => s.menuSlot === out)?.stack;
+      if (!stack || normalizeId(stack.item) !== normalizeId(offer.result.item) || stack.count < offer.result.count) return false;
+      return priorKey === null || JSON.stringify(stack) !== priorKey;
     }, 1500);
     const before = inventory(ctx);
     const outputStack = windowState(ctx)?.slots.find((s) => s.menuSlot === out)?.stack;
-    if (!outReady || !outputStack) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade output not produced', hud };
+    if (!outReady || !outputStack || normalizeId(outputStack.item) !== normalizeId(offer.result.item)) {
+      return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade output not produced', hud };
+    }
     const beforeCount = before.filter((s) => normalizeId(s.item) === normalizeId(outputStack.item)).reduce((n, s) => n + s.count, 0);
     const clicked = await ctx.kernel.click(out, 'shift_left');
     if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'trade output rejected');
@@ -688,12 +744,16 @@ export async function trade(
       return name === undefined || inv.some((s) => normalizeId(s.item) === normalizeId(outputStack.item) && s.meta?.customName === name);
     }, 1500);
     if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade result not observed', hud };
-    return ok(tool, hud, { result: outputStack, uses: offer.uses });
+    completed = ok(tool, hud, { result: outputStack, uses: offer.uses });
+    return completed;
   } catch (e) {
     const aborted = abortedFailure(ctx);
     return fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e));
   } finally {
-    await ctx.kernel.close();
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
+    if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+      throw new Error('window close not confirmed');
+    }
   }
 }
 
@@ -982,7 +1042,7 @@ export async function goto(
     return !isUnknown(f) && (ctx.store.hazards.isHazard(f.value) || ctx.store.hazards.isFluid(f.value));
   };
   const canUse = (p: Vec3, standing: boolean): boolean => {
-    if (blockedByHazard(p) || blockedByHazard([p[0], p[1] + 1, p[2]])) return false;
+    if (blockedByHazard(p) || blockedByHazard([p[0], p[1] + 1, p[2]]) || blockedByHazard([p[0], p[1] - 1, p[2]])) return false;
     if (!standing) return true;
     const feet = solid(p);
     const head = solid([p[0], p[1] + 1, p[2]]);
@@ -1040,20 +1100,27 @@ export async function goto(
     checkActive(ctx);
     const feet = ctx.store.blockAt(next);
     const head = ctx.store.blockAt([next[0], next[1] + 1, next[2]]);
-    if (isUnknown(feet) || isUnknown(head)) return fail(tool, hud, 'insufficient_evidence', 'terrain unknown during execution');
+    const floor = ctx.store.blockAt([next[0], next[1] - 1, next[2]]);
+    if (isUnknown(feet) || isUnknown(head) || isUnknown(floor)) {
+      return fail(tool, hud, 'insufficient_evidence', 'terrain unknown during execution');
+    }
+    if (blockedByHazard(next) || blockedByHazard([next[0], next[1] + 1, next[2]]) || blockedByHazard([next[0], next[1] - 1, next[2]])) {
+      return fail(tool, hud, 'blocked_by_obstacle', 'terrain cell is hazardous');
+    }
     if (!AIR.has(normalizeId(feet.value.id))) {
+      if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: next }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
     }
     const headAfter = ctx.store.blockAt([next[0], next[1] + 1, next[2]]);
     if (isUnknown(headAfter)) return fail(tool, hud, 'insufficient_evidence', 'terrain head unknown during execution');
     if (!AIR.has(normalizeId(headAfter.value.id))) {
+      if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain head requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] + 1, next[2]] }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return mined;
     }
-    const floor = ctx.store.blockAt([next[0], next[1] - 1, next[2]]);
-    if (isUnknown(floor)) return fail(tool, hud, 'insufficient_evidence', 'terrain floor unknown during execution');
     if (AIR.has(normalizeId(floor.value.id))) {
+      if (!allowBridge) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires bridging but allowBridge is false');
       const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: 'minecraft:cobblestone' }, autoApproach: false });
       if (!succeeded(placed)) return placed;
     }
@@ -1079,6 +1146,7 @@ export async function craft(
   if (plan.missing.length > 0) return { ...fail(tool, hud, 'precondition_failed', `missing ${plan.missing.map((m) => `${m.need - m.have} ${m.item}`).join(', ')}`), failedPhase: 'plan_recipe' };
 
   let tablePos: Vec3 | undefined;
+  let openedWindowId: number | undefined;
   if (plan.requiresTable) {
     if (args.table) tablePos = resolveTarget(ctx.store, args.table);
     else tablePos = findNearby(ctx.store, 'minecraft:crafting_table', 6);
@@ -1102,8 +1170,10 @@ export async function craft(
     if (approached) return { ...approached, failedPhase: 'acquire_table' };
     const opened = await ctx.kernel.useBlock(tablePos, 'up');
     if (!succeeded(opened)) return { ...fail(tool, opened.hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open table'), failedPhase: 'acquire_table' };
-    const ready = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
+    const ready = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+      && w.slots.some((s) => s.section === 'craft_out'), 1500);
     if (!ready) return { ...fail(tool, hud, 'insufficient_evidence', 'crafting window did not open'), failedPhase: 'acquire_table' };
+    openedWindowId = windowState(ctx)?.windowId;
     // Opening a menu can deliver window_id before the player inventory snapshot; wait for
     // the authoritative player-side stacks before planning clicks.
     const invDeadline = Date.now() + 1000;
@@ -1111,9 +1181,11 @@ export async function craft(
       await new Promise((r) => setTimeout(r, 50));
     }
   } else if (windowState(ctx)?.windowId !== 0) {
-    const closed = await ctx.kernel.close();
-    if (!succeeded(closed)) return fail(tool, hud, 'precondition_failed', 'could not close window');
+    const currentId = windowState(ctx)?.windowId;
+    const closed = await closeWindowCleanup(ctx, currentId);
+    if (!closed) return fail(tool, hud, 'precondition_failed', 'could not close window');
   }
+  if (openedWindowId === undefined) openedWindowId = windowState(ctx)?.windowId ?? 0;
 
   const before = inventory(ctx);
   const beforeCount = itemCount(before, args.item);
@@ -1125,29 +1197,9 @@ export async function craft(
     for (const [index, ing] of plan.ingredients.entries()) {
       checkActive(ctx);
       const targetSlot = craftSlot(plan, ing.slot, index);
-      let remaining = ing.count;
-      let heldSource: number | undefined;
-      try {
-        while (remaining > 0) {
-          const stack = inventory(ctx)
-            .filter((s) => sameItem(s, ing.item) && s.count > 0)
-            .sort((a, b) => b.count - a.count)[0];
-          if (!stack) throw new Error(`missing ingredient ${ing.item}`);
-          const before = itemCount(inventory(ctx), ing.item);
-          const take = Math.min(remaining, stack.count);
-          await click(ctx, stack.invSlot, 'left');
-          heldSource = stack.invSlot;
-          for (let i = 0; i < take; i += 1) await clickMenu(ctx, targetSlot, 'right');
-          await click(ctx, stack.invSlot, 'left');
-          heldSource = undefined;
-          remaining -= take;
-          if (!(await waitInventory(ctx, (inv) => itemCount(inv, ing.item) <= before - take, 1000))) {
-            throw new Error(`craft grid did not confirm ${ing.item}`);
-          }
-        }
-      } finally {
-        if (!(await clearCursor(ctx, heldSource, new Set()))) throw new Error('craft cursor could not be returned safely');
-      }
+      // Reuse the same window-slot confirmation as furnace loading: each source stack
+      // must leave the cursor and land in the grid slot before the next stack is chosen.
+      await loadSlot(ctx, targetSlot, ing.item, ing.count, openedWindowId);
     }
     // shift-click the output once; vanilla expands that one receipt into as many
     // crafts as the grouped grid ingredients allow. Clicking once per craft would
@@ -1170,7 +1222,7 @@ export async function craft(
     };
     return lastResult;
   } finally {
-    const closed = await closeWindowCleanup(ctx);
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
     if (!closed) {
       if (lastResult?.reason) return lastResult;
       const aborted = abortedFailure(ctx);
@@ -1209,7 +1261,7 @@ function craftSlot(plan: { recipe: { width?: number }; requiresTable?: boolean }
 
 export async function smeltLoad(
   ctx: L2Context,
-  args: { target: Target; input?: { item: string; count?: number }; fuel?: { item: string; count?: number }; watchId?: string },
+  args: { target: Target; input?: { item: string; count?: number }; fuel?: { item: string; count?: number }; watchId?: string; mode?: 'add' | 'ensure_at_least' },
 ): Promise<RawExecutionResult> {
   const tool = 'act.work.smelt_load';
   const hud = ctx.hud();
@@ -1223,8 +1275,11 @@ export async function smeltLoad(
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open furnace');
-  const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
+  const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'input') && w.slots.some((s) => s.section === 'fuel'), 1500);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'furnace window id missing');
   let loadedInput = args.input?.count ?? 0;
   let observedInput: { item: string; count: number } | undefined;
   let cleanupOk = true;
@@ -1233,55 +1288,40 @@ export async function smeltLoad(
     const inputSlot = state.slots.find((s) => s.section === 'input')?.menuSlot;
     const fuelSlot = state.slots.find((s) => s.section === 'fuel')?.menuSlot;
     if (inputSlot === undefined || fuelSlot === undefined) return fail(tool, hud, 'precondition_failed', 'furnace slots missing');
-    const beforeInv = inventory(ctx);
-    const beforeInput = args.input ? itemCount(beforeInv, args.input.item) : 0;
-    const beforeFuel = args.fuel ? itemCount(beforeInv, args.fuel.item) : 0;
-    if (args.input) await loadSlot(ctx, inputSlot, args.input.item, args.input.count ?? 1);
-    if (args.fuel) await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1);
+    const mode = args.mode ?? 'ensure_at_least';
+    const existingInput = state.slots.find((s) => s.menuSlot === inputSlot)?.stack?.count ?? 0;
+    const existingFuel = state.slots.find((s) => s.menuSlot === fuelSlot)?.stack?.count ?? 0;
+    const targetInput = mode === 'add' ? existingInput + (args.input?.count ?? 0) : (args.input?.count ?? 1);
+    const targetFuel = mode === 'add' ? existingFuel + (args.fuel?.count ?? 0) : (args.fuel?.count ?? 1);
+    if (args.input) await loadSlot(ctx, inputSlot, args.input.item, args.input.count ?? 1, openedWindowId, mode);
+    if (args.fuel) await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1, openedWindowId, mode);
     const filled = await waitWindow(ctx, (w) => {
-      if (!w || w.windowId === 0) return false;
+      if (!w || w.windowId !== openedWindowId || w.carried !== null) return false;
       const inStack = w.slots.find((s) => s.menuSlot === inputSlot)?.stack;
       const fuelStack = w.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
-      const okInput = !args.input || (!!inStack && sameItem(inStack, args.input.item) && inStack.count >= (args.input.count ?? 1))
-        || (!!args.input && beforeInput - itemCount(inventory(ctx), args.input.item) >= (args.input.count ?? 1));
-      const okFuel = !args.fuel || (!!fuelStack && sameItem(fuelStack, args.fuel.item) && fuelStack.count >= (args.fuel.count ?? 1))
-        || (!!args.fuel && beforeFuel - itemCount(inventory(ctx), args.fuel.item) >= (args.fuel.count ?? 1));
+      const okInput = !args.input || (!!inStack && sameItem(inStack, args.input.item) && inStack.count >= targetInput);
+      const okFuel = !args.fuel || (!!fuelStack && sameItem(fuelStack, args.fuel.item) && fuelStack.count >= targetFuel);
       return okInput && okFuel;
     }, 2000);
     if (!filled) return fail(tool, hud, 'effect_not_observed', 'furnace load was not confirmed');
-    const afterInitial = windowState(ctx);
-    if (!afterInitial) return fail(tool, hud, 'insufficient_evidence', 'furnace window state lost after loading');
-    // Window states carrying player-side invIndex are the real furnace shape; only
-    // those can confirm slots and cursor. Synthetic/older fixtures still confirm via
-    // the authoritative inventory movement below.
-    const strict = afterInitial.slots.some((s) => s.invIndex !== undefined);
-    if (strict && !(await waitWindow(ctx, (w) => w !== undefined && w.carried === null, 1000))) {
-      return fail(tool, hud, 'effect_not_observed', 'cursor did not clear after loading furnace');
-    }
     const after = windowState(ctx);
-    if (!after) return fail(tool, hud, 'insufficient_evidence', 'furnace window state lost after loading');
+    if (!after || after.windowId !== openedWindowId) return fail(tool, hud, 'insufficient_evidence', 'furnace window changed after loading');
     const inNow = after.slots.find((s) => s.menuSlot === inputSlot)?.stack;
     loadedInput = inNow?.count ?? loadedInput;
     if (inNow) observedInput = { item: inNow.item, count: inNow.count };
     const fuelNow = after.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
-    const inputMoved = args.input ? beforeInput - itemCount(inventory(ctx), args.input.item) : 0;
-    const fuelMoved = args.fuel ? beforeFuel - itemCount(inventory(ctx), args.fuel.item) : 0;
-    if (args.input && !((strict && inNow && sameItem(inNow, args.input.item) && inNow.count >= (args.input.count ?? 1)) || inputMoved >= (args.input.count ?? 1))) {
+    if (args.input && (!inNow || !sameItem(inNow, args.input.item) || inNow.count < targetInput)) {
       return fail(tool, hud, 'effect_not_observed', 'input slot did not reach requested count');
     }
-    if (args.fuel && !((strict && fuelNow && sameItem(fuelNow, args.fuel.item) && fuelNow.count >= (args.fuel.count ?? 1)) || fuelMoved >= (args.fuel.count ?? 1))) {
+    if (args.fuel && (!fuelNow || !sameItem(fuelNow, args.fuel.item) || fuelNow.count < targetFuel)) {
       return fail(tool, hud, 'effect_not_observed', 'fuel slot did not reach requested count');
     }
-    if (strict && after.carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after loading furnace');
+    if (after.carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after loading furnace');
   } catch (e) {
     const message = String((e as Error)?.message ?? e);
     return fail(tool, hud, /already holds|missing|no empty/.test(message) ? 'precondition_failed' : 'effect_not_observed', message);
   } finally {
-    try {
-      cleanupOk = succeeded(await ctx.kernel.close());
-    } catch {
-      cleanupOk = false;
-    }
+    cleanupOk = await closeWindowCleanup(ctx, openedWindowId);
   }
   if (!cleanupOk) return fail(tool, hud, 'effect_not_observed', 'furnace window close was not confirmed');
   const watchId = args.watchId ?? `smelt:${pos.join(',')}:${Date.now()}`;
@@ -1319,8 +1359,12 @@ export async function smeltTake(
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open furnace');
-  const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
+  const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
+    && w.slots.some((s) => s.section === 'output'), 1500);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
+  const openedWindowId = windowState(ctx)?.windowId;
+  if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'furnace window id missing');
+  let completed: RawExecutionResult | undefined;
   try {
     const state = windowState(ctx)!;
     const sectionSlot = (section: 'output' | 'input' | 'fuel'): number | undefined => state.slots.find((s) => s.section === section)?.menuSlot;
@@ -1345,37 +1389,72 @@ export async function smeltTake(
       if (delta <= 0) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `${entry.section} output not observed`, hud };
       taken.push({ section: entry.section, item: stack.item, count: delta });
     }
-    if (taken.length === 0) return noOp(tool, hud, { resolvedPos: pos, taken });
-    return ok(tool, hud, { resolvedPos: pos, taken });
+    completed = taken.length === 0 ? noOp(tool, hud, { resolvedPos: pos, taken }) : ok(tool, hud, { resolvedPos: pos, taken });
+    return completed;
+  } catch (e) {
+    const aborted = abortedFailure(ctx);
+    return fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e));
   } finally {
-    await ctx.kernel.close();
+    const closed = await closeWindowCleanup(ctx, openedWindowId);
+    if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+      throw new Error('window close not confirmed');
+    }
   }
 }
 
-async function loadSlot(ctx: L2Context, menuSlot: number, item: string, count: number): Promise<void> {
-  const existing = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack ?? null;
+async function loadSlot(
+  ctx: L2Context,
+  menuSlot: number,
+  item: string,
+  count: number,
+  expectedWindowId?: number,
+  mode: 'add' | 'ensure_at_least' = 'ensure_at_least',
+): Promise<void> {
+  const first = windowState(ctx);
+  const existing = first?.slots.find((s) => s.menuSlot === menuSlot)?.stack ?? null;
   if (existing && !sameItem(existing, item)) throw new Error(`slot ${menuSlot} already holds ${existing.item}`);
-  let missing = Math.max(0, count - (existing?.count ?? 0));
+  const target = mode === 'add' ? (existing?.count ?? 0) + Math.max(0, count) : Math.max(0, count);
+  let missing = Math.max(0, target - (existing?.count ?? 0));
   if (missing === 0) return;
-  const windowId = windowState(ctx)?.windowId;
+  const windowId = expectedWindowId ?? first?.windowId;
   const ensureWindow = (): void => {
+    if (ctx.signal.aborted) throw new Error('load cancelled');
     const current = windowState(ctx);
     if (!current || current.windowId !== windowId) throw new Error('window changed during load');
   };
-  while (missing > 0) {
-    ensureWindow();
-    const stack = inventory(ctx)
-      .filter((s) => sameItem(s, item) && s.count > 0)
-      .sort((a, b) => b.count - a.count)[0];
-    if (!stack) throw new Error(`missing ${item}`);
-    const take = Math.min(missing, stack.count);
-    await click(ctx, stack.invSlot, 'left');
-    for (let i = 0; i < take; i += 1) {
+  let heldSource: number | undefined;
+  try {
+    while (missing > 0) {
       ensureWindow();
-      await clickMenu(ctx, menuSlot, 'right');
+      const stack = inventory(ctx)
+        .filter((s) => sameItem(s, item) && s.count > 0)
+        .sort((a, b) => b.count - a.count)[0];
+      if (!stack) throw new Error(`missing ${item}`);
+      const take = Math.min(missing, stack.count);
+      const before = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
+      await click(ctx, stack.invSlot, 'left');
+      heldSource = stack.invSlot;
+      ensureWindow();
+      for (let i = 0; i < take; i += 1) {
+        ensureWindow();
+        await clickMenu(ctx, menuSlot, 'right');
+      }
+      ensureWindow();
+      await click(ctx, stack.invSlot, 'left');
+      heldSource = undefined;
+      const confirmed = await waitWindow(ctx, (w) => {
+        if (!w || w.windowId !== windowId || w.carried !== null) return false;
+        const now = w.slots.find((s) => s.menuSlot === menuSlot)?.stack;
+        return !!now && sameItem(now, item) && now.count === before + take;
+      }, 1000);
+      if (!confirmed) throw new Error(`slot ${menuSlot} did not confirm ${take} ${item}`);
+      missing -= take;
     }
-    await click(ctx, stack.invSlot, 'left');
-    missing -= take;
+  } catch (e) {
+    if (heldSource !== undefined) {
+      try { await clearCursor(ctx, heldSource, new Set(), windowId); } catch { /* preserve original */ }
+    }
+    throw e;
   }
 }
 
@@ -1427,6 +1506,39 @@ async function waitBlock(ctx: L2Context, pos: Vec3, pred: (spec: BlockSpec) => b
 
 function samePos(a: Vec3, b: Vec3): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+
+export async function stripLog(
+  ctx: L2Context,
+  args: { target: Target; autoApproach?: boolean; allowModifyApproach?: boolean },
+): Promise<RawExecutionResult> {
+  const tool = 'act.work.strip';
+  const hud = ctx.hud();
+  const pos = resolveTarget(ctx.store, args.target);
+  if (!pos) return fail(tool, hud, 'precondition_failed', 'log target did not resolve');
+  const before = ctx.store.blockAt(pos);
+  if (isUnknown(before)) return fail(tool, hud, 'insufficient_evidence', before.reason);
+  if (normalizeId(before.value.id).includes('stripped_')) return noOp(tool, hud, { resolvedPos: pos, block: before.value });
+  if (!/(_log|_wood)$/.test(normalizeId(before.value.id))) {
+    return fail(tool, hud, 'precondition_failed', `target is not a log: ${normalizeId(before.value.id)}`);
+  }
+  if (args.autoApproach !== false) {
+    const approached = await approach(ctx, tool, hud, pos, 3.5, 4.5, args.allowModifyApproach === true);
+    if (approached) return approached;
+  }
+  const equipped = await equip(ctx, { item: { kind: 'any_of', ids: ['minecraft:netherite_axe', 'minecraft:diamond_axe', 'minecraft:iron_axe', 'minecraft:stone_axe', 'minecraft:wooden_axe'] } });
+  if (!succeeded(equipped)) return equipped;
+  const used = await ctx.kernel.useBlock(pos, 'up');
+  if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'strip interaction rejected');
+  const after = await waitBlock(ctx, pos, (spec) => normalizeId(spec.id).includes('stripped_'), 1500);
+  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'stripped block not observed', hud };
+  const result = ok(tool, hud, { resolvedPos: pos, block: after, from: before.value.id }, used.delta);
+  result.evidence = [
+    ...(used.evidence ?? []),
+    { claim: 'state_changed', source: 'authoritative', value: true },
+  ];
+  return result;
 }
 
 export async function collect(

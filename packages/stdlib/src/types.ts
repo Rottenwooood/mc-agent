@@ -32,11 +32,11 @@ export interface StdlibKernel {
   select(slot: number): Promise<ActionResult>;
   click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number): Promise<ActionResult>;
   /** Bounded L1 cursor return used only by cleanup scopes. */
-  returnCursor?(menuSlot?: number): Promise<ActionResult>;
+  returnCursor?(menuSlot?: number, expectedWindowId?: number): Promise<ActionResult>;
   button(buttonId: number): Promise<ActionResult>;
   rename(text: string): Promise<ActionResult>;
   trade(index: number): Promise<ActionResult>;
-  close(onCursorFull?: 'abort' | 'drop'): Promise<ActionResult>;
+  close(onCursorFull?: 'abort' | 'drop', expectedWindowId?: number): Promise<ActionResult>;
   stop(): Promise<ActionResult>;
   addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;
   awaitWatch(opts: { ids?: string[]; until?: unknown; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult>;

@@ -280,7 +280,7 @@ export class L1Kernel {
   }
 
   /** Return only the currently held cursor stack to its bounded player-inventory slot. */
-  async returnCursor(menuSlot?: number): Promise<ActionResult> {
+  async returnCursor(menuSlot?: number, expectedWindowId?: number): Promise<ActionResult> {
     const win = this.deps.store.window?.value;
     if (!win || !this.deps.store.isFresh()) {
       return this.fail('body.window.return_cursor', 'insufficient_evidence', 'window not observed');
@@ -297,9 +297,13 @@ export class L1Kernel {
     if (slot.stack !== null) {
       return this.fail('body.window.return_cursor', 'precondition_failed', 'cursor target is not empty');
     }
-    const windowId = win.windowId;
-    return this.bodyAction('body.window.return_cursor', 3, 'window.return_cursor', true, null, async () => {
+    const windowId = expectedWindowId ?? win.windowId;
+    if (win.windowId !== windowId) {
+      return this.fail('body.window.return_cursor', 'precondition_failed', 'window changed before cursor return');
+    }
+    return this.bodyAction('body.window.return_cursor', 3, 'window.return_cursor', true, null, async (signal) => {
       // Re-read after the lease/stop gate: a delayed preemption may have swapped menus.
+      if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'cursor return cancelled' };
       const current = this.deps.store.window?.value;
       if (!current) return { accepted: false, code: 'invalid_window', detail: 'window not observed' };
       if (current.windowId !== windowId) return { accepted: false, code: 'invalid_window', detail: 'window changed before cursor return' };
@@ -313,10 +317,13 @@ export class L1Kernel {
     });
   }
 
-  async close(onCursorFull: 'abort' | 'drop' = 'abort'): Promise<ActionResult> {
+  async close(onCursorFull: 'abort' | 'drop' = 'abort', expectedWindowId?: number): Promise<ActionResult> {
     const win = this.deps.store.window?.value;
     if (!win || !this.deps.store.isFresh()) {
       return this.fail('body.window.close', 'insufficient_evidence', 'window not observed');
+    }
+    if (expectedWindowId !== undefined && win.windowId !== expectedWindowId) {
+      return this.fail('body.window.close', 'precondition_failed', 'window changed before close');
     }
     const carried = win.carried;
     const empty = carried ? emptyPlayerSlot(win) : undefined;
@@ -324,13 +331,20 @@ export class L1Kernel {
       return this.fail('body.window.close', 'precondition_failed', 'cursor full and no empty player slot');
     }
     return this.bodyAction('body.window.close', 3, 'window.close', false, 'window', async (signal) => {
-      const current = this.deps.store.window?.value;
-      if (!current) return { accepted: false, code: 'invalid_window', detail: 'window not observed' };
-      if (current.windowId !== win.windowId) {
-        return current.windowId === 0
-          ? { accepted: true, code: 'ok' }
-          : { accepted: false, code: 'invalid_window', detail: 'window changed before close' };
-      }
+      const assertIdentity = (): Receipt | undefined => {
+        if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'window close cancelled' };
+        const current = this.deps.store.window?.value;
+        if (!current) return { accepted: false, code: 'invalid_window', detail: 'window not observed' };
+        if (current.windowId !== win.windowId) {
+          return current.windowId === 0
+            ? { accepted: true, code: 'ok' }
+            : { accepted: false, code: 'invalid_window', detail: 'window changed before close' };
+        }
+        return undefined;
+      };
+      const cancelled = assertIdentity();
+      if (cancelled) return cancelled;
+      const current = this.deps.store.window?.value!;
       const currentCarried = current.carried;
       const currentEmpty = currentCarried ? emptyPlayerSlot(current) : undefined;
       if (currentCarried && currentEmpty === undefined && onCursorFull === 'abort') {
@@ -340,24 +354,37 @@ export class L1Kernel {
         if (currentEmpty !== undefined) {
           const clicked = await this.deps.body.window.click(currentEmpty, 'left');
           if (!clicked.accepted) return clicked;
-          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500);
-          if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
+          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500, signal);
+          if (!cleared) {
+            if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'window close cancelled' };
+            return { accepted: false, code: 'invalid_window', detail: 'cursor did not clear' };
+          }
+          const afterClear = assertIdentity();
+          if (afterClear) return afterClear;
         } else if (onCursorFull === 'drop') {
           const dropped = await this.deps.body.window.click(-999, 'left');
           if (!dropped.accepted) return dropped;
-          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500);
-          if (!cleared) return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };
+          const cleared = await this.waitForWindow((w) => w?.windowId === current.windowId && w.carried === null, 500, signal);
+          if (!cleared) {
+            if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'window close cancelled' };
+            return { accepted: false, code: 'invalid_window', detail: 'cursor did not drop' };
+          }
+          const afterDrop = assertIdentity();
+          if (afterDrop) return afterDrop;
         }
       }
+      const beforePacket = assertIdentity();
+      if (beforePacket) return beforePacket;
       const receipt = await this.deps.body.window.close();
       if (!receipt.accepted || win.windowId === 0) return receipt;
+      if (signal.aborted) return { accepted: false, code: 'cancelled', detail: 'window close cancelled' };
       // A close receipt is not proof that the server returned us to the player menu.
       // Keep the lease until the authoritative window actually reaches id 0; a new
       // container opening during this window must not be counted as a successful close.
-      const confirmed = await this.waitForWindow((w) => w?.windowId === 0, 1500);
+      const confirmed = await this.waitForWindow((w) => w?.windowId === 0, 1500, signal);
       return confirmed
         ? receipt
-        : { accepted: false, code: 'invalid_window', detail: 'window close not confirmed' };
+        : { accepted: false, code: signal.aborted ? 'cancelled' : 'invalid_window', detail: signal.aborted ? 'window close cancelled' : 'window close not confirmed' };
     }, undefined, undefined, 'close');
   }
 
@@ -748,7 +775,7 @@ export class L1Kernel {
       : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
   }
 
-  private waitForWindow(pred: (w: WindowState | undefined) => boolean, ms: number): Promise<boolean> {
+  private waitForWindow(pred: (w: WindowState | undefined) => boolean, ms: number, signal?: AbortSignal): Promise<boolean> {
     return new Promise((resolve) => {
       let done = false;
       const finish = (value: boolean): void => {
@@ -756,11 +783,17 @@ export class L1Kernel {
         done = true;
         clearTimeout(timer);
         unsub();
+        signal?.removeEventListener('abort', onAbort);
         resolve(value);
       };
-      const check = (): void => { if (pred(this.deps.store.window?.value)) finish(true); };
+      const onAbort = (): void => finish(false);
+      const check = (): void => {
+        if (signal?.aborted) { finish(false); return; }
+        if (pred(this.deps.store.window?.value)) finish(true);
+      };
       const unsub = this.deps.store.eventBus.on('window_changed', check);
       const timer = setTimeout(() => finish(false), ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
       check();
     });
   }
