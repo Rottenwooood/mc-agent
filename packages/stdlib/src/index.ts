@@ -1,6 +1,7 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
 import type { ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
+import { deltaHasChange } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import type { BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
@@ -86,8 +87,7 @@ export class StdlibActions {
       });
       runner = new GlassBoxRunner(wrapped, this.store, signal, hud);
       const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
-      const result = await executeL2(name, report, runner, (ctx) => handler(ctx, args)) as CompoundActionResult;
-      return this.attachDelta(result, checkpoint);
+      return executeL2(name, report, runner, (ctx) => handler(ctx, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
     if (this.lease) return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
     return run(opts.signal ?? new AbortController().signal);
@@ -102,13 +102,23 @@ export class StdlibActions {
     }
   }
 
-  private attachDelta(result: CompoundActionResult, checkpoint: StateCheckpoint | undefined): CompoundActionResult {
-    if (!checkpoint || result.delta || result.effectStatus !== 'pass' || result.controlStatus !== 'completed') return result;
-    try {
-      return { ...result, delta: this.diff.diff(checkpoint) };
-    } catch {
-      return result;
+  private decorateRaw<T>(raw: RawExecutionResult<T>, checkpoint: StateCheckpoint | undefined): RawExecutionResult<T> {
+    if (raw.effectStatus !== 'pass' || raw.controlStatus !== 'completed') return raw;
+    let delta = raw.delta;
+    if (!delta && checkpoint) {
+      try {
+        delta = this.diff.diff(checkpoint);
+      } catch {
+        return raw;
+      }
     }
+    if (!delta) return raw;
+    if (!deltaHasChange(delta)) return { ...raw, delta };
+    return {
+      ...raw,
+      delta,
+      evidence: [...(raw.evidence ?? []), { claim: 'state_changed', source: 'authoritative', value: true }],
+    };
   }
 
   private async hud(): Promise<AmbientHud> {

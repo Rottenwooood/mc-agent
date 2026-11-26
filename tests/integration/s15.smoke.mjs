@@ -234,6 +234,20 @@ for (let i = 0; i < 3; i++) {
 const liveCollectPromote = await runtime.call('flow.promote', { name: 'lib.agent.live_collect' });
 if (liveCollectPromote.effectStatus !== 'pass') throw new Error(`live collect was not promoted: ${JSON.stringify(liveCollectPromote)}`);
 
+// Compact must only shrink the outward report; the pre-compaction delta evidence
+// still has to drive the flow effect decision.
+await resetHand();
+const compactEquip = await runtime.call('flow.run', {
+  report: 'compact',
+  program: { name: 'lib.agent.compact_equip', steps: [{ op: 'call', action: 'act.inv.equip', args: { item: 'minecraft:stone' } }] },
+});
+if (compactEquip.effectStatus !== 'pass' || compactEquip.reportMode !== 'compact') throw new Error(`compact equip ${JSON.stringify(compactEquip)}`);
+const compactPickup = await runtime.call('flow.run', {
+  report: 'compact',
+  program: { name: 'lib.agent.compact_pickup', steps: [{ op: 'call', action: 'act.inv.collect', args: { radius: 8, filter: 'minecraft:stone' } }] },
+});
+if (compactPickup.effectStatus !== 'pass' || compactPickup.reportMode !== 'compact') throw new Error(`compact pickup ${JSON.stringify(compactPickup)}`);
+
 // A nested flow that only binds a variable is still a no-op for the caller.
 const inner = { name: 'lib.agent.nested_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };
 const outer = { name: 'lib.agent.nested_outer', steps: [{ op: 'call', action: 'lib.agent.nested_inner' }] };

@@ -10,8 +10,8 @@ import type {
   ReportMode,
   Stmt,
   StepTraceEntry,
-  WorldDelta,
 } from '@mc-agent/schema';
+import { deltaHasChange } from '@mc-agent/schema';
 import { evalExpr, evalTri, type BodyLease, type GuardEngine } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
@@ -465,25 +465,11 @@ export class FlowEvaluator {
 }
 
 function isPositiveEvidence(result: FlowActionResult): boolean {
-  // Reuse the action's authoritative state delta. A pass/no_op receipt alone is not
-  // evidence: reads, controls and already-satisfied postconditions did not change the
-  // world, and unrelated deltas without a completed pass must not promote a flow.
-  return result.effectStatus === 'pass'
-    && !result.controlOnly
-    && result.controlStatus === 'completed'
-    && result.delta !== undefined
-    && deltaChanged(result.delta);
-}
-
-function deltaChanged(delta: WorldDelta): boolean {
-  if (delta.blocks.changes.length > 0) return true;
-  if (delta.inventory.slotDiffs.length > 0) return true;
-  if (Object.values(delta.inventory.netCounts).some((n) => n !== 0)) return true;
-  if (delta.window && delta.window.slotDiffs.length > 0) return true;
-  if (delta.drops.spawned.length > 0) return true;
-  if (delta.entities.damaged.length > 0 || delta.entities.killed.length > 0) return true;
-  const self = delta.self;
-  return !!self.movedFrom || !!self.movedTo || self.hpDelta !== 0 || self.foodDelta !== 0 || self.airTicksDelta !== 0 || !!self.heldChanged;
+  if (result.effectStatus !== 'pass' || result.controlStatus !== 'completed' || result.controlOnly) return false;
+  // L2 attaches this flag from the pre-compaction delta; compact output intentionally
+  // drops per-cell detail, so delta inspection alone cannot recover the effect.
+  if (result.evidence?.some((e) => e.claim === 'state_changed' && e.value === true)) return true;
+  return result.delta !== undefined && deltaHasChange(result.delta);
 }
 
 function actionSucceeded(result: FlowActionResult): boolean {

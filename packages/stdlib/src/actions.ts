@@ -11,7 +11,7 @@ import type {
   Vec3,
   WindowState,
 } from '@mc-agent/schema';
-import { invSlotToMenuSlot, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
+import { INVENTORY_MENU, invSlotToMenuSlot, isUnknown, matchBlockSpec, normalizeId } from '@mc-agent/schema';
 import { planRecipe, type WorldStore } from '@mc-agent/world/v2';
 import { resolveTarget } from '@mc-agent/kernel';
 import type { L2Context, RawExecutionResult } from './types.js';
@@ -26,13 +26,22 @@ const fail = (tool: string, hud: AmbientHud, reason: ActionResult['reason'] & st
   tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: detail, hud,
 });
 
+function playerMenuSlot(invSlot: number): number {
+  if (invSlot === 39) return INVENTORY_MENU.armor.head;
+  if (invSlot === 38) return INVENTORY_MENU.armor.chest;
+  if (invSlot === 37) return INVENTORY_MENU.armor.legs;
+  if (invSlot === 36) return INVENTORY_MENU.armor.feet;
+  if (invSlot === 40) return INVENTORY_MENU.offhand;
+  return invSlotToMenuSlot(invSlot);
+}
+
 function menuForInv(ctx: L2Context, invSlot: number): number {
   const win = windowState(ctx);
-  if (!win || win.windowId === 0) return invSlotToMenuSlot(invSlot);
-  const slot = win.slots.find((s) => s.invIndex === invSlot && (s.section === 'main' || s.section === 'hotbar'));
+  if (!win || win.windowId === 0) return playerMenuSlot(invSlot);
+  const slot = win.slots.find((s) => s.invIndex === invSlot);
   if (slot) return slot.menuSlot;
-  // Some test doubles omit player-side metadata; real windows always expose invIndex.
-  if (!win.slots.some((s) => s.invIndex !== undefined)) return invSlot;
+  // Some test doubles omit player-side metadata; use the explicit player mapping.
+  if (!win.slots.some((s) => s.invIndex !== undefined)) return playerMenuSlot(invSlot);
   throw new Error(`invSlot ${invSlot} is not in the current window`);
 }
 
@@ -370,12 +379,12 @@ export async function equip(
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${String(args.item)} in inventory`);
 
   const beforeSelf = ctx.store.self?.value;
-  const armorSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
+  const armorInvSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
   const already = dest === 'hand'
     ? sameItem(beforeSelf?.mainHand, stack.item)
     : dest === 'offhand'
       ? sameItem(beforeSelf?.offHand, stack.item)
-      : inv.some((s) => s.invSlot === armorSlot && sameItem(s, stack.item));
+      : inv.some((s) => s.invSlot === armorInvSlot && sameItem(s, stack.item));
   if (already) return noOp(tool, hud, { equipped: stack.item, dest });
 
   if (dest === 'hand') {
@@ -394,7 +403,7 @@ export async function equip(
     if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   } else {
     await click(ctx, stack.invSlot, 'left');
-    await ctx.kernel.click(armorSlot, 'left');
+    await ctx.kernel.click(menuForInv(ctx, armorInvSlot), 'left');
     if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   }
 
@@ -402,8 +411,7 @@ export async function equip(
     const self = ctx.store.self?.value;
     if (dest === 'hand') return !!self && sameItem(self.mainHand, stack.item);
     if (dest === 'offhand') return !!self && sameItem(self.offHand, stack.item);
-    const invSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
-    return inv2.some((s) => s.invSlot === invSlot && sameItem(s, stack.item));
+    return inv2.some((s) => s.invSlot === armorInvSlot && sameItem(s, stack.item));
   }, 1500);
   if (!after) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to ${dest}`);
   return ok(tool, hud, { equipped: stack.item, dest });

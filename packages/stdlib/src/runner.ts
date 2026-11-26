@@ -106,6 +106,7 @@ export async function executeL2<T>(
   report: ReportMode = 'detail',
   runner: GlassBoxRunner,
   fn: (ctx: L2Context) => Promise<RawExecutionResult<T>>,
+  decorate?: (raw: RawExecutionResult<T>) => RawExecutionResult<T>,
 ): Promise<CompoundActionResult<T>> {
   try {
     const raw = await runner.phase(tool, async () => {
@@ -122,14 +123,16 @@ export async function executeL2<T>(
     });
     runner.setHud(raw.hud);
     const hud = runner.mergedHud();
-    return formatReport({ ...raw, hud, failedPhase: raw.failedPhase ?? runner.failedPhase, trace: raw.trace ?? runner.trace }, report);
+    const decorated = decorate ? decorate(raw) : raw;
+    return formatReport({ ...decorated, hud, failedPhase: decorated.failedPhase ?? runner.failedPhase, trace: decorated.trace ?? runner.trace }, report);
   } catch (e) {
     const failure = e as PhaseFailure;
     const phaseResult = failure?.result as PhaseResult<RawExecutionResult> | undefined;
     const raw = phaseResult?.value;
     const hud = runner.mergedHud();
     if (raw) {
-      return formatReport({ ...raw, hud, failedPhase: raw.failedPhase ?? failure.phase, trace: runner.trace }, report) as CompoundActionResult<T>;
+      const decorated = decorate ? decorate(raw as RawExecutionResult<T>) : raw as RawExecutionResult<T>;
+      return formatReport({ ...decorated, hud, failedPhase: decorated.failedPhase ?? failure.phase, trace: runner.trace }, report) as CompoundActionResult<T>;
     }
     return formatReport({
       tool,

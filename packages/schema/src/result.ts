@@ -115,6 +115,21 @@ export interface ActionResult<T = unknown> {
   hud: AmbientHud;
 }
 
+/**
+ * True only when the authoritative delta contains a concrete state transition.
+ * Compaction summaries and truncated history markers are deliberately ignored.
+ */
+export function deltaHasChange(delta: WorldDelta): boolean {
+  if (delta.blocks.changes.length > 0) return true;
+  if (delta.inventory.slotDiffs.length > 0) return true;
+  if (Object.values(delta.inventory.netCounts).some((n) => n !== 0)) return true;
+  if (delta.window && delta.window.slotDiffs.length > 0) return true;
+  if (delta.drops.spawned.length > 0) return true;
+  if (delta.entities.damaged.length > 0 || delta.entities.killed.length > 0) return true;
+  const self = delta.self;
+  return !!self.movedFrom || !!self.movedTo || self.hpDelta !== 0 || self.foodDelta !== 0 || self.airTicksDelta !== 0 || !!self.heldChanged;
+}
+
 /** L2/L3 (act/flow/lib) result: adds report folding and phase info. */
 export interface CompoundActionResult<T = unknown> extends ActionResult<T> {
   reportMode: ReportMode;

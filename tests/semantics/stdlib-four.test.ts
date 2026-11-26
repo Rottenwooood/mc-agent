@@ -15,6 +15,7 @@ import type {
 import type { WorldStore } from '@mc-agent/world/v2';
 import { StdlibActions, formatReport } from '@mc-agent/stdlib';
 import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+import { deltaHasChange } from '@mc-agent/schema';
 import { BodyLease } from '@mc-agent/kernel';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
 
@@ -92,7 +93,10 @@ class FakeKernel {
   select(): Promise<ActionResult> { return Promise.resolve(actionOk('body.hand.select')); }
   async click(menuSlot: number, mode: string): Promise<ActionResult> {
     this.calls.push(`${menuSlot}:${mode}`);
-    const invSlot = menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot;
+    const armorInv = menuSlot >= 5 && menuSlot <= 8 && this.store.window.value.windowId === 0
+      ? [39, 38, 37, 36][menuSlot - 5]
+      : undefined;
+    const invSlot = armorInv ?? (menuSlot >= 36 && menuSlot <= 44 ? menuSlot - 36 : menuSlot);
     const inv = this.store.inventory.value;
     const stack = inv.find((s) => s.invSlot === invSlot);
     const carried = this.store.window.value.carried;
@@ -438,6 +442,18 @@ describe('S14 review regressions', () => {
   });
 });
 
+describe('S15 armor slot mapping', () => {
+  it('clicks the player-menu armor slot instead of the inventory fact index', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:iron_helmet', count: 1 }]);
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.equip', { item: 'minecraft:iron_helmet', dest: 'head' });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.calls).toEqual(['36:left', '5:left']);
+    expect(store.inventory.value.find((s) => s.invSlot === 39)?.item).toBe('minecraft:iron_helmet');
+  });
+});
+
 describe('S15 stdlib no-op regressions', () => {
   it('reports no_op for an empty collect and when the target item is already equipped', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:stone', count: 8 }]);
@@ -538,5 +554,31 @@ describe('S15 flow HUD and effect evidence regressions', () => {
       hud,
     });
     expect((await flow.run({ steps: [{ op: 'call', action: 'act.test' }] })).effectStatus).toBe('pass');
+  });
+
+  it('uses pre-compaction state evidence but not a truncated marker', async () => {
+    const store = new FakeStore([]);
+    const full = worldDelta([2, 64, 0], 'minecraft:air', 'minecraft:stone');
+    const compact = formatReport({
+      tool: 'act.test',
+      effectStatus: 'pass',
+      controlStatus: 'completed',
+      delta: full,
+      evidence: [{ claim: 'state_changed', source: 'authoritative', value: true }],
+      hud,
+    }, 'compact');
+    expect(compact.delta?.blocks.changes).toEqual([]);
+    const flow = new FlowEvaluator({
+      store: store as unknown as WorldStore,
+      actions: { names: ['act.test'], has: () => true, invoke: async () => compact },
+      hud,
+    });
+    expect((await flow.run({ steps: [{ op: 'call', action: 'act.test' }] }, {}, 'compact')).effectStatus).toBe('pass');
+
+    const truncatedOnly: WorldDelta = {
+      ...full,
+      blocks: { changes: [], truncated: { total: 12, summary: { 'minecraft:stone->minecraft:air': 12 } } },
+    };
+    expect(deltaHasChange(truncatedOnly)).toBe(false);
   });
 });
