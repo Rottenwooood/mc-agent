@@ -105,11 +105,14 @@ export class StdlibActions {
   private decorateRaw<T>(raw: RawExecutionResult<T>, checkpoint: StateCheckpoint | undefined): RawExecutionResult<T> {
     if (raw.effectStatus !== 'pass' || raw.controlStatus !== 'completed') return raw;
     let delta = raw.delta;
-    if (!delta && checkpoint) {
+    if (checkpoint) {
       try {
+        // The action may have handed back an early L1 delta before its final
+        // authoritative wait completed. The L2 checkpoint is the completion boundary;
+        // prefer that final diff and use the action delta only as a fallback.
         delta = this.diff.diff(checkpoint);
       } catch {
-        return raw;
+        // Keep the action delta if the checkpoint cannot be finalized.
       }
     }
     if (!delta) return raw;
