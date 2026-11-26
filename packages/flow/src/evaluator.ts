@@ -51,7 +51,8 @@ export interface FlowEvaluatorOptions {
 export class FlowEvaluator {
   private readonly flows = new Map<string, FlowProgram>();
   private readonly validator: StaticValidator;
-  private readonly knownActions: Set<string>;
+  private readonly baseActions: Set<string>;
+  private knownActions: Set<string>;
   private readonly budget: Required<FlowBudget>;
   private readonly hardLimit: Required<FlowBudget>;
   private steps = 0;
@@ -68,7 +69,8 @@ export class FlowEvaluator {
   private runQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: FlowEvaluatorOptions) {
-    this.knownActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
+    this.baseActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
+    this.knownActions = new Set(this.baseActions);
     this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name));
     this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
     this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
@@ -76,9 +78,33 @@ export class FlowEvaluator {
   }
 
   define(program: FlowProgram): void {
-    if (program.name) this.knownActions.add(program.name);
     const normalized = this.validator.validate(program);
-    if (normalized.name) this.flows.set(normalized.name, normalized);
+    if (normalized.name) {
+      this.knownActions.add(normalized.name);
+      this.flows.set(normalized.name, normalized);
+    }
+  }
+
+  /** Validate a candidate active set atomically, without mutating the current flows. */
+  validateFlows(programs: FlowProgram[]): FlowProgram[] {
+    const candidate = new Map<string, FlowProgram>();
+    for (const program of programs) {
+      if (program.name) candidate.set(program.name, program);
+    }
+    const validator = new StaticValidator(this.baseActions, (name) => candidate.get(name));
+    return programs.map((program) => validator.validate(program));
+  }
+
+  /** Replace the active flow set atomically; a failed validation leaves it untouched. */
+  replaceFlows(programs: FlowProgram[]): void {
+    const normalized = this.validateFlows(programs);
+    this.flows.clear();
+    for (const program of normalized) {
+      if (program.name) this.flows.set(program.name, program);
+    }
+    this.knownActions.clear();
+    for (const action of this.baseActions) this.knownActions.add(action);
+    for (const name of this.flows.keys()) this.knownActions.add(name);
   }
 
   list(): string[] {

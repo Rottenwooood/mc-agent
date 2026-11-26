@@ -88,7 +88,6 @@ export class ResidentRuntime {
     });
     this.library = ActionLibrary.load(config.actionsPath);
     for (const program of Object.values(STDLIB_FLOWS)) this.library.installBuiltin(program);
-    for (const active of this.library.activePrograms()) this.flow.define(active.program);
     this.skills = SkillLibrary.load(config.skillsPath);
     this.installStaticTools();
     this.syncDynamicTools();
@@ -123,23 +122,21 @@ export class ResidentRuntime {
 
   /** Publish only active versions; the signature includes the exact version and spec. */
   syncDynamicTools(): boolean {
-    const active = this.library.activePrograms().filter((v) => (v.program.name ?? '').startsWith('lib.'));
+    const allActive = this.library.activePrograms();
+    const active = allActive.filter((v) => (v.program.name ?? '').startsWith('lib.'));
     const sig = active
       .map((v) => `${v.program.name}@${v.version}:${JSON.stringify(v.program)}`)
       .sort()
       .join('\n');
     if (sig === this.toolSignature) return false;
+    // Publish a complete active set atomically; validation sees every sibling definition
+    // regardless of archive order, and a failure leaves the previous set untouched.
+    this.flow.replaceFlows(allActive.map((v) => v.program));
     const activeNames = new Set(active.map((v) => v.program.name!));
     for (const t of this.registry.list()) {
       if (t.name.startsWith('lib.') && !activeNames.has(t.name)) this.registry.unregister(t.name);
     }
-    for (const name of this.flow.list()) {
-      if (name.startsWith('lib.') && !activeNames.has(name)) this.flow.remove(name);
-    }
-    for (const v of active) {
-      this.flow.define(v.program);
-      this.registry.register(this.makeLibTool(v.program, v.version));
-    }
+    for (const v of active) this.registry.register(this.makeLibTool(v.program, v.version));
     this.toolSignature = sig;
     return true;
   }
@@ -165,7 +162,7 @@ export class ResidentRuntime {
 
   private installStaticTools(): void {
     const defs: ToolDef[] = [
-      this.actionTool('obs.look', 'Look at the local world at brief/standard/voxel LOD.', object({ detail: { enum: ['brief', 'standard', 'voxel'], default: 'standard' }, radius: { type: 'integer' }, height: { type: 'integer' }, filter: { type: 'object', additionalProperties: true }, maxChars: { type: 'integer' } })),
+      this.actionTool('obs.look', 'Look at the local world at brief/standard/voxel LOD.', object({ detail: { enum: ['brief', 'standard', 'voxel'], default: 'standard' }, radius: { type: 'integer' }, height: { type: 'integer' }, focus: { enum: ['general', 'mining', 'building', 'combat', 'farming'], default: 'general' }, filter: { type: 'object', additionalProperties: true }, maxChars: { type: 'integer' } })),
       this.actionTool('obs.inventory', 'Read the authoritative player inventory.', object({ detail: { enum: ['summary', 'slots'], default: 'summary' } })),
       this.actionTool('obs.inspect', 'Inspect one block, entity or the open window.', object({ target: { type: 'object', additionalProperties: true } }, ['target'])),
       this.actionTool('obs.raycast', 'Raycast from the eye along the view.', object({ maxDistance: { type: 'number' } })),
@@ -368,6 +365,11 @@ export class ResidentRuntime {
           case 'flow.promote': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
             const version = typeof args.version === 'number' ? args.version : undefined;
+            const target = this.library.version(args.name, version);
+            if (!target) return this.fail(name, 'unknown version');
+            const candidates = this.candidateActive(args.name, target.program);
+            const invalid = this.validateCandidate(candidates);
+            if (invalid) return this.bad(name, invalid);
             const decision = this.library.activate(args.name, version);
             if (!decision.activate) return this.fail(name, decision.reason);
             this.syncDynamicTools();
@@ -375,12 +377,23 @@ export class ResidentRuntime {
           }
           case 'flow.rollback': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
+            const rec = this.library.get(args.name);
+            if (!rec) return this.bad(name, `unknown flow ${args.name}`);
+            const current = rec.activeVersion;
+            const previous = [...rec.versions]
+              .filter((v) => v.status === 'superseded' && (current === null || v.version < current))
+              .sort((a, b) => b.version - a.version)[0];
+            const invalid = this.validateCandidate(this.candidateActive(args.name, previous?.program));
+            if (invalid) return this.bad(name, invalid);
             if (!this.library.rollback(args.name, typeof args.reason === 'string' ? args.reason : 'rollback requested')) return this.bad(name, `unknown flow ${args.name}`);
             this.syncDynamicTools();
             return this.ok(name, { name: args.name, activeVersion: this.library.active(args.name)?.version ?? null });
           }
           case 'flow.retire': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
+            if (!this.library.get(args.name)) return this.bad(name, `unknown flow ${args.name}`);
+            const invalid = this.validateCandidate(this.candidateActive(args.name, undefined));
+            if (invalid) return this.bad(name, invalid);
             if (!this.library.retire(args.name, typeof args.reason === 'string' ? args.reason : 'retired')) return this.bad(name, `unknown flow ${args.name}`);
             this.syncDynamicTools();
             return this.ok(name, { name: args.name, activeVersion: null });
@@ -422,7 +435,10 @@ export class ResidentRuntime {
       title: name,
       description: program.description ?? `Run ${name}.`,
       inputSchema: flowSchema(program),
-      handler: async (args) => this.runRecorded(name, version, program, args, args.report === 'compact' ? 'compact' : 'detail'),
+      handler: async (args) => {
+        const { report: mode, ...params } = args;
+        return this.runRecorded(name, version, program, params, mode === 'compact' ? 'compact' : 'detail');
+      },
     };
   }
 
@@ -440,11 +456,31 @@ export class ResidentRuntime {
     return result;
   }
 
+  private candidateActive(name: string, replacement: FlowProgram | undefined): FlowProgram[] {
+    const programs = this.library.activePrograms()
+      .filter((v) => v.program.name !== name)
+      .map((v) => v.program);
+    if (replacement) programs.push(replacement);
+    return programs;
+  }
+
   private validator(): StaticValidator {
+    const active = this.library.activePrograms();
+    const byName = new Map(active.map((v) => [v.program.name!, v.program]));
     return new StaticValidator(
-      new Set([...this.invoker.names, ...this.library.list().map((a) => a.name)]),
-      (name) => this.library.version(name)?.program,
+      new Set([...this.invoker.names, ...byName.keys()]),
+      (name) => byName.get(name),
     );
+  }
+
+  /** Validate a candidate active set before any library mutation or persistence. */
+  private validateCandidate(programs: FlowProgram[]): string | null {
+    try {
+      this.flow.validateFlows(programs);
+      return null;
+    } catch (e) {
+      return String((e as Error)?.message ?? e);
+    }
   }
 
   private programFrom(args: Record<string, unknown>): FlowProgram | null {

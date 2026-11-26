@@ -1,6 +1,6 @@
 // S15 smoke: v2 ResidentRuntime assembles the seven-root MCP surface and answers
 // real look/inventory/flow calls over an injected WorldPort/BodyPort pair.
-import { rmSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { ResidentRuntime } from '../../apps/agent/dist/runtime.js';
 import { toMcpName } from '../../packages/interfaces/mcp/dist/index.js';
 
@@ -106,6 +106,8 @@ for (const n of required) {
 if (mcpNames.some((n) => n.includes('.'))) throw new Error('MCP name mapping left dots');
 const look = await runtime.call('obs.look', { detail: 'brief' });
 if (look.effectStatus !== 'pass') throw new Error(`obs.look ${JSON.stringify(look)}`);
+const lookSchema = runtime.registry.get('obs.look')?.inputSchema;
+if (!lookSchema?.properties?.focus?.enum?.includes('mining')) throw new Error('obs.look focus is missing');
 const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
 const mineSchema = runtime.registry.get('body.hand.mine')?.inputSchema;
@@ -259,7 +261,7 @@ await runtime.call('flow.define', { program: outer });
 runtime.flow.define(inner);
 runtime.flow.define(outer);
 for (let i = 0; i < 3; i++) {
-  const nested = await runtime.call('flow.test', { name: 'lib.agent.nested_outer' });
+  const nested = await runtime.call('flow.run', { program: outer });
   if (nested.effectStatus !== 'no_op') throw new Error(`nested no-action flow reported ${nested.effectStatus}`);
 }
 const nestedPromote = await runtime.call('flow.promote', { name: 'lib.agent.nested_outer' });
@@ -294,5 +296,41 @@ const budgeted = await runtime.call('flow.run', {
   budget: { maxSteps: 1 },
 });
 if (budgeted.reason !== 'budget_exceeded') throw new Error(`budget was not applied ${JSON.stringify(budgeted)}`);
+// A persisted archive whose record order is A (with v2 active) before B must restart
+// as one complete active set. A v2 calls B; neither record order nor version history
+// may become an implicit dependency.
+const archivePath = `/tmp/opencode/s15-smoke-archive-${process.pid}.json`;
+const stats = { uses: 0, pass: 0, fail: 0, unknown: 0, recent: [], repairs: 0, regressions: 0, lastUsedAt: null };
+const archive = {
+  thresholds: { minUses: 3, minPassRate: 0.6, recentWindow: 5, minRecentPassRate: 0.6 },
+  actions: [
+    {
+      name: 'lib.agent.restart_a', description: 'A', activeVersion: 2, history: [],
+      versions: [
+        { version: 1, status: 'superseded', program: { name: 'lib.agent.restart_a', steps: [{ op: 'let', name: 'old', value: 1 }] }, stats },
+        { version: 2, status: 'active', program: { name: 'lib.agent.restart_a', steps: [{ op: 'call', action: 'lib.agent.restart_b' }] }, stats },
+      ],
+    },
+    {
+      name: 'lib.agent.restart_b', description: 'B', activeVersion: 1, history: [],
+      versions: [{ version: 1, status: 'active', program: { name: 'lib.agent.restart_b', steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] }, stats }],
+    },
+  ],
+};
+writeFileSync(archivePath, JSON.stringify(archive));
+const restarted = new ResidentRuntime(worldPort, bodyPort, {
+  username: 'SmokeBot', actionsPath: archivePath, skillsPath, freshnessMs: 60000,
+});
+if (!restarted.registry.has('lib.agent.restart_a') || !restarted.registry.has('lib.agent.restart_b')) {
+  throw new Error('A->B archive restart did not publish both active definitions');
+}
+await restarted.stop();
+
+const draftInner = { name: 'lib.agent.draft_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };
+const draftOuter = { name: 'lib.agent.draft_outer', steps: [{ op: 'call', action: 'lib.agent.draft_inner' }] };
+await runtime.call('flow.define', { program: draftInner });
+const rejectedDraft = await runtime.call('flow.define', { program: draftOuter });
+if (rejectedDraft.effectStatus !== 'unobservable') throw new Error('draft-to-draft dependency was accepted');
+
 await runtime.stop();
 console.log('S15 PASS', JSON.stringify({ tools: names.length, mcpNames: mcpNames.slice(0, 8), look: look.data?.detail, flow: flow.effectStatus }));

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { FlowProgram } from '@mc-agent/schema';
 import { ExprNormalizationError, normalizeExpr, normalizeFlowProgram } from '@mc-agent/schema';
 import { evalExpr } from '@mc-agent/kernel';
-import { StaticValidator } from '@mc-agent/flow';
+import { FlowEvaluator, StaticValidator, type FlowActionInvoker } from '@mc-agent/flow';
 
 const evalNoWorld = (expr: Parameters<typeof evalExpr>[0]) => evalExpr(expr, { store: {} as never });
 
@@ -54,6 +54,29 @@ describe('Flow Expr normalization', () => {
     const b: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'call', action: 'lib.agent.a' }] };
     const cyclic = new StaticValidator(new Set(['lib.agent.a', 'lib.agent.b']), (name) => ({ 'lib.agent.a': a, 'lib.agent.b': b })[name]);
     expect(() => cyclic.validate(a)).toThrow(/cyclic flow call/);
+  });
+
+  it('validates a complete active A->B set independently of dictionary order', () => {
+    const actions: FlowActionInvoker = {
+      names: ['body.motion.walk'],
+      has: () => true,
+      invoke: async (name) => ({ tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: {} as never }),
+    };
+    const flow = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
+    const b: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'call', action: 'body.motion.walk' }] };
+    const a: FlowProgram = { name: 'lib.agent.a', steps: [{ op: 'call', action: 'lib.agent.b' }] };
+    expect(() => flow.replaceFlows([a, b])).not.toThrow();
+    expect(flow.get('lib.agent.a')).toBeDefined();
+
+    const draft = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
+    expect(() => draft.replaceFlows([a])).toThrow(/unknown action lib.agent.b/);
+    const incremental = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
+    expect(() => incremental.define(a)).toThrow(/unknown action lib.agent.b/);
+    incremental.define(b);
+    expect(() => incremental.define(a)).not.toThrow();
+    const rejectedDraft = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
+    expect(() => rejectedDraft.replaceFlows([b, a])).not.toThrow();
+    expect(() => rejectedDraft.replaceFlows([a])).toThrow(/unknown action lib.agent.b/);
   });
 
   it('normalizes the real seed and get_wood assets before validation', () => {
