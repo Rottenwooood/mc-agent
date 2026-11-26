@@ -87,10 +87,27 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
   return tags.some((id: string) => normalizeId(id) === normalizeId(stack.item));
 }
 
-async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<void> {
-  checkActive(ctx);
+async function click(
+  ctx: L2Context,
+  invSlot: number,
+  mode: Parameters<L2Context['kernel']['click']>[1],
+  hotbar?: number,
+  cleanup = false,
+): Promise<void> {
+  if (!cleanup) checkActive(ctx);
   const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
+}
+
+async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>): Promise<void> {
+  if (windowState(ctx)?.carried == null) return;
+  const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
+  if (destination === undefined) return;
+  try {
+    await click(ctx, destination, 'left', undefined, true);
+  } catch {
+    // Cursor cleanup is best effort and must not mask the original failure.
+  }
 }
 
 function emptySlot(inv: InvItemStack[], exclude: Set<number>): number | undefined {
@@ -126,46 +143,57 @@ export async function distribute(
   for (const stack of inv) if (normalizeId(stack.item) === item) model.set(stack.invSlot, stack.count);
   const targetSlots = new Set(target.keys());
 
-  // Move foreign items out of target slots first; a target slot must be empty or hold the item.
-  for (const slot of target.keys()) {
-    const stack = inv.find((s) => s.invSlot === slot);
-    if (stack && !sameItem(stack, item)) {
-      if (args.clearOthers !== true) return fail(tool, hud, 'precondition_failed', `target ${slot} holds ${stack.item}; clearOthers is false`);
-      const park = emptySlot(inv, targetSlots);
-      if (park === undefined) return fail(tool, hud, 'precondition_failed', `no empty slot to clear target ${slot}`);
-      await click(ctx, slot, 'left');
-      await click(ctx, park, 'left');
-      inv.splice(inv.findIndex((s) => s.invSlot === slot), 1);
-      inv.push({ ...stack, invSlot: park });
-    }
-  }
-
-  const sources = [...model.keys()].sort((a, b) => a - b);
-  for (const source of sources) {
-    checkActive(ctx);
-    let cursor = model.get(source) ?? 0;
-    if (cursor <= 0) continue;
-    await click(ctx, source, 'left');
-    model.set(source, 0);
-    for (const [slot, desired] of target) {
-      let current = model.get(slot) ?? 0;
-      let need = desired - current;
-      while (need > 0 && cursor > 0) {
-        await click(ctx, slot, 'right');
-        cursor -= 1;
-        current += 1;
-        need -= 1;
-        model.set(slot, current);
+  let heldSource: number | undefined;
+  try {
+    // Move foreign items out of target slots first; a target slot must be empty or hold the item.
+    for (const slot of target.keys()) {
+      const stack = inv.find((s) => s.invSlot === slot);
+      if (stack && !sameItem(stack, item)) {
+        if (args.clearOthers !== true) return fail(tool, hud, 'precondition_failed', `target ${slot} holds ${stack.item}; clearOthers is false`);
+        const park = emptySlot(inv, targetSlots);
+        if (park === undefined) return fail(tool, hud, 'precondition_failed', `no empty slot to clear target ${slot}`);
+        await click(ctx, slot, 'left');
+        heldSource = slot;
+        await click(ctx, park, 'left');
+        heldSource = undefined;
+        inv.splice(inv.findIndex((s) => s.invSlot === slot), 1);
+        inv.push({ ...stack, invSlot: park });
       }
-      if (cursor <= 0) break;
     }
-    if (cursor > 0) {
-      const park = emptySlot(inv, targetSlots);
-      if (park === undefined) return fail(tool, hud, 'precondition_failed', 'leftover items have no safe parking slot');
-      await click(ctx, park, 'left');
-      model.set(park, (model.get(park) ?? 0) + cursor);
-      inv.push({ invSlot: park, item, count: cursor });
+
+    const sources = [...model.keys()].sort((a, b) => a - b);
+    for (const source of sources) {
+      checkActive(ctx);
+      let cursor = model.get(source) ?? 0;
+      if (cursor <= 0) continue;
+      await click(ctx, source, 'left');
+      heldSource = source;
+      model.set(source, 0);
+      for (const [slot, desired] of target) {
+        let current = model.get(slot) ?? 0;
+        let need = desired - current;
+        while (need > 0 && cursor > 0) {
+          await click(ctx, slot, 'right');
+          cursor -= 1;
+          current += 1;
+          need -= 1;
+          model.set(slot, current);
+        }
+        if (cursor <= 0) break;
+      }
+      if (cursor > 0) {
+        const park = emptySlot(inv, targetSlots);
+        if (park === undefined) return fail(tool, hud, 'precondition_failed', 'leftover items have no safe parking slot');
+        await click(ctx, park, 'left');
+        heldSource = undefined;
+        model.set(park, (model.get(park) ?? 0) + cursor);
+        inv.push({ invSlot: park, item, count: cursor });
+      } else {
+        heldSource = undefined;
+      }
     }
+  } finally {
+    await clearCursor(ctx, heldSource, targetSlots);
   }
 
   // The last click's authoritative window/inventory update may trail the receipt by a tick.
@@ -718,15 +746,33 @@ export async function craft(
   const before = inventory(ctx);
   const beforeCount = itemCount(before, args.item);
   try {
-    // Place the whole batch once; the result slot is then shift-clicked `times` times.
-    for (const ing of plan.ingredients) {
+    // Place each recipe position once; a position may require several items and those
+    // items may arrive as several inventory stacks. Keep the cursor return in a finally
+    // so a rejected grid click cannot leave items held.
+    for (const [index, ing] of plan.ingredients.entries()) {
       checkActive(ctx);
-      const stack = inventory(ctx).find((s) => sameItem(s, ing.item) && s.count >= ing.count);
-      if (!stack) throw new Error(`missing ingredient ${ing.item}`);
-      await click(ctx, stack.invSlot, 'left');
-      for (let i = 0; i < ing.count; i += 1) await ctx.kernel.click(craftSlot(plan, ing.slot, i), 'right');
-      await click(ctx, stack.invSlot, 'left');
-      await waitInventory(ctx, (inv) => inv.length > 0, 1000);
+      const targetSlot = craftSlot(plan, ing.slot, index);
+      let remaining = ing.count;
+      let heldSource: number | undefined;
+      try {
+        while (remaining > 0) {
+          const stack = inventory(ctx)
+            .filter((s) => sameItem(s, ing.item) && s.count > 0)
+            .sort((a, b) => b.count - a.count)[0];
+          if (!stack) throw new Error(`missing ingredient ${ing.item}`);
+          const before = itemCount(inventory(ctx), ing.item);
+          const take = Math.min(remaining, stack.count);
+          await click(ctx, stack.invSlot, 'left');
+          heldSource = stack.invSlot;
+          for (let i = 0; i < take; i += 1) await ctx.kernel.click(targetSlot, 'right');
+          await click(ctx, stack.invSlot, 'left', undefined, true);
+          heldSource = undefined;
+          remaining -= take;
+          await waitInventory(ctx, (inv) => itemCount(inv, ing.item) <= before - take, 1000);
+        }
+      } finally {
+        await clearCursor(ctx, heldSource, new Set());
+      }
     }
     for (let round = 0; round < plan.times; round += 1) {
       const out = await ctx.kernel.click(0, 'shift_left');
@@ -992,12 +1038,13 @@ export async function farmPlant(ctx: L2Context, args: { target: Target; seed: st
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'plant rejected');
-  const after = await waitBlock(ctx, pos, (spec) => {
+  const cropPos: Vec3 = [pos[0], pos[1] + 1, pos[2]];
+  const after = await waitBlock(ctx, cropPos, (spec) => {
     const id = normalizeId(spec.id);
     return id.includes('wheat') || id.includes('carrot') || id.includes('potato') || id.includes('beetroot') || id.includes('melon_stem') || id.includes('pumpkin_stem');
   }, 1500);
-  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'crop not observed', hud };
-  return ok(tool, hud, { resolvedPos: pos, crop: after.id });
+  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'crop not observed above target', hud };
+  return ok(tool, hud, { resolvedPos: pos, cropPos, crop: after.id });
 }
 
 export async function farmHarvest(ctx: L2Context, args: { target: Target }): Promise<RawExecutionResult> {

@@ -6,6 +6,7 @@ import type {
   InvItemStack,
   ItemStackData,
   MaybeFact,
+  RecipesResponse,
   Target,
   Vec3,
   WatchAlert,
@@ -587,5 +588,143 @@ describe('S15 flow HUD and effect evidence regressions', () => {
       blocks: { changes: [], truncated: { total: 12, summary: { 'minecraft:stone->minecraft:air': 12 } } },
     };
     expect(deltaHasChange(truncatedOnly)).toBe(false);
+  });
+});
+
+
+describe('S15 L2 craft and farm target regressions', () => {
+  class CraftStore extends FakeStore {
+    response: RecipesResponse = { fuelTicks: {}, recipes: [] };
+    override recipes(): Promise<MaybeFact<RecipesResponse>> {
+      return Promise.resolve({ value: this.response, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
+    }
+  }
+
+  class CraftKernel extends FakeKernel {
+    grid = new Map<number, number>();
+    carried: { item: string; count: number } | null = null;
+    constructor(private readonly craftStore: CraftStore) { super(craftStore); }
+    private setCarried(carried: { item: string; count: number } | null): void {
+      this.carried = carried;
+      this.craftStore.window.value = { ...this.craftStore.window.value, carried };
+    }
+    override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      const inv = this.craftStore.inventory.value;
+      if (menuSlot === 0 && mode === 'shift_left') {
+        const out = inv.find((s) => s.invSlot === 2);
+        if (out) out.count += 1;
+        else inv.push({ invSlot: 2, item: 'minecraft:out', count: 1 });
+        return actionOk('body.window.click');
+      }
+      if (menuSlot >= 36 && menuSlot <= 44 && mode === 'left') {
+        const invSlot = menuSlot - 36;
+        if (this.carried) {
+          const existing = inv.find((s) => s.invSlot === invSlot);
+          if (existing) existing.count += this.carried.count;
+          else inv.push({ ...this.carried, invSlot });
+          this.setCarried(null);
+        } else {
+          const index = inv.findIndex((s) => s.invSlot === invSlot);
+          if (index >= 0) {
+            const [stack] = inv.splice(index, 1);
+            this.setCarried({ item: stack!.item, count: stack!.count });
+          }
+        }
+        return actionOk('body.window.click');
+      }
+      if (menuSlot >= 1 && menuSlot <= 4 && mode === 'right' && this.carried) {
+        this.grid.set(menuSlot, (this.grid.get(menuSlot) ?? 0) + 1);
+        const remaining = this.carried.count - 1;
+        this.setCarried(remaining > 0 ? { item: this.carried.item, count: remaining } : null);
+      }
+      return actionOk('body.window.click');
+    }
+  }
+
+  class FailingDistributeKernel extends FakeKernel {
+    carried: { item: string; count: number } | null = null;
+    constructor(private readonly distributeStore: FakeStore) { super(distributeStore); }
+    private setCarried(carried: { item: string; count: number } | null): void {
+      this.carried = carried;
+      this.distributeStore.window.value = { ...this.distributeStore.window.value, carried };
+    }
+    override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      const inv = this.distributeStore.inventory.value;
+      if (menuSlot === 36 && mode === 'right') throw new Error('grid rejected');
+      if (menuSlot === 9 && mode === 'left') {
+        if (this.carried) {
+          inv.push({ invSlot: 9, ...this.carried });
+          this.setCarried(null);
+        } else {
+          const index = inv.findIndex((s) => s.invSlot === 9);
+          if (index >= 0) {
+            const [stack] = inv.splice(index, 1);
+            this.setCarried({ item: stack!.item, count: stack!.count });
+          }
+        }
+      } else if (menuSlot === 36 && mode === 'left' && this.carried) {
+        inv.push({ invSlot: 0, ...this.carried });
+        this.setCarried(null);
+      }
+      return actionOk('body.window.click');
+    }
+  }
+
+  it('clears the cursor in distribute even when a later grid click fails', async () => {
+    const store = new FakeStore([{ invSlot: 9, item: 'minecraft:stone', count: 4 }]);
+    const kernel = new FailingDistributeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    await stdlib.invoke('act.inv.distribute', { item: 'minecraft:stone', layout: [{ slot: 0, count: 2 }] });
+    expect(store.window.value.carried).toBeNull();
+  });
+
+  it('fills one recipe slot from several inventory stacks', async () => {
+    const store = new CraftStore([
+      { invSlot: 0, item: 'minecraft:planks', count: 2 },
+      { invSlot: 1, item: 'minecraft:planks', count: 2 },
+    ]);
+    store.response = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'crafting_shapeless',
+        result: { item: 'minecraft:out', count: 1 },
+        requiresTable: false,
+        ingredients: [{ items: ['minecraft:planks'], count: 4 }],
+      }],
+    };
+    const kernel = new CraftKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.craft', { item: 'minecraft:out', count: 1 });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.grid.get(1)).toBe(4);
+    expect(store.window.value.carried).toBeNull();
+  });
+
+  class FarmStore extends FakeStore {
+    override blockAt(pos: Vec3): MaybeFact<BlockSpec> {
+      const spec = this.blocks.get(pos.join(',')) ?? { id: 'minecraft:air' };
+      return { value: spec, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } };
+    }
+  }
+
+  class FarmKernel extends FakeKernel {
+    constructor(private readonly farmStore: FarmStore) { super(farmStore); }
+    override async select(): Promise<ActionResult> {
+      this.farmStore.self.value.mainHand = { item: 'minecraft:wheat_seeds', count: 1 };
+      return actionOk('body.hand.select');
+    }
+    override async useBlock(pos: Vec3): Promise<ActionResult> {
+      this.farmStore.blocks.set(`${pos[0]},${pos[1] + 1},${pos[2]}`, { id: 'minecraft:wheat' });
+      return actionOk('body.hand.use_block');
+    }
+  }
+
+  it('checks the crop cell above the farmland target', async () => {
+    const store = new FarmStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:farmland' });
+    const stdlib = new StdlibActions(new FarmKernel(store) as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.farm.plant', { target: { kind: 'cell', pos: [0, 64, 0] }, seed: 'minecraft:wheat_seeds' });
+    expect(result.effectStatus).toBe('pass');
+    expect(result.data).toMatchObject({ crop: 'minecraft:wheat', cropPos: [0, 65, 0] });
   });
 });
