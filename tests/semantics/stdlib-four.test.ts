@@ -32,6 +32,14 @@ const actionOk = (tool: string, data?: unknown): ActionResult => ({ tool, effect
 const actionFail = (tool: string, detail: string): ActionResult => ({ tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud });
 const hudAt = (tick: number, alerts: WatchAlert[]): AmbientHud => ({ ...hud, tick, alerts });
 const alert = (watchId: string, tick: number): WatchAlert => ({ watchId, tick, policy: 'notify', reason: watchId });
+const worldDelta = (pos: Vec3, before: string, after: string): WorldDelta => ({
+  span: { fromTick: 100, toTick: 101, elapsedMs: 1 },
+  blocks: { changes: [{ pos, before: { id: before }, after: { id: after }, actor: 'Agent' }] },
+  inventory: { slotDiffs: [], netCounts: {} },
+  drops: { spawned: [], remainingNearby: [] },
+  entities: { damaged: [], killed: [] },
+  self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 },
+});
 
 class FakeStore {
   serverTick = 100;
@@ -139,7 +147,7 @@ describe('S14 four special acceptance paths', () => {
         const block = args.block as BlockSpec;
         placed.push(target.pos.join(','));
         store.blocks.set(target.pos.join(','), block);
-        return actionOk(name);
+        return { ...actionOk(name), delta: worldDelta(target.pos, 'minecraft:air', block.id) };
       },
     };
     const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
@@ -427,6 +435,18 @@ describe('S14 review regressions', () => {
     });
     await flow.run({ steps: [{ op: 'try', body: [{ op: 'call', action: 'x' }], finally: [{ op: 'call', action: 'cleanup' }] }] });
     expect(calls).toEqual(['x', 'cleanup']);
+  });
+});
+
+describe('S15 stdlib no-op regressions', () => {
+  it('reports no_op for an empty collect and when the target item is already equipped', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:stone', count: 8 }]);
+    store.self.value.mainHand = { item: 'minecraft:stone', count: 8 };
+    const stdlib = new StdlibActions(new FakeKernel(store) as never, store as unknown as WorldStore);
+    const collected = await stdlib.invoke('act.inv.collect', { radius: 8 });
+    expect(collected.effectStatus).toBe('no_op');
+    const equipped = await stdlib.invoke('act.inv.equip', { item: 'minecraft:stone' });
+    expect(equipped.effectStatus).toBe('no_op');
   });
 });
 

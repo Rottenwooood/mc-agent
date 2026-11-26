@@ -8,6 +8,14 @@ const hud = {
   threats: [], dropsNear: [], alerts: [],
 };
 const ok = (tool, data) => ({ tool, effectStatus: 'pass', controlStatus: 'completed', data, hud });
+const worldDelta = (pos, before, after) => ({
+  span: { fromTick: 100, toTick: 101, elapsedMs: 1 },
+  blocks: { changes: [{ pos, before: { id: before }, after: { id: after }, actor: 'SmokeBot' }] },
+  inventory: { slotDiffs: [], netCounts: {} },
+  drops: { spawned: [], remainingNearby: [] },
+  entities: { damaged: [], killed: [] },
+  self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 },
+});
 const fail = (tool, detail) => ({ tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: detail, hud });
 
 class Store {
@@ -87,7 +95,7 @@ const invoker = {
   invoke: async (n, a) => {
     placed.push(a.target.pos.join(','));
     store.blocks.set(a.target.pos.join(','), a.block);
-    return ok(n);
+    return { ...ok(n), delta: worldDelta(a.target.pos, 'minecraft:air', a.block.id) };
   },
 };
 const flow = new FlowEvaluator({ store, actions: invoker, hud });

@@ -12,6 +12,15 @@ const self = {
   blockLight: 0, skyLight: 15, light: 15, onGround: true, inLava: false, inWater: false,
   attackCooldown: 1, windowId: 0, windowType: 'minecraft:inventory', mainHand: null, offHand: null, effects: [],
 };
+let streamTick = 100;
+const streamFrames = [];
+const streamWaiters = [];
+const sendFrame = (frame) => {
+  const waiter = streamWaiters.shift();
+  if (waiter) waiter(frame);
+  else streamFrames.push(frame);
+};
+const syncSelf = () => sendFrame({ kind: 'self_tick', tick: ++streamTick, dimension: 'minecraft:overworld', self: { ...self } });
 const blocks = [];
 for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) blocks.push({ pos: [x, 63, z], spec: { id: 'minecraft:stone' }, exposed: true });
 const worldPort = {
@@ -25,15 +34,36 @@ const worldPort = {
     });
   },
   async events() { return { cursor: { epoch: 1, seq: 0 }, hasMore: false, events: [] }; },
-  async *stream() {},
+  async *stream(_cursor, signal) {
+    for (;;) {
+      if (signal?.aborted) return;
+      if (streamFrames.length > 0) { yield streamFrames.shift(); continue; }
+      const frame = await new Promise((resolve) => {
+        const waiter = (value) => { signal?.removeEventListener('abort', onAbort); resolve(value); };
+        const onAbort = () => {
+          const index = streamWaiters.indexOf(waiter);
+          if (index >= 0) streamWaiters.splice(index, 1);
+          resolve(null);
+        };
+        streamWaiters.push(waiter);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (frame === null) return;
+      yield frame;
+    }
+  },
   async raycast() { return fact({ block: null, entity: null, distance: 0 }); },
   async recipes() { return fact({ item: 'minecraft:stone', recipes: [] }); },
 };
 const receipt = { accepted: true, code: 'ok' };
-const resetHand = () => { self.mainHand = null; };
+const resetHand = async () => {
+  self.mainHand = null;
+  syncSelf();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+};
 const bodyPort = {
   motion: { aim: async () => receipt, steer: async () => receipt, walk: async () => receipt, track: async () => receipt, stop: async () => {} },
-  hand: { select: async () => { self.mainHand = { item: 'minecraft:stone', count: 8 }; return receipt; }, mine: async () => receipt, useBlock: async () => receipt, useEntity: async () => receipt, attack: async () => receipt, hold: async () => receipt },
+  hand: { select: async () => { self.mainHand = { item: 'minecraft:stone', count: 8 }; syncSelf(); return receipt; }, mine: async () => receipt, useBlock: async () => receipt, useEntity: async () => receipt, attack: async () => receipt, hold: async () => receipt },
   window: { click: async () => receipt, button: async () => receipt, rename: async () => receipt, trade: async () => receipt, close: async () => receipt },
   session: {
     state: async () => ({ connected: true, sessionControllable: true, backend: 'mineflayer' }),
@@ -63,7 +93,7 @@ const inv = await runtime.call('obs.inventory', { detail: 'slots' });
 if (inv.effectStatus !== 'pass') throw new Error(`obs.inventory ${JSON.stringify(inv)}`);
 const useBlockSchema = runtime.registry.get('body.hand.use_block')?.inputSchema;
 if (useBlockSchema?.properties?.hitUv?.minItems !== 2 || useBlockSchema?.properties?.hitUv?.maxItems !== 2) throw new Error('hitUv is not 2D');
-resetHand();
+await resetHand();
 const flow = await runtime.call('flow.run', {
   program: {
     name: 'lib.agent.smoke',
@@ -72,23 +102,23 @@ const flow = await runtime.call('flow.run', {
   },
 });
 if (flow.effectStatus !== 'pass') throw new Error(`flow.run ${JSON.stringify(flow)}`);
-if (flow.hud?.tick !== 100 || self.mainHand?.item !== 'minecraft:stone') throw new Error(`flow action did not change the observed hand ${JSON.stringify(flow.hud)}`);
+if (flow.hud?.tick === undefined || self.mainHand?.item !== 'minecraft:stone') throw new Error(`flow action did not change the observed hand ${JSON.stringify(flow.hud)}`);
 
 // Drafts are invisible until the online gate promotes them; a same-name version update must
 // republish the exact active schema.
 const draft = { name: 'lib.agent.lifecycle', params: { foo: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'foo' } } }] };
 const defined = await runtime.call('flow.define', { program: draft });
-if (defined.hud?.tick !== 100) throw new Error('runtime receipt lacks current HUD');
+if (typeof defined.hud?.tick !== 'number' || defined.hud.tick < 100) throw new Error('runtime receipt lacks current HUD');
 if (defined.data?.status !== 'draft') throw new Error(`draft ${JSON.stringify(defined)}`);
 if (runtime.registry.has('lib.agent.lifecycle')) throw new Error('draft was published');
-for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'minecraft:stone' } }); }
+for (let i = 0; i < 3; i++) { await resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', params: { foo: 'minecraft:stone' } }); }
 const promoted = await runtime.call('flow.promote', { name: 'lib.agent.lifecycle' });
 if (promoted.effectStatus !== 'pass') throw new Error(`promote ${JSON.stringify(promoted)}`);
 const firstSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
 if (!firstSchema?.properties?.foo) throw new Error('active schema missing foo');
 const v2 = { ...draft, params: { bar: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'bar' } } }] };
 await runtime.call('flow.define', { program: v2 });
-for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', version: 2, params: { bar: 'minecraft:stone' } }); }
+for (let i = 0; i < 3; i++) { await resetHand(); await runtime.call('flow.test', { name: 'lib.agent.lifecycle', version: 2, params: { bar: 'minecraft:stone' } }); }
 const promoted2 = await runtime.call('flow.promote', { name: 'lib.agent.lifecycle', version: 2 });
 if (promoted2.effectStatus !== 'pass') throw new Error(`promote2 ${JSON.stringify(promoted2)}`);
 const secondSchema = runtime.registry.get('lib.agent.lifecycle')?.inputSchema;
@@ -101,15 +131,15 @@ const account = {
   steps: [{ op: 'call', action: 'act.inv.equip', args: { item: { var: 'item' } } }],
 };
 await runtime.call('flow.define', { program: account });
-for (let i = 0; i < 3; i++) { resetHand(); await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } }); }
+for (let i = 0; i < 3; i++) { await resetHand(); await runtime.call('flow.test', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } }); }
 const accountPromoted = await runtime.call('flow.promote', { name: 'lib.agent.accounting' });
 if (accountPromoted.effectStatus !== 'pass') throw new Error(`accounting promote ${JSON.stringify(accountPromoted)}`);
 const useBefore = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
-resetHand();
+await resetHand();
 await runtime.call('flow.run', { name: 'lib.agent.accounting', params: { item: 'minecraft:stone' } });
 const useAfterRun = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 if (useAfterRun !== useBefore + 1) throw new Error('named flow.run did not record usage');
-resetHand();
+await resetHand();
 await runtime.call('lib.agent.accounting', { item: 'minecraft:missing' });
 const useAfterLib = runtime.library.active('lib.agent.accounting')?.stats.uses ?? 0;
 if (useAfterLib !== useAfterRun + 1) throw new Error('lib call did not record usage');
@@ -159,6 +189,19 @@ for (let i = 0; i < 3; i++) {
 }
 const readOnlyPromote = await runtime.call('flow.promote', { name: 'lib.agent.read_only' });
 if (readOnlyPromote.effectStatus === 'pass') throw new Error('read-only flow was promoted without positive effect');
+
+// Real stdlib empty-collect repro: no drops means no pickup and therefore no_op.
+const emptyCollect = {
+  name: 'lib.agent.empty_collect',
+  steps: [{ op: 'call', action: 'act.inv.collect', args: { radius: 8 } }],
+};
+await runtime.call('flow.define', { program: emptyCollect });
+for (let i = 0; i < 3; i++) {
+  const collected = await runtime.call('flow.test', { name: 'lib.agent.empty_collect' });
+  if (collected.effectStatus !== 'no_op') throw new Error(`empty collect reported ${collected.effectStatus}`);
+}
+const emptyCollectPromote = await runtime.call('flow.promote', { name: 'lib.agent.empty_collect' });
+if (emptyCollectPromote.effectStatus === 'pass') throw new Error('empty collect was promoted without positive effect');
 
 // A nested flow that only binds a variable is still a no-op for the caller.
 const inner = { name: 'lib.agent.nested_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };

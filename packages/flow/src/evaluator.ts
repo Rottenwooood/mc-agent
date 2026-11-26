@@ -465,15 +465,14 @@ export class FlowEvaluator {
 }
 
 function isPositiveEvidence(result: FlowActionResult): boolean {
-  if (result.delta && deltaChanged(result.delta)) return true;
-  // A successful read or a pure control receipt only proves that the request was
-  // accepted; it does not prove that the world changed. A non-observation action
-  // that reports pass is an attributed effect and is accepted for flows whose
-  // implementation does not attach a per-action delta.
+  // Reuse the action's authoritative state delta. A pass/no_op receipt alone is not
+  // evidence: reads, controls and already-satisfied postconditions did not change the
+  // world, and unrelated deltas without a completed pass must not promote a flow.
   return result.effectStatus === 'pass'
     && !result.controlOnly
-    && !result.tool.startsWith('obs.')
-    && result.tool !== 'body.session.state';
+    && result.controlStatus === 'completed'
+    && result.delta !== undefined
+    && deltaChanged(result.delta);
 }
 
 function deltaChanged(delta: WorldDelta): boolean {

@@ -78,10 +78,11 @@ function matchItem(stack: ItemStackData, item: string | TagSelector, ctx: L2Cont
   return tags.some((id: string) => normalizeId(id) === normalizeId(stack.item));
 }
 
-async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<void> {
+async function click(ctx: L2Context, invSlot: number, mode: Parameters<L2Context['kernel']['click']>[1], hotbar?: number): Promise<ActionResult> {
   checkActive(ctx);
   const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
+  return r;
 }
 
 function emptySlot(inv: InvItemStack[], exclude: Set<number>): number | undefined {
@@ -369,25 +370,38 @@ export async function equip(
   const stack = candidates.find((s) => s.count > 0);
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${String(args.item)} in inventory`);
 
+  const beforeSelf = ctx.store.self?.value;
+  const armorSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
+  const already = dest === 'hand'
+    ? sameItem(beforeSelf?.mainHand, stack.item)
+    : dest === 'offhand'
+      ? sameItem(beforeSelf?.offHand, stack.item)
+      : inv.some((s) => s.invSlot === armorSlot && sameItem(s, stack.item));
+  if (already) return noOp(tool, hud, { equipped: stack.item, dest });
+
+  let delta: ActionResult['delta'];
   if (dest === 'hand') {
     if (stack.invSlot < 9) {
       const r = await ctx.kernel.select(stack.invSlot);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
+      delta = r.delta;
     } else {
-      await click(ctx, stack.invSlot, 'swap_hotbar', 0);
+      const clicked = await click(ctx, stack.invSlot, 'swap_hotbar', 0);
       const r = await ctx.kernel.select(0);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
+      delta = clicked.delta ?? r.delta;
     }
   } else if (dest === 'offhand') {
-    await click(ctx, stack.invSlot, 'left');
-    await ctx.kernel.click(45, 'left');
+    delta = (await click(ctx, stack.invSlot, 'left')).delta;
+    const moved = await ctx.kernel.click(45, 'left');
+    delta = moved.delta ?? delta;
     // If an old offhand item remains on the cursor, put it back into the source slot.
-    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
+    if (windowState(ctx)?.carried !== null) delta = (await click(ctx, stack.invSlot, 'left')).delta ?? delta;
   } else {
-    const armorSlot = dest === 'head' ? 5 : dest === 'chest' ? 6 : dest === 'legs' ? 7 : 8;
-    await click(ctx, stack.invSlot, 'left');
-    await ctx.kernel.click(armorSlot, 'left');
-    if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
+    delta = (await click(ctx, stack.invSlot, 'left')).delta;
+    const moved = await ctx.kernel.click(armorSlot, 'left');
+    delta = moved.delta ?? delta;
+    if (windowState(ctx)?.carried !== null) delta = (await click(ctx, stack.invSlot, 'left')).delta ?? delta;
   }
 
   const after = await waitInventory(ctx, (inv2) => {
@@ -398,7 +412,7 @@ export async function equip(
     return inv2.some((s) => s.invSlot === invSlot && sameItem(s, stack.item));
   }, 1500);
   if (!after) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to ${dest}`);
-  return ok(tool, hud, { equipped: stack.item, dest });
+  return ok(tool, hud, { equipped: stack.item, dest }, delta);
 }
 
 export async function placeBlock(
@@ -948,6 +962,7 @@ export async function collect(
     }
     picked += 1;
   }
+  if (picked === 0) return noOp(tool, hud, { picked, unreachableDrops: unreachable });
   return ok(tool, hud, { picked, unreachableDrops: unreachable });
 }
 
