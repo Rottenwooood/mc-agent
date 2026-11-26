@@ -20,12 +20,21 @@ export interface ClientModBodyOptions {
   host?: string;
   port?: number;
   timeoutMs?: number;
+  stopTimeoutMs?: number;
 }
 
 interface Pending {
   finish: (frame: { receipt: Receipt; result?: unknown }) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanup: () => void;
+}
+
+interface StopFlight {
+  readonly promise: Promise<boolean>;
+  readonly resolve: (ok: boolean) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+  socket: net.Socket | null;
+  settled: boolean;
 }
 
 interface WireFrame {
@@ -47,7 +56,7 @@ export class ClientModBodyAdapter implements BodyPort {
   private readonly decoder = new JsonLinesDecoder();
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
-  private readonly stopWaiters: Array<(ok: boolean) => void> = [];
+  private stopFlight: StopFlight | null = null;
   private readonly opts: ClientModBodyOptions;
 
   constructor(opts: ClientModBodyOptions = {}) {
@@ -55,6 +64,7 @@ export class ClientModBodyAdapter implements BodyPort {
       host: opts.host ?? process.env.MCAGENT_CONTROL_HOST ?? '127.0.0.1',
       port: opts.port ?? Number(process.env.MCAGENT_CONTROL_PORT ?? 8766),
       timeoutMs: opts.timeoutMs ?? Number(process.env.MCAGENT_CONTROL_TIMEOUT_MS ?? 120000),
+      stopTimeoutMs: opts.stopTimeoutMs ?? Number(process.env.MCAGENT_CONTROL_STOP_TIMEOUT_MS ?? 3000),
     };
   }
 
@@ -69,33 +79,11 @@ export class ClientModBodyAdapter implements BodyPort {
     }, opts),
     track: (entityId, maxTicks, opts) => this.call('motion.track', { entityId, maxTicks }, opts),
     stop: async () => {
-      // A formal stop must cross the same bounded connect/write path as every other op;
-      // a dropped control socket must not turn stop into a silent no-op.
-      const socket = await this.socketOrConnect();
-      const ack = new Promise<boolean>((resolve) => {
-        let settled = false;
-        const wake = (ok: boolean): void => {
-          if (settled) return;
-          settled = true;
-          resolve(ok);
-        };
-        this.stopWaiters.push(wake);
-        setTimeout(() => {
-          wake(false);
-          const idx = this.stopWaiters.indexOf(wake);
-          if (idx >= 0) this.stopWaiters.splice(idx, 1);
-        }, 2000);
-      });
-      try {
-        socket.write(encodeJsonLine({ id: 0, op: 'motion.stop' }));
-      } catch (e) {
-        for (const wake of this.stopWaiters.splice(0)) wake(false);
-        throw e;
-      }
-      // Locally end pending body calls, but do not claim the physical stop until Java's
-      // id=0 acknowledgement arrives.
+      // One physical stop per connection is shared by abort, timeout and the formal stop.
+      // The formal stop waits for a valid ACK; callers that only abort settle locally.
+      const flight = this.requestStop();
       for (const [, p] of this.pending) p.finish({ receipt: cancelled() });
-      if (!(await ack)) throw new Error('motion.stop acknowledgement timeout');
+      if (!(await flight)) throw new Error('motion.stop acknowledgement timeout');
     },
   };
 
@@ -131,6 +119,8 @@ export class ClientModBodyAdapter implements BodyPort {
   };
 
   async close(): Promise<void> {
+    const flight = this.stopFlight;
+    if (flight) this.finishStop(flight, false, false);
     for (const [, p] of this.pending) {
       p.finish({ receipt: error('socket closed') });
     }
@@ -166,12 +156,12 @@ export class ClientModBodyAdapter implements BodyPort {
           resolve(frame);
         };
         const abort = (): void => {
-          this.sendBare('motion.stop');
+          void this.requestStop();
           finish({ receipt: cancelled() });
         };
         signal?.addEventListener('abort', abort, { once: true });
         const timer = setTimeout(() => {
-          this.sendBare('motion.stop');
+          void this.requestStop();
           finish({ receipt: error(`timeout after ${this.opts.timeoutMs}ms`) });
         }, this.opts.timeoutMs);
         const cleanup = (): void => signal?.removeEventListener('abort', abort);
@@ -185,12 +175,41 @@ export class ClientModBodyAdapter implements BodyPort {
     });
   }
 
-  private sendBare(op: string): void {
-    try {
-      this.socket?.write(encodeJsonLine({ id: 0, op }));
-    } catch {
-      /* stop is best-effort; the body lease still aborts locally */
+  /** A physical stop already in flight is reused; a completed/failed one is not. */
+  private requestStop(): Promise<boolean> {
+    if (this.stopFlight) return this.stopFlight.promise;
+    let resolve!: (ok: boolean) => void;
+    const promise = new Promise<boolean>((r) => { resolve = r; });
+    const flight: StopFlight = { promise, resolve, timer: null, socket: null, settled: false };
+    this.stopFlight = flight;
+    void this.socketOrConnect().then((socket) => {
+      if (this.stopFlight !== flight) return;
+      flight.socket = socket;
+      try {
+        socket.write(encodeJsonLine({ id: 0, op: 'motion.stop' }));
+      } catch {
+        this.finishStop(flight, false, true);
+        return;
+      }
+      flight.timer = setTimeout(() => {
+        // A late ACK is indistinguishable from a fresh one on this connection. Drop the
+        // connection on timeout so it can never satisfy a later stop.
+        if (this.stopFlight === flight) this.finishStop(flight, false, true);
+      }, this.opts.stopTimeoutMs!);
+    }, () => this.finishStop(flight, false, false));
+    return promise;
+  }
+
+  private finishStop(flight: StopFlight, ok: boolean, destroySocket: boolean): void {
+    if (flight.settled) return;
+    flight.settled = true;
+    if (flight.timer) clearTimeout(flight.timer);
+    if (this.stopFlight === flight) this.stopFlight = null;
+    if (destroySocket && flight.socket) {
+      if (this.socket === flight.socket) this.socket = null;
+      flight.socket.destroy();
     }
+    flight.resolve(ok);
   }
 
   private async socketOrConnect(): Promise<net.Socket> {
@@ -210,7 +229,9 @@ export class ClientModBodyAdapter implements BodyPort {
         reject(e);
       });
       socket.on('close', () => {
-        this.socket = null;
+        if (this.socket === socket) this.socket = null;
+        const flight = this.stopFlight;
+        if (flight && flight.socket === socket) this.finishStop(flight, false, false);
         for (const [, p] of this.pending) {
           p.finish({ receipt: error('socket closed') });
         }
@@ -226,7 +247,10 @@ export class ClientModBodyAdapter implements BodyPort {
       const frame = value as WireFrame;
       if (typeof frame.id !== 'number') continue;
       if (frame.id === 0) {
-        if (frame.receipt) for (const wake of this.stopWaiters.splice(0)) wake(true);
+        const flight = this.stopFlight;
+        if (!flight) continue;
+        if (frame.receipt?.accepted === true) this.finishStop(flight, true, false);
+        else this.finishStop(flight, false, true);
         continue;
       }
       if (frame.event === 'progress' && !frame.receipt) continue;

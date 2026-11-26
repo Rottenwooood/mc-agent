@@ -13,12 +13,14 @@ describe('ClientModBodyAdapter', () => {
   let sockets: net.Socket[] = [];
   let connected = true;
   let stopAckDelay = 0;
+  let walkBlocker: unknown = null;
 
   beforeEach(async () => {
     frames = [];
     sockets = [];
     connected = true;
     stopAckDelay = 0;
+    walkBlocker = null;
     server = net.createServer((socket) => {
       sockets.push(socket);
       let buf = '';
@@ -47,7 +49,9 @@ describe('ClientModBodyAdapter', () => {
                 result: { connected, sessionControllable: false, backend: 'client-mod' },
               }) + '\n');
             } else {
-              socket.write(JSON.stringify({ id: frame.id, receipt: { accepted: true, code: 'ok' } }) + '\n');
+              const receipt: Record<string, unknown> = { accepted: true, code: 'ok' };
+              if (frame.op === 'motion.walk' && walkBlocker) receipt.blocker = walkBlocker;
+              socket.write(JSON.stringify({ id: frame.id, receipt }) + '\n');
             }
           };
           if (frame.op === 'motion.steer' || frame.op === 'motion.walk') setTimeout(respond, 200);
@@ -93,6 +97,44 @@ describe('ClientModBodyAdapter', () => {
     await stop;
     expect(stopSettled).toBe(true);
     expect((await walk).code).toBe('cancelled');
+    await body.close();
+  });
+
+  it('coalesces an abort stop with the formal stop and never reuses an extra ACK', async () => {
+    stopAckDelay = 120;
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    const ctrl = new AbortController();
+    const pending = body.motion.steer({ forward: true }, 100, { signal: ctrl.signal });
+    await new Promise((r) => setTimeout(r, 40));
+    ctrl.abort();
+    const stopped = body.motion.stop();
+    expect((await pending).code).toBe('cancelled');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(frames.filter((f) => f.id === 0 && f.op === 'motion.stop')).toHaveLength(1);
+    await stopped;
+
+    const started = Date.now();
+    await body.motion.stop();
+    expect(Date.now() - started).toBeGreaterThan(80);
+    expect(frames.filter((f) => f.id === 0 && f.op === 'motion.stop')).toHaveLength(2);
+    await body.close();
+  });
+
+  it('drops the socket on stop timeout so a late ACK cannot confirm the next stop', async () => {
+    stopAckDelay = 1000;
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 5000, stopTimeoutMs: 100 });
+    await expect(body.motion.stop()).rejects.toThrow(/timeout/);
+    stopAckDelay = 0;
+    await body.motion.stop();
+    expect(frames.filter((f) => f.id === 0 && f.op === 'motion.stop')).toHaveLength(2);
+    await body.close();
+  });
+
+  it('preserves a driver blocker on the terminal receipt', async () => {
+    walkBlocker = { pos: [4, 64, 4], block: 'minecraft:stone' };
+    const body = new ClientModBodyAdapter({ port, timeoutMs: 2000 });
+    const receipt = await body.motion.walk([4, 64, 4], { range: 1 });
+    expect(receipt.blocker).toEqual(walkBlocker);
     await body.close();
   });
 

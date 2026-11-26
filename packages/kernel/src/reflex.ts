@@ -176,5 +176,5 @@ function awayControls(from: Vec3, threat: EntityFact, yaw: number): { forward?: 
   const forward = -Math.sin(rad) * dx + Math.cos(rad) * dz;
   const right = Math.cos(rad) * dx + Math.sin(rad) * dz;
   if (Math.abs(forward) >= Math.abs(right)) return forward >= 0 ? { forward: true } : { back: true };
-  return right >= 0 ? { right: true } : { left: true };
+  return right >= 0 ? { left: true } : { right: true };
 }

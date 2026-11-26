@@ -180,6 +180,22 @@ describe('IdleReflex', () => {
     store.stop();
   });
 
+  it('maps lateral escape to the local left/right keys', async () => {
+    const { port, bus, store, body, lease } = await boot();
+    const reflex = new IdleReflex(store, lease, body, new AlertMailbox());
+    reflex.start();
+    // Threat due west of a player facing +Z: escaping +X is the local left key.
+    port.frames.push({ kind: 'self_tick', tick: 99, dimension: 'minecraft:overworld', self: selfState({ yaw: 0 }) });
+    await sleep(20);
+    port.frames.push({ kind: 'entity_delta', seq: 1, tick: 101, dimension: 'minecraft:overworld', spawned: [{ ...creeper, id: 9, pos: [-2, 64, 0.5] }], updated: [], removed: [] });
+    await sleep(50);
+    expect(body.steerControls.at(-1)).toMatchObject({ left: true });
+    expect(body.steerControls.at(-1)?.right).toBeUndefined();
+    reflex.stop();
+    bus.stop();
+    store.stop();
+  });
+
   it('only triggers while idle and records alert plus reflex epoch', async () => {
     const { port, bus, store, body, lease } = await boot();
     const alerts = new AlertMailbox();

@@ -134,7 +134,11 @@ public final class ControlSocketServer {
                 String op = frame.has("op") ? frame.get("op").getAsString() : "";
                 JsonObject args = frame.has("args") && frame.get("args").isJsonObject()
                         ? frame.getAsJsonObject("args") : new JsonObject();
-                if (id == 0 && "motion.stop".equals(op)) {
+                if ("motion.stop".equals(op)) {
+                    if (id != 0) {
+                        send(error(id, "motion.stop requires id=0"), conn);
+                        continue;
+                    }
                     // A stop is a barrier: do not read/dispatch the next request until the
                     // client thread has cancelled the active task and enqueued this ACK.
                     CountDownLatch acked = new CountDownLatch(1);
@@ -154,10 +158,21 @@ public final class ControlSocketServer {
                             acked.countDown();
                         }
                     });
+                    boolean confirmed;
                     try {
-                        acked.await(2000, TimeUnit.MILLISECONDS);
+                        confirmed = acked.await(2000, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        confirmed = false;
+                    }
+                    if (!confirmed) {
+                        // The ACK may be produced later; close this connection so a stale ACK
+                        // can never be mistaken for the next stop's confirmation.
+                        try {
+                            socket.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
                     }
                     continue;
                 }
@@ -180,7 +195,6 @@ public final class ControlSocketServer {
                     case "motion.steer" -> task(id, actions.steerTask(steerArgs(args)), conn);
                     case "motion.walk" -> task(id, actions.gotoTask(walkArgs(args)), conn);
                     case "motion.track" -> task(id, actions.bodyTrack(args), conn);
-                    case "motion.stop" -> inline(id, actions.stopMotion(), conn);
                     case "hand.select" -> inline(id, actions.bodySelect(args), conn);
                     case "hand.mine" -> task(id, actions.bodyMine(args), conn);
                     case "hand.useBlock" -> inline(id, actions.bodyUseBlock(args), conn);
@@ -264,6 +278,9 @@ public final class ControlSocketServer {
         receipt.addProperty("accepted", accepted);
         receipt.addProperty("code", accepted ? "ok" : code(note));
         if (!note.isEmpty()) receipt.addProperty("detail", note);
+        if (raw.has("blocker") && raw.get("blocker").isJsonObject()) {
+            receipt.add("blocker", raw.getAsJsonObject("blocker"));
+        }
         if (raw.has("result")) frame.add("result", raw.get("result"));
         frame.add("receipt", receipt);
         return frame;
