@@ -228,9 +228,9 @@ export class WatcherManager {
       case 'predicate':
         return evalTri(spec.predicate, { store: this.store });
       case 'timer':
-        return tick >= record.createdAtTick + Math.max(0, spec.afterTicks) ? true : false;
+        return tick >= record.createdAtTick + Math.max(0, Number(spec.afterTicks)) ? true : false;
       case 'at_tick':
-        return tick >= spec.serverTick ? true : false;
+        return tick >= Number(spec.serverTick) ? true : false;
       case 'any_of': {
         let unknown = false;
         for (const branch of spec.branches) {

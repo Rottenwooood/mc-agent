@@ -504,7 +504,7 @@ export async function transfer(
         if (!matches(stack, want.item, want.metaFilter)) continue;
         const n = Math.min(left, stack!.count);
         const sourceCapacity = stack!.meta?.maxStack;
-        const candidates = destPool.filter((slot) => slot !== src).filter((slot) => {
+        const chooseDestination = (): number[] => destPool.filter((slot) => slot !== src).filter((slot) => {
           const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
           if (!s) return true;
           if (normalizeId(s.item) !== normalizeId(want.item)) return false;
@@ -515,7 +515,7 @@ export async function transfer(
           const bEmpty = !win().slots.find((x) => x.menuSlot === b)?.stack;
           return Number(bEmpty) - Number(aEmpty);
         });
-        if (candidates.length === 0) {
+        if (chooseDestination().length === 0) {
           return { ...fail(tool, hud, 'precondition_failed', 'no destination slot'), data: { moved, direction: args.direction } };
         }
         // A left click picks the stack up; right clicks place one item at a time.
@@ -524,7 +524,12 @@ export async function transfer(
         await checkedClick(ctx, src, 'left', undefined, openedWindowId);
         for (let i = 0; i < n; i += 1) {
           ensureWindow();
-          const dest = candidates[0]!;
+          const candidates = chooseDestination();
+          const dest = candidates[0];
+          if (dest === undefined) {
+            uncertain = true;
+            throw new Error(`no destination accepted ${want.item}`);
+          }
           const beforeDest = win().slots.find((x) => x.menuSlot === dest)?.stack;
           await checkedClick(ctx, dest, 'right', undefined, openedWindowId);
           const advanced = await waitWindow(ctx, (w) => {
@@ -1603,26 +1608,28 @@ export async function stripLog(
   const ray = await ctx.store.raycast({ targetPos: pos, maxDistance: 4.5 });
   if (isUnknown(ray)) return fail(tool, hud, 'insufficient_evidence', ray.reason);
   if (!ray.value.block || !samePos(ray.value.block.pos, pos)) return fail(tool, hud, 'blocked_by_obstacle', 'log is not directly visible');
+  const startSeq = ctx.store.eventSeq;
   const used = await ctx.kernel.useBlock(pos, ray.value.block.face);
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'strip interaction rejected');
-  const change = used.delta?.blocks.changes.find((entry) => samePos(entry.pos, pos));
-  if (!change) {
-    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'no target-cell change event for strip', hud };
+  if (!ctx.selfName) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: 'self actor is not configured', hud };
+  // Confirm the exact target event after the action, not just the L1 settle delta:
+  // player-use attribution can arrive later in the same observation stream.
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
+    if (ctx.signal.aborted) return { tool, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', hud };
+    const { changes } = ctx.store.blockChangesSince(startSeq);
+    const change = changes.find((entry) => samePos(entry.pos, pos));
+    if (change) {
+      if (normalizeId(change.before.id) !== beforeId || normalizeId(change.after.id) !== expectedId || change.actor !== ctx.selfName) {
+        return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`, hud };
+      }
+      const result = ok(tool, hud, { resolvedPos: pos, block: change.after, from: before.value.id });
+      result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
+      return result;
+    }
+    await new Promise((r) => setTimeout(r, 50));
   }
-  if (!ctx.selfName || !change.actor || change.actor !== ctx.selfName) {
-    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target changed by ${change.actor ?? 'unknown'}`, hud };
-  }
-  if (normalizeId(change.after.id) !== expectedId) {
-    return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target became ${normalizeId(change.after.id)}`, hud };
-  }
-  const after = await waitBlock(ctx, pos, (spec) => normalizeId(spec.id) === expectedId, 1500);
-  if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `expected ${expectedId}`, hud };
-  const result = ok(tool, hud, { resolvedPos: pos, block: after, from: before.value.id }, used.delta);
-  result.evidence = [
-    ...(used.evidence ?? []),
-    { claim: 'state_changed', source: 'authoritative', value: true },
-  ];
-  return result;
+  return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: `target did not become ${expectedId}`, hud };
 }
 
 export async function collect(

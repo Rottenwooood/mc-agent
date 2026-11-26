@@ -63,29 +63,6 @@ function windowGuard(bot: any, opts?: WindowOpOpts, boundWindowId?: number): Rec
   return null;
 }
 
-async function clickWithWindowGuard<T>(bot: any, opts: WindowOpOpts | undefined, boundWindowId: number | undefined, send: () => Promise<T>): Promise<T> {
-  const expected = opts?.expectedWindowId ?? boundWindowId;
-  const check = (click: any): void => {
-    if (opts?.signal?.aborted) throw new Error('window click cancelled');
-    const current = nativeWindow(bot);
-    if (expected !== undefined && (current?.id !== expected || click?.windowId !== expected)) {
-      throw new Error(`window ${current?.id ?? 'closed'} changed before prediction (expected ${expected})`);
-    }
-  };
-  const windows = [bot.currentWindow, bot.inventory].filter((w): w is any => !!w && typeof w.acceptClick === 'function');
-  const originals = windows.map((w) => w.acceptClick);
-  windows.forEach((w) => {
-    w.acceptClick = (click: any) => {
-      check(click);
-      return originals[windows.indexOf(w)](click);
-    };
-  });
-  try {
-    return await send();
-  } finally {
-    windows.forEach((w, i) => { w.acceptClick = originals[i]; });
-  }
-}
 
 export class MineflayerBodyAdapter implements BodyPort {
   private bot: any = null;
@@ -345,16 +322,35 @@ export class MineflayerBodyAdapter implements BodyPort {
     click: async (menuSlot, mode: ClickMode, hotbar, opts) => {
       const bot = this.b();
       const boundWindowId = opts?.expectedWindowId ?? nativeWindow(bot)?.id;
-      const guard = windowGuard(bot, opts, boundWindowId);
-      if (guard) return guard;
+      const initial = windowGuard(bot, opts, boundWindowId);
+      if (initial) return initial;
       const m = MODE[mode]!;
+      const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
+      // The inventory plugin waits up to 500 ms after a dig before predicting the
+      // click. Do that wait here, with the bound window/signal, so the whole wait is
+      // authorized; then invoke the plugin with its wait disabled. Its prediction and
+      // stateId packet path stays untouched, and no await remains before the packet.
+      const lastDig = bot.lastDigTime;
+      if (menuSlot >= (bot.QUICK_BAR_START ?? 36) && lastDig != null) {
+        const deadline = lastDig + 500;
+        while (Date.now() < deadline) {
+          const waiting = windowGuard(bot, opts, boundWindowId);
+          if (waiting) return waiting;
+          await sleep(Math.min(50, Math.max(1, deadline - Date.now())), opts?.signal);
+          if (opts?.signal?.aborted) return cancelled();
+        }
+      }
+      const final = windowGuard(bot, opts, boundWindowId);
+      if (final) return final;
       try {
-        const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
-        await clickWithWindowGuard(bot, opts, boundWindowId, () => bot.clickWindow(menuSlot, button, m.mode));
+        bot.lastDigTime = null;
+        await bot.clickWindow(menuSlot, button, m.mode);
         await sleep(50);
         return ok();
       } catch (e) {
         return no('invalid_window', msg(e));
+      } finally {
+        bot.lastDigTime = lastDig;
       }
     },
     button: async (buttonId, opts) => {

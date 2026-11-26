@@ -52,12 +52,24 @@ export interface FlowEvaluatorOptions {
 }
 
 
+
+function literalExpr(value: unknown): unknown {
+  if (Array.isArray(value)) return { array: value.map((item) => literalExpr(item)) };
+  if (value && typeof value === 'object') {
+    const object: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) object[key] = literalExpr(item);
+    return { object };
+  }
+  return value;
+}
+
 function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }, bound = new Set<string>()): unknown {
   if (Array.isArray(value)) return value.map((item) => bindLexical(item, ctx, bound));
   if (!value || typeof value !== 'object') return value;
   const record = value as Record<string, unknown>;
   if (Object.keys(record).length === 1 && typeof record.var === 'string') {
-    return bound.has(record.var) ? value : evalExpr({ var: record.var }, ctx);
+    const root = record.var.split('.')[0]!;
+    return bound.has(root) ? value : literalExpr(evalExpr({ var: record.var }, ctx));
   }
   if (record.kind === 'timer' && typeof record.afterTicks !== 'number') {
     return { ...record, afterTicks: evalExpr(record.afterTicks as Expr, ctx) };

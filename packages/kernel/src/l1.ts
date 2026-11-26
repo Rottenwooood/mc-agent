@@ -258,6 +258,7 @@ export class L1Kernel {
   // ---- window ----
 
   async click(menuSlot: number, mode: Parameters<BodyPort['window']['click']>[1], hotbar?: number, expectedWindowId?: number): Promise<ActionResult> {
+    expectedWindowId ??= this.deps.store.window?.value?.windowId;
     const mismatch = this.windowMismatch('body.window.click', expectedWindowId);
     if (mismatch) return mismatch;
     return this.bodyAction('body.window.click', 3, 'window.click', false, 'window', async (signal) => {
@@ -272,6 +273,7 @@ export class L1Kernel {
   }
 
   async button(buttonId: number, expectedWindowId?: number): Promise<ActionResult> {
+    expectedWindowId ??= this.deps.store.window?.value?.windowId;
     const mismatch = this.windowMismatch('body.window.button', expectedWindowId);
     if (mismatch) return mismatch;
     return this.bodyAction('body.window.button', 3, 'window.button', false, 'window', async (signal) => {
@@ -286,6 +288,7 @@ export class L1Kernel {
   }
 
   async rename(text: string, expectedWindowId?: number): Promise<ActionResult> {
+    expectedWindowId ??= this.deps.store.window?.value?.windowId;
     const mismatch = this.windowMismatch('body.window.rename', expectedWindowId);
     if (mismatch) return mismatch;
     return this.bodyAction('body.window.rename', 3, 'window.rename', false, 'window', async (signal) => {
@@ -300,6 +303,7 @@ export class L1Kernel {
   }
 
   async trade(index: number, expectedWindowId?: number): Promise<ActionResult> {
+    expectedWindowId ??= this.deps.store.window?.value?.windowId;
     const mismatch = this.windowMismatch('body.window.trade', expectedWindowId);
     if (mismatch) return mismatch;
     return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async (signal) => {

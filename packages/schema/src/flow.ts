@@ -111,6 +111,6 @@ export interface FlowProgram {
 
 export type WatchSpec =
   | { kind: 'predicate'; predicate: Expr }
-  | { kind: 'timer'; afterTicks: number }
-  | { kind: 'at_tick'; serverTick: number }
+  | { kind: 'timer'; afterTicks: number | Expr }
+  | { kind: 'at_tick'; serverTick: number | Expr }
   | { kind: 'any_of'; branches: WatchSpec[] };
