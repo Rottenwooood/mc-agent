@@ -41,11 +41,12 @@ async function approach(
   hud: AmbientHud,
   pos: Vec3,
   range = 3.5,
+  trigger = 4.5,
 ): Promise<RawExecutionResult | undefined> {
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
   const distance = Math.hypot(self.pos[0] - pos[0] - 0.5, self.pos[1] - pos[1], self.pos[2] - pos[2] - 0.5);
-  if (distance <= range) return undefined;
+  if (distance <= trigger) return undefined;
   const nav = await goto(ctx, { target: { kind: 'cell', pos }, range });
   if (succeeded(nav)) return undefined;
   return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach target');
@@ -549,6 +550,10 @@ export async function trade(
   let entityId = args.entityId;
   if (entityId === undefined && args.target?.kind === 'entity') entityId = args.target.id;
   if (entityId === undefined) return fail(tool, hud, 'precondition_failed', 'trade needs entityId or entity target');
+  const entityPos = resolveTarget(ctx.store, { kind: 'entity', id: entityId });
+  if (!entityPos) return fail(tool, hud, 'insufficient_evidence', 'trade entity is not observed');
+  const approached = await approach(ctx, tool, hud, entityPos, 2.8, 3.0);
+  if (approached) return approached;
   const used = await ctx.kernel.useEntity(entityId);
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'precondition_failed', used.reasonDetail ?? 'could not open trade');
   if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500))) return fail(tool, hud, 'insufficient_evidence', 'trade window did not open');
@@ -640,15 +645,15 @@ export async function placeBlock(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
-  if (args.autoApproach !== false) {
-    const approached = await approach(ctx, tool, hud, pos);
-    if (approached) return approached;
-  }
   const current = ctx.store.blockAt(pos);
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
   if (matchBlockSpec(current.value, args.block)) return noOp(tool, hud, { resolvedPos: pos });
   if (!AIR.has(normalizeId(current.value.id)) && !args.replaceExisting) {
     return fail(tool, hud, 'precondition_failed', 'target is occupied');
+  }
+  if (args.autoApproach !== false) {
+    const approached = await approach(ctx, tool, hud, pos);
+    if (approached) return approached;
   }
   if (args.replaceExisting && !AIR.has(normalizeId(current.value.id))) {
     const mined = await ctx.kernel.mine(pos);

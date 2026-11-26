@@ -1073,4 +1073,60 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const spec = kernel.watches[0]!.spec as { branches: Array<{ predicate?: { query?: { expect?: { object?: { id?: string } } } } }> };
     expect(spec.branches[1]!.predicate?.query?.expect?.object?.id).toBe('minecraft:blast_furnace');
   });
+
+  class WalkRecordKernel extends FakeKernel {
+    readonly walked: Vec3[] = [];
+    constructor(private readonly walkStore: FakeStore) { super(walkStore); }
+    override async walk(target: Target): Promise<ActionResult> {
+      if (target.kind === 'cell') this.walked.push(target.pos);
+      return actionOk('body.motion.walk');
+    }
+    override async select(slot: number): Promise<ActionResult> {
+      const stack = this.walkStore.inventory.value.find((s) => s.invSlot === slot);
+      if (stack) this.walkStore.self.value.mainHand = { item: stack.item, count: 1 };
+      return actionOk('body.hand.select');
+    }
+  }
+
+  it('does not walk for a mine target already within the 4.5 reach trigger', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:iron_axe', count: 1 }]);
+    store.blocks.set('4,64,0', { id: 'minecraft:stripped_oak_log' });
+    const kernel = new WalkRecordKernel(store);
+    kernel.mine = async (pos: Vec3) => { store.blocks.set(pos.join(','), { id: 'minecraft:air' }); return actionOk('body.hand.mine'); };
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [4, 64, 0] } });
+    expect(result.effectStatus).toBe('pass');
+    expect(kernel.walked).toHaveLength(0);
+  });
+
+  it('returns no_op for an already matching distant placement without walking', async () => {
+    const store = new FakeStore([]);
+    store.blocks.set('8,64,0', { id: 'minecraft:stone' });
+    const kernel = new WalkRecordKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.place', { target: { kind: 'cell', pos: [8, 64, 0] }, block: { id: 'minecraft:stone' } });
+    expect(result.effectStatus).toBe('no_op');
+    expect(kernel.walked).toHaveLength(0);
+  });
+
+  class TradeStore extends FakeStore {
+    entities = new Map<number, { id: number; type: string; pos: Vec3; dist: number }>([[7, { id: 7, type: 'minecraft:villager', pos: [8.5, 64, 0.5], dist: 8 }]]);
+    override entityList(): never[] { return []; }
+  }
+
+  class TradeKernel extends WalkRecordKernel {
+    override async useEntity(): Promise<ActionResult> {
+      this.tradeStore.window.value = { windowId: 1, type: 'minecraft:merchant', carried: null, slots: [] };
+      return actionOk('body.hand.use_entity');
+    }
+    constructor(private readonly tradeStore: TradeStore) { super(tradeStore); }
+  }
+
+  it('approaches an observed distant villager before useEntity', async () => {
+    const store = new TradeStore([]);
+    const kernel = new TradeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    await stdlib.invoke('act.work.trade', { entityId: 7, index: 0 });
+    expect(kernel.walked).toContainEqual([8, 64, 0]);
+  });
 });
