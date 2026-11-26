@@ -26,6 +26,15 @@ const fail = (tool: string, hud: AmbientHud, reason: ActionResult['reason'] & st
   tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: detail, hud,
 });
 
+function abortedFailure(ctx: L2Context): { reason: ActionResult['reason'] & string; detail: string } | undefined {
+  if (!ctx.signal.aborted) return undefined;
+  const signal = ctx.signal.reason as { reason?: ActionResult['reason']; detail?: string } | undefined;
+  return {
+    reason: signal?.reason ?? 'cancelled',
+    detail: signal?.detail ?? 'cancelled',
+  };
+}
+
 function playerMenuSlot(invSlot: number): number {
   if (invSlot === 39) return INVENTORY_MENU.armor.head;
   if (invSlot === 38) return INVENTORY_MENU.armor.chest;
@@ -92,22 +101,75 @@ async function click(
   invSlot: number,
   mode: Parameters<L2Context['kernel']['click']>[1],
   hotbar?: number,
-  cleanup = false,
 ): Promise<void> {
-  if (!cleanup) checkActive(ctx);
+  checkActive(ctx);
   const r = await ctx.kernel.click(menuForInv(ctx, invSlot), mode, hotbar);
   if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? 'window click rejected');
 }
 
-async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>): Promise<void> {
-  if (windowState(ctx)?.carried == null) return;
-  const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
-  if (destination === undefined) return;
-  try {
-    await click(ctx, destination, 'left', undefined, true);
-  } catch {
-    // Cursor cleanup is best effort and must not mask the original failure.
+/** Click a menu slot directly; grid/output slots are not inventory indices. */
+async function clickMenu(
+  ctx: L2Context,
+  menuSlot: number,
+  mode: Parameters<L2Context['kernel']['click']>[1],
+  hotbar?: number,
+): Promise<void> {
+  checkActive(ctx);
+  const r = await ctx.kernel.click(menuSlot, mode, hotbar);
+  if (!succeeded(r)) throw new Error(r.reasonDetail ?? r.reason ?? `window click rejected at menu slot ${menuSlot}`);
+}
+
+async function waitCursorEmpty(ctx: L2Context, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if ((windowState(ctx)?.carried ?? null) === null) return true;
+    await new Promise((r) => setTimeout(r, 25));
   }
+  return (windowState(ctx)?.carried ?? null) === null;
+}
+
+/**
+ * Run a side-effecting cleanup through the lease's stop-confirmation scope.  A boolean
+ * "skip the aborted signal" flag is not enough: after preemption the physical body stop
+ * must be acknowledged before cleanup clicks/window closes are sent.
+ */
+async function cleanupScope(
+  ctx: L2Context,
+  label: string,
+  fn: (cleanCtx: L2Context) => Promise<void>,
+): Promise<boolean> {
+  const run = async (signal: AbortSignal): Promise<void> => {
+    await fn({ ...ctx, signal });
+  };
+  try {
+    if (ctx.lease) {
+      await ctx.lease.runCleanup(3, label, (signal) => run(signal));
+      return true;
+    }
+    if (ctx.signal.aborted) return false;
+    await run(ctx.signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clearCursor(ctx: L2Context, preferred: number | undefined, targetSlots: Set<number>): Promise<boolean> {
+  if ((windowState(ctx)?.carried ?? null) === null) return true;
+  const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
+  if (destination === undefined) return false;
+  const moved = await cleanupScope(ctx, 'l2:cursor', async (cleanCtx) => {
+    await click(cleanCtx, destination, 'left');
+  });
+  return moved && (await waitCursorEmpty(ctx, 1000));
+}
+
+async function closeWindowCleanup(ctx: L2Context): Promise<boolean> {
+  if ((windowState(ctx)?.windowId ?? 0) === 0) return true;
+  return cleanupScope(ctx, 'l2:close', async (cleanCtx) => {
+    const closed = await cleanCtx.kernel.close();
+    if (!succeeded(closed)) throw new Error(closed.reasonDetail ?? closed.reason ?? 'window close rejected');
+  });
 }
 
 function emptySlot(inv: InvItemStack[], exclude: Set<number>): number | undefined {
@@ -193,7 +255,9 @@ export async function distribute(
       }
     }
   } finally {
-    await clearCursor(ctx, heldSource, targetSlots);
+    if (!(await clearCursor(ctx, heldSource, targetSlots))) {
+      return fail(tool, hud, 'insufficient_evidence', 'cursor could not be returned safely');
+    }
   }
 
   // The last click's authoritative window/inventory update may trail the receipt by a tick.
@@ -764,19 +828,20 @@ export async function craft(
           const take = Math.min(remaining, stack.count);
           await click(ctx, stack.invSlot, 'left');
           heldSource = stack.invSlot;
-          for (let i = 0; i < take; i += 1) await ctx.kernel.click(targetSlot, 'right');
-          await click(ctx, stack.invSlot, 'left', undefined, true);
+          for (let i = 0; i < take; i += 1) await clickMenu(ctx, targetSlot, 'right');
+          await click(ctx, stack.invSlot, 'left');
           heldSource = undefined;
           remaining -= take;
-          await waitInventory(ctx, (inv) => itemCount(inv, ing.item) <= before - take, 1000);
+          if (!(await waitInventory(ctx, (inv) => itemCount(inv, ing.item) <= before - take, 1000))) {
+            throw new Error(`craft grid did not confirm ${ing.item}`);
+          }
         }
       } finally {
-        await clearCursor(ctx, heldSource, new Set());
+        if (!(await clearCursor(ctx, heldSource, new Set()))) throw new Error('craft cursor could not be returned safely');
       }
     }
     for (let round = 0; round < plan.times; round += 1) {
-      const out = await ctx.kernel.click(0, 'shift_left');
-      if (!succeeded(out)) throw new Error(out.reasonDetail ?? 'craft output rejected');
+      await clickMenu(ctx, 0, 'shift_left');
     }
     await waitInventory(ctx, (inv) => itemCount(inv, args.item) >= beforeCount + count, 2000);
     const after = inventory(ctx);
@@ -786,9 +851,13 @@ export async function craft(
     }
     return ok(tool, hud, { item: args.item, gained, plan: plan.recipe });
   } catch (e) {
-    return { ...fail(tool, hud, 'effect_not_observed', String((e as Error)?.message ?? e)), failedPhase: 'open_and_craft' };
+    const aborted = abortedFailure(ctx);
+    return {
+      ...fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e)),
+      failedPhase: 'open_and_craft',
+    };
   } finally {
-    if (windowState(ctx)?.windowId !== 0) await ctx.kernel.close();
+    await closeWindowCleanup(ctx);
   }
 }
 

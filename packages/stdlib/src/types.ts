@@ -14,6 +14,7 @@ import type {
   WatchSpec,
 } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
+import type { BodyLease } from '@mc-agent/kernel';
 
 /** The subset of L1 that L2 may call; L2 never sees BodyPort or WorldPort. */
 export interface StdlibKernel {
@@ -52,6 +53,8 @@ export interface L2Context {
   kernel: StdlibKernel;
   store: WorldStore;
   signal: AbortSignal;
+  /** The active body lease, when L2 is called through StdlibActions. */
+  lease?: BodyLease;
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;

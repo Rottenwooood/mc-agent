@@ -603,12 +603,18 @@ describe('S15 L2 craft and farm target regressions', () => {
   class CraftKernel extends FakeKernel {
     grid = new Map<number, number>();
     carried: { item: string; count: number } | null = null;
+    blockedGrid = false;
+    readonly clickLog: string[] = [];
     constructor(private readonly craftStore: CraftStore) { super(craftStore); }
     private setCarried(carried: { item: string; count: number } | null): void {
       this.carried = carried;
       this.craftStore.window.value = { ...this.craftStore.window.value, carried };
     }
     override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      this.clickLog.push(`${menuSlot}:${mode}`);
+      if (this.blockedGrid && menuSlot >= 1 && menuSlot <= 4 && mode === 'right') {
+        return actionFail('body.window.click', 'grid click blocked');
+      }
       const inv = this.craftStore.inventory.value;
       if (menuSlot === 0 && mode === 'shift_left') {
         const out = inv.find((s) => s.invSlot === 2);
@@ -678,6 +684,27 @@ describe('S15 L2 craft and farm target regressions', () => {
     expect(store.window.value.carried).toBeNull();
   });
 
+  it('stops after a blocked grid receipt and never clicks the result slot', async () => {
+    const store = new CraftStore([{ invSlot: 0, item: 'minecraft:planks', count: 4 }]);
+    store.response = {
+      fuelTicks: {},
+      recipes: [{
+        kind: 'crafting_shapeless',
+        result: { item: 'minecraft:out', count: 1 },
+        requiresTable: false,
+        ingredients: [{ items: ['minecraft:planks'], count: 4 }],
+      }],
+    };
+    const kernel = new CraftKernel(store);
+    kernel.blockedGrid = true;
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.craft', { item: 'minecraft:out', count: 1 });
+    expect(result.controlStatus).not.toBe('completed');
+    expect(kernel.clickLog.filter((entry) => entry.endsWith(':right'))).toHaveLength(1);
+    expect(kernel.clickLog.some((entry) => entry === '0:shift_left')).toBe(false);
+    expect(store.window.value.carried).toBeNull();
+  });
+
   it('fills one recipe slot from several inventory stacks', async () => {
     const store = new CraftStore([
       { invSlot: 0, item: 'minecraft:planks', count: 2 },
@@ -697,6 +724,61 @@ describe('S15 L2 craft and farm target regressions', () => {
     const result = await stdlib.invoke('act.work.craft', { item: 'minecraft:out', count: 1 });
     expect(result.effectStatus).toBe('pass');
     expect(kernel.grid.get(1)).toBe(4);
+    expect(store.window.value.carried).toBeNull();
+  });
+
+  class DelayedStopKernel extends FakeKernel {
+    carried: { item: string; count: number } | null = null;
+    preempted = false;
+    stopAckAt = 0;
+    cleanupAt = 0;
+    constructor(private readonly stopStore: FakeStore, private readonly lease: BodyLease) { super(stopStore); }
+    private setCarried(carried: { item: string; count: number } | null): void {
+      this.carried = carried;
+      this.stopStore.window.value = { ...this.stopStore.window.value, carried };
+    }
+    override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+      const inv = this.stopStore.inventory.value;
+      if (menuSlot === 9 && mode === 'left') {
+        if (this.carried) {
+          if (this.preempted) this.cleanupAt = Date.now();
+          inv.push({ invSlot: 9, ...this.carried });
+          this.setCarried(null);
+        } else {
+          const index = inv.findIndex((s) => s.invSlot === 9);
+          if (index >= 0) {
+            const [stack] = inv.splice(index, 1);
+            this.setCarried({ item: stack!.item, count: stack!.count });
+          }
+        }
+        return actionOk('body.window.click');
+      }
+      if (menuSlot === 36 && mode === 'right' && !this.preempted) {
+        this.preempted = true;
+        await this.lease.preempt(1, 'guard_tripped', 'test guard');
+        return actionOk('body.window.click');
+      }
+      if (menuSlot === 36 && mode === 'left' && this.carried) {
+        this.cleanupAt = Date.now();
+        inv.push({ invSlot: 0, ...this.carried });
+        this.setCarried(null);
+      }
+      return actionOk('body.window.click');
+    }
+  }
+
+  it('waits for the physical stop acknowledgement before returning a cursor', async () => {
+    const store = new FakeStore([{ invSlot: 9, item: 'minecraft:stone', count: 4 }]);
+    const body = new FakeBodyPort();
+    body.stopGate = new Promise<void>((resolve) => {
+      setTimeout(() => { kernel.stopAckAt = Date.now(); resolve(); }, 60);
+    });
+    const lease = new BodyLease(body);
+    const kernel = new DelayedStopKernel(store, lease);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore, lease);
+    await stdlib.invoke('act.inv.distribute', { item: 'minecraft:stone', layout: [{ slot: 0, count: 2 }] });
+    expect(kernel.stopAckAt).toBeGreaterThan(0);
+    expect(kernel.cleanupAt).toBeGreaterThanOrEqual(kernel.stopAckAt);
     expect(store.window.value.carried).toBeNull();
   });
 

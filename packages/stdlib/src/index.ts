@@ -87,7 +87,7 @@ export class StdlibActions {
       });
       runner = new GlassBoxRunner(wrapped, this.store, signal, hud);
       const report = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
-      return executeL2(name, report, runner, (ctx) => handler(ctx, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
+      return executeL2(name, report, runner, (ctx) => handler({ ...ctx, lease: this.lease }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
     if (this.lease) return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal));
     return run(opts.signal ?? new AbortController().signal);
