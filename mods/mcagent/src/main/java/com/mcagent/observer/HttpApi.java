@@ -655,6 +655,8 @@ public final class HttpApi {
         var inv = player.getInventory();
         List<Integer> candidateSlots = new java.util.ArrayList<>();
         for (int i = 0; i < inv.getContainerSize(); i++) {
+            // Armor slots (36..39) are wearable slots, not hand/mining tool candidates.
+            if (i >= 36 && i <= 39) continue;
             if (!inv.getItem(i).isEmpty()) {
                 candidateSlots.add(i);
             }

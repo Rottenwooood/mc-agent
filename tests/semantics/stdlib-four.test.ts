@@ -54,7 +54,12 @@ class FakeStore {
   inventory: { value: InvItemStack[] };
   window: { value: WindowState };
   tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'], 'minecraft:hoes': ['minecraft:wooden_hoe', 'minecraft:stone_hoe', 'minecraft:iron_hoe', 'minecraft:diamond_hoe', 'minecraft:netherite_hoe'], 'minecraft:axes': ['minecraft:wooden_axe', 'minecraft:stone_axe', 'minecraft:iron_axe', 'minecraft:diamond_axe', 'minecraft:netherite_axe'] } } };
-  hazards = { isHazard: (b: BlockSpec) => b.fluid?.kind === 'lava' || b.id.includes('lava'), isFluid: (b: BlockSpec) => !!b.fluid, isWater: (b: BlockSpec) => b.fluid?.kind === 'water' || b.id.includes('water'), fluidFlowDir: () => undefined };
+  hazards = {
+    isHazard: (b: BlockSpec) => b.fluid?.kind === 'lava' || b.id === 'minecraft:lava' || b.id === 'minecraft:flowing_lava' || b.id === 'minecraft:fire' || b.id === 'minecraft:soul_fire' || b.id === 'minecraft:cactus' || b.id === 'minecraft:magma_block',
+    isFluid: (b: BlockSpec) => !!b.fluid || b.id === 'minecraft:water' || b.id === 'minecraft:flowing_water' || b.id === 'minecraft:lava' || b.id === 'minecraft:flowing_lava',
+    isWater: (b: BlockSpec) => b.fluid?.kind === 'water' || b.id === 'minecraft:water' || b.id === 'minecraft:flowing_water',
+    fluidFlowDir: () => undefined,
+  };
   blocks = new Map<string, BlockSpec>();
   blockChanges: Array<{ seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor?: string }> = [];
   private readonly tickListeners = new Set<(frame: { tick: number }) => void>();

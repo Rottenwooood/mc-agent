@@ -127,8 +127,20 @@ public final class Nav {
                         if (!standable(level, next, allowWater) || !level.hasChunk(next.getX() >> 4, next.getZ() >> 4)) {
                             continue;
                         }
-                        if (dy == 1 && !clearColumn(level, cur.pos, allowWater)) {
+                        if (dy == 1 && (!clearColumn(level, cur.pos, allowWater) || !passable(level, cur.pos.above(2), allowWater))) {
                             continue;
+                        }
+                        if (dy < 0) {
+                            boolean shaftClear = true;
+                            for (int y = cur.pos.getY() + 1; y >= next.getY() + 2; y--) {
+                                if (!passable(level, new BlockPos(next.getX(), y, next.getZ()), allowWater)) {
+                                    shaftClear = false;
+                                    break;
+                                }
+                            }
+                            if (!shaftClear) {
+                                continue;
+                            }
                         }
                         long nk = next.asLong();
                         if (closed.contains(nk)) {

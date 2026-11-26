@@ -128,6 +128,7 @@ export class L1Kernel {
   private lastReturnTicket: ReflexTicket;
   private readonly intentContext = new AsyncLocalStorage<IntentContext>();
   private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number }>();
+  private readonly parentBudgetContext = new AsyncLocalStorage<{ startTick: number; maxTicks: number }>();
   private readonly cfg: L1Config;
 
   constructor(private readonly deps: L1Deps, cfg: Partial<L1Config> = {}) {
@@ -164,9 +165,26 @@ export class L1Kernel {
     };
   }
 
-  /** Run an L2 or parent Flow scope with cumulative maxTicks cap (never extends parent budget). */
+  /** Bind an outer Flow tick ceiling without overriding L1/L2 ActionBudget defaults. */
+  async withParentBudget<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T> {
+    const nowTick = this.deps.store.serverTick;
+    const outer = this.parentBudgetContext.getStore();
+    let maxTicks = Math.max(1, budget.maxTicks);
+    if (outer) {
+      const elapsed = Math.max(0, nowTick - outer.startTick);
+      const remaining = outer.maxTicks - elapsed;
+      if (remaining <= 0) {
+        throw new ActionBudgetExceededError(`${elapsed} ticks >= parent limit ${outer.maxTicks}`);
+      }
+      maxTicks = Math.min(maxTicks, remaining);
+    }
+    return this.parentBudgetContext.run({ startTick: nowTick, maxTicks }, fn);
+  }
+
+  /** Run an L2 ActionBudget scope with cumulative maxTicks cap (never extends parent or Flow budget). */
   async withBudgetScope<T>(explicitBudget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T> {
     const parent = this.budgetContext.getStore();
+    const outerFlow = this.parentBudgetContext.getStore();
     let resolved: ResolvedActionBudget;
     try {
       resolved = resolveActionBudget(explicitBudget, this.sessionBudgetDefaults(), this.cfg.actionBudgetHardLimit);
@@ -175,11 +193,12 @@ export class L1Kernel {
     }
     const nowTick = this.deps.store.serverTick;
     let maxTicks = resolved.maxTicks;
-    if (parent) {
-      const parentElapsed = Math.max(0, nowTick - parent.startTick);
-      const remaining = parent.maxTicks - parentElapsed;
+    for (const active of [parent, outerFlow]) {
+      if (!active) continue;
+      const elapsed = Math.max(0, nowTick - active.startTick);
+      const remaining = active.maxTicks - elapsed;
       if (remaining <= 0) {
-        throw new ActionBudgetExceededError(`${parentElapsed} ticks >= parent limit ${parent.maxTicks}`);
+        throw new ActionBudgetExceededError(`${elapsed} ticks >= parent limit ${active.maxTicks}`);
       }
       maxTicks = Math.min(maxTicks, remaining);
     }
@@ -188,20 +207,26 @@ export class L1Kernel {
 
   private effectiveBudget(explicit?: ActionBudget): ResolvedActionBudget | { error: ActionResult['reason']; detail: string } {
     const scope = this.budgetContext.getStore();
-    const fallback: ActionBudget = scope
-      ? { stallTicks: scope.stallTicks, maxTicks: scope.maxTicks }
-      : this.sessionBudgetDefaults();
+    const outerFlow = this.parentBudgetContext.getStore();
+    const defaults = this.sessionBudgetDefaults();
+    // Inherit stallTicks from an active L2 scope, but keep child maxTicks anchored
+    // to session defaults (or explicit step budget) and only clamp to remaining parent headroom.
+    const fallback: ActionBudget = {
+      stallTicks: scope?.stallTicks ?? defaults.stallTicks,
+      maxTicks: defaults.maxTicks,
+    };
     let resolved: ResolvedActionBudget;
     try {
       resolved = resolveActionBudget(explicit, fallback, this.cfg.actionBudgetHardLimit);
     } catch (e) {
       return { error: 'precondition_failed', detail: String((e as Error)?.message ?? e) };
     }
-    if (scope) {
-      const elapsed = Math.max(0, this.deps.store.serverTick - scope.startTick);
-      const remaining = scope.maxTicks - elapsed;
+    for (const active of [scope, outerFlow]) {
+      if (!active) continue;
+      const elapsed = Math.max(0, this.deps.store.serverTick - active.startTick);
+      const remaining = active.maxTicks - elapsed;
       if (remaining <= 0) {
-        return { error: 'budget_exceeded', detail: `${elapsed} ticks >= budget limit ${scope.maxTicks}` };
+        return { error: 'budget_exceeded', detail: `${elapsed} ticks >= budget limit ${active.maxTicks}` };
       }
       resolved = { stallTicks: resolved.stallTicks, maxTicks: Math.min(resolved.maxTicks, remaining) };
     }
@@ -366,7 +391,7 @@ export class L1Kernel {
     return this.bodyAction('body.hand.select', 3, 'select', true, null, async () => this.deps.body.hand.select(slot));
   }
 
-  async mine(pos: Vec3, face?: Face): Promise<ActionResult> {
+  async mine(pos: Vec3, face?: Face, budget?: ActionBudget): Promise<ActionResult> {
     const ray = await this.deps.store.raycast({
       targetPos: pos,
       ...(face ? { face } : {}),
@@ -392,7 +417,7 @@ export class L1Kernel {
     const resolvedFace = face ?? ray.value.block.face;
     return this.bodyAction('body.hand.mine', 3, 'mine', false, 'mine', async (signal) =>
       this.deps.body.hand.mine(pos, resolvedFace, { signal }),
-    pos, undefined, 'mine');
+    pos, undefined, 'mine', budget);
   }
 
   async useBlock(pos: Vec3, face?: Face, opts: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
@@ -415,10 +440,10 @@ export class L1Kernel {
     );
   }
 
-  async hold(hand: Hand = 'main', ticks = this.cfg.defaultTicks, until?: Expr): Promise<ActionResult> {
+  async hold(hand: Hand = 'main', ticks = this.cfg.defaultTicks, until?: Expr, budget?: ActionBudget): Promise<ActionResult> {
     return this.bodyAction('body.hand.hold', 3, 'hold', false, 'generic', async (signal) =>
       this.deps.body.hand.hold(hand, Math.max(1, ticks), { signal }),
-    undefined, until);
+    undefined, until, 'generic', budget);
   }
 
   // ---- window ----

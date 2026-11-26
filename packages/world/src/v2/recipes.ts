@@ -64,6 +64,12 @@ export function planRecipe(
   const scored = candidates.map(({ recipeIndex, recipe }) => {
     const times = Math.max(1, Math.ceil(Math.max(1, count) / Math.max(1, recipe.result.count)));
     const simulated = simulate(recipe, times, available, preferOrder);
+    const preferScore = preferOrder.length === 0
+      ? 0
+      : simulated.chosen.reduce((acc, ing) => {
+          const idx = preferOrder.indexOf(normalizeId(ing.item));
+          return acc + (idx >= 0 ? idx : 1_000_000) * ing.count;
+        }, 0);
     return {
       recipeIndex,
       ...(recipe.id !== undefined ? { recipeId: recipe.id } : {}),
@@ -73,9 +79,10 @@ export function planRecipe(
       missing: simulated.missing,
       ingredients: simulated.chosen,
       cost: simulated.missing.reduce((n, m) => n + (m.need - m.have), 0) + (recipe.requiresTable ? 1 : 0),
+      preferScore,
     };
   });
-  scored.sort((a, b) => a.cost - b.cost);
+  scored.sort((a, b) => a.cost - b.cost || a.preferScore - b.preferScore);
   const best = scored[0]!;
   return {
     recipeIndex: best.recipeIndex,

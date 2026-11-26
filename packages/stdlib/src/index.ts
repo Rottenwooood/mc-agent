@@ -75,10 +75,8 @@ export class StdlibActions {
     }
     const mode = opts.report ?? (args.report === 'compact' || args.report === 'detail' ? args.report : 'detail');
     const explicitBudget = args.budget as ActionBudget | undefined;
-    let resolvedBudget: { startTick: number; maxTicks: number; stallTicks: number } | undefined;
     try {
-      const eff = resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);
-      resolvedBudget = { startTick: this.store.serverTick ?? 0, maxTicks: eff.maxTicks, stallTicks: eff.stallTicks };
+      resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);
     } catch (e) {
       return {
         tool: name,
@@ -113,7 +111,6 @@ export class StdlibActions {
         ...ctx,
         lease: this.lease,
         ...(this.defaults !== undefined ? { defaults: this.defaults } : {}),
-        ...(resolvedBudget !== undefined ? { budget: resolvedBudget } : {}),
       }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
     const execute = (): Promise<CompoundActionResult> => {

@@ -154,7 +154,8 @@ public final class WalkTask extends ControlTask {
         input.jumping = p.onGround() && dy > 0.5 && hd < 1.6;
         input.shiftKeyDown = false;
         boolean inFluid = !level.getBlockState(pblock).getFluidState().isEmpty();
-        p.setSprinting(allowSprint && !inFluid && !input.jumping && hd > 1.5 && p.onGround() && p.getFoodData().getFoodLevel() > 6);
+        boolean hasRunway = (path.size() - index) >= 2 || Nav.dist3(pblock, target) >= 2.0;
+        p.setSprinting(allowSprint && !inFluid && !input.jumping && dy <= 0.1 && hasRunway && p.onGround() && p.getFoodData().getFoodLevel() > 6);
         return false;
     }
 

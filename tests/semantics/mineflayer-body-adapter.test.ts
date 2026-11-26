@@ -255,4 +255,55 @@ describe('MineflayerBodyAdapter', () => {
     expect((await running).code).toBe('cancelled');
     expect(getEventListeners(stopped.signal, 'abort')).toHaveLength(0);
   });
+
+  it('allows 2-deep water wading with solid floor under allowWater=true while rejecting unsupported deep water', () => {
+    const mcDataFactory = adapterRequire('minecraft-data') as (v: string) => any;
+    const mcData = mcDataFactory('1.21.1');
+    const stoneId = mcData.blocksByName.stone.id;
+    const waterId = mcData.blocksByName.water.id;
+    const airId = mcData.blocksByName.air.id;
+    const blockEntry = (id: number, boundingBox: 'block' | 'empty', pos: any) => ({
+      type: id,
+      name: id === stoneId ? 'stone' : id === waterId ? 'water' : 'air',
+      boundingBox,
+      position: pos,
+      shapes: id === stoneId ? [[0, 0, 0, 1, 1, 1]] : [],
+    });
+    const grid = new Map<string, { id: number; bb: 'block' | 'empty' }>();
+    const set = (x: number, y: number, z: number, id: number, bb: 'block' | 'empty') => grid.set(`${x},${y},${z}`, { id, bb });
+    // Stand at [0,64,0] on stone [0,63,0]
+    set(0, 63, 0, stoneId, 'block');
+    // Neighbor [1,64,0]: 2-deep water ([1,64,0]=water, [1,65,0]=water) on solid stone floor [1,63,0] -> allowed!
+    set(1, 63, 0, stoneId, 'block');
+    set(1, 64, 0, waterId, 'empty');
+    set(1, 65, 0, waterId, 'empty');
+    // Neighbor [0,64,1]: deep water with water below [0,63,1] (no solid floor) -> rejected!
+    set(0, 62, 1, waterId, 'empty');
+    set(0, 63, 1, waterId, 'empty');
+    set(0, 64, 1, waterId, 'empty');
+    set(0, 65, 1, airId, 'empty');
+
+    let capturedMoves: any;
+    const bot = {
+      version: '1.21.1',
+      registry: mcData,
+      game: { minY: -64 },
+      world: { minY: -64 },
+      entity: { position: new Vec3(0.5, 64, 0.5) },
+      blockAt: (p: any) => {
+        const x = Math.floor(p.x);
+        const y = Math.floor(p.y);
+        const z = Math.floor(p.z);
+        const e = grid.get(`${x},${y},${z}`) ?? { id: airId, bb: 'empty' as const };
+        return blockEntry(e.id, e.bb, new Vec3(x, y, z));
+      },
+      pathfinder: { setMovements: (m: any) => { capturedMoves = m; } },
+    };
+    const body = new MineflayerBodyAdapter();
+    attach(body, bot);
+    (body as any).strictMovements(bot, { allowSprint: true, maxDrop: 3, allowWater: true });
+    const neighbors = capturedMoves.getNeighbors(new Vec3(0, 64, 0));
+    expect(neighbors.some((m: any) => m.x === 1 && m.y === 64 && m.z === 0)).toBe(true);
+    expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === 1)).toBe(false);
+  });
 });

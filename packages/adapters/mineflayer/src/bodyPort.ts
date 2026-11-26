@@ -517,15 +517,30 @@ export class MineflayerBodyAdapter implements BodyPort {
       (block: any) => {
         if (!block) return 1000;
         if (lavaIds.has(block.type)) return 1000;
-        if (waterIds.has(block.type)) {
-          if (!profile.allowWater) return 1000;
-          const below = block.position ? bot.blockAt?.(block.position.offset(0, -1, 0), false) : null;
-          // Allow wading in water with solid support only; forbid deep-water swimming.
-          if (!below || below.boundingBox !== 'block') return 1000;
-        }
+        if (!profile.allowWater && waterIds.has(block.type)) return 1000;
         return 0;
       },
     ];
+    const origGetNeighbors = typeof moves.getNeighbors === 'function' ? moves.getNeighbors.bind(moves) : undefined;
+    if (origGetNeighbors) {
+      moves.getNeighbors = (node: any) => {
+        const raw: any[] = origGetNeighbors(node);
+        return raw.filter((move) => {
+          const feetPos = typeof move?.offset === 'function' ? move : { x: move.x, y: move.y, z: move.z };
+          const feet = bot.blockAt?.(feetPos, false);
+          const head = bot.blockAt?.({ x: feetPos.x, y: feetPos.y + 1, z: feetPos.z }, false);
+          const below = bot.blockAt?.({ x: feetPos.x, y: feetPos.y - 1, z: feetPos.z }, false);
+          if (!feet || !head || !below) return false;
+          if (lavaIds.has(feet.type) || lavaIds.has(head.type) || lavaIds.has(below.type)) return false;
+          if (waterIds.has(feet.type) || waterIds.has(head.type)) {
+            if (!profile.allowWater) return false;
+            // Allow wading (including 2-deep water) only when supported by solid ground below; forbid swimming.
+            if (below.boundingBox !== 'block') return false;
+          }
+          return true;
+        });
+      };
+    }
     bot.pathfinder?.setMovements?.(moves);
   }
 

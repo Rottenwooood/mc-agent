@@ -26,6 +26,7 @@ import {
 import { blockSpec as convertBlockSpec } from '@mc-agent/adapters-observer';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
 import { KernelRuntime } from '@mc-agent/kernel';
+import { FlowEvaluator, KernelActionInvoker } from '@mc-agent/flow';
 import { StdlibActions } from '@mc-agent/stdlib';
 import { ResidentRuntime } from '../../apps/agent/src/runtime.js';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
@@ -764,6 +765,477 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(res.reason).toBe('budget_exceeded');
     } finally {
       await runtime.stop();
+      port.frames.end();
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('supports offhand/bestFor-only equip, mineBlock offhand swap without swap_hotbar crash, and excludes armor slots', async () => {
+    const inv: InvItemStack[] = [
+      { invSlot: 0, item: 'minecraft:cobblestone', count: 16 },
+      { invSlot: 38, item: 'minecraft:iron_chestplate', count: 1 },
+      { invSlot: 40, item: 'minecraft:diamond_pickaxe', count: 1 },
+    ];
+    const { port, bus, store, blockState } = await makeLiveStore(inv, [
+      { pos: [1, 64, 0], spec: { id: 'minecraft:obsidian' }, solid: true },
+    ]);
+    let seq = 1;
+    const playerSlots = [
+      { menuSlot: 9, section: 'main' as const, invIndex: 9, stack: null },
+      { menuSlot: 36, section: 'hotbar' as const, invIndex: 0, stack: { item: 'minecraft:cobblestone', count: 16 } },
+      { menuSlot: 37, section: 'hotbar' as const, invIndex: 1, stack: null },
+      { menuSlot: 45, section: 'offhand' as const, invIndex: 40, stack: { item: 'minecraft:diamond_pickaxe', count: 1 } },
+    ];
+    port.frames.push({
+      kind: 'window_changed',
+      seq: ++seq,
+      tick: 100,
+      window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: playerSlots.map((s) => ({ ...s })) },
+    });
+    port.toolEvalHandler = (req) => fact<ToolCapabilityFact>({
+      cursor: { epoch: 1, seq },
+      dimension: req.dimension,
+      serverTick: store.serverTick || 100,
+      inventory: [...(store.inventory?.value ?? [])],
+      targets: req.targets.map((t) => ({
+        pos: t.pos,
+        spec: t.expected,
+        requiresCorrectToolForDrops: true,
+        tools: [
+          { invSlot: 38, item: 'minecraft:iron_chestplate', baseDestroySpeed: 99, correctForDrops: true },
+          { invSlot: 40, item: 'minecraft:diamond_pickaxe', baseDestroySpeed: 8, correctForDrops: true },
+        ],
+      })),
+      caveat: 'base_destroy_speed_only',
+    });
+    const body = new FakeBodyPort();
+    const clickModes: Array<{ menuSlot: number; mode: string }> = [];
+    let selectedSlot = -1;
+    body.window.click = async (menuSlot, mode) => {
+      clickModes.push({ menuSlot, mode });
+      const win = store.window!.value!;
+      if (mode !== 'left') throw new Error(`unexpected mode ${mode} on menuSlot ${menuSlot}`);
+      const slotMap = new Map<number, number>([[36, 0], [37, 1], [45, 40], [9, 9]]);
+      const invSlot = slotMap.get(menuSlot);
+      if (invSlot === undefined) return { accepted: false, code: 'invalid_window' };
+      const nextInv = [...(store.inventory?.value ?? [])];
+      const existingIdx = nextInv.findIndex((s) => s.invSlot === invSlot);
+      const existing = existingIdx >= 0 ? nextInv[existingIdx]! : null;
+      let nextCarried = win.carried;
+      if (!nextCarried && existing) {
+        nextCarried = { item: existing.item, count: existing.count };
+        nextInv.splice(existingIdx, 1);
+      } else if (nextCarried) {
+        if (existingIdx >= 0) nextInv.splice(existingIdx, 1);
+        nextInv.push({ invSlot, item: nextCarried.item, count: nextCarried.count });
+        nextCarried = existing ? { item: existing.item, count: existing.count } : null;
+      }
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: ++seq,
+        tick: store.serverTick + 1,
+        slotDiffs: [{
+          invSlot,
+          before: existing ? { item: existing.item, count: existing.count } : null,
+          after: win.carried ? { item: win.carried.item, count: win.carried.count } : null,
+        }],
+      });
+      const nextSlots = (win.slots ?? []).map((s) => {
+        if (s.invIndex === undefined) return { ...s };
+        const st = nextInv.find((x) => x.invSlot === s.invIndex);
+        return { ...s, stack: st ? { item: st.item, count: st.count } : null };
+      });
+      port.frames.push({ kind: 'window_changed', seq: ++seq, tick: store.serverTick + 1, window: { ...win, carried: nextCarried, slots: nextSlots } });
+      return { accepted: true, code: 'ok' };
+    };
+    await sleep(20);
+    body.hand.select = async (slot) => {
+      selectedSlot = slot;
+      const st = (store.inventory?.value ?? []).find((s) => s.invSlot === slot);
+      port.frames.push({
+        kind: 'self_tick',
+        tick: store.serverTick + 1,
+        dimension: 'minecraft:overworld',
+        self: selfState({ mainHand: st ? { item: st.item, count: st.count } : null }),
+      });
+      return { accepted: true, code: 'ok' };
+    };
+    body.hand.mine = async (pos) => {
+      blockState.set(pos.join(','), { pos, spec: { id: 'minecraft:air' }, solid: false });
+      port.frames.push({
+        kind: 'block_changed',
+        seq: ++seq,
+        tick: store.serverTick + 2,
+        dimension: 'minecraft:overworld',
+        pos,
+        before: { id: 'minecraft:obsidian' },
+        after: { id: 'minecraft:air' },
+        actor: 'Agent',
+      });
+      return { accepted: true, code: 'ok' };
+    };
+
+    const runtime = new KernelRuntime({ store, body, selfName: 'Agent' });
+    const stdlib = new StdlibActions(runtime.l1, store, runtime.lease, 'Agent', runtime.l1.defaults);
+    await runtime.start();
+    try {
+      // Equip bestFor without specifying `item`; ignores armor slot 38, swaps offhand 40 via left clicks (never swap_hotbar).
+      const eq = await stdlib.invoke('act.inv.equip', { bestFor: { kind: 'cell', pos: [1, 64, 0] } });
+      expect(eq.effectStatus, `${eq.reason}: ${eq.reasonDetail}`).toBe('pass');
+      expect(selectedSlot).toBe(0);
+      expect(clickModes.some((c) => c.mode === 'swap_hotbar')).toBe(false);
+      expect(clickModes[0]).toEqual({ menuSlot: 45, mode: 'left' });
+
+      // Reset pickaxe back to offhand 40 and verify act.block.mine equips 40 safely without swap_hotbar.
+      port.raycastResult = fact({
+        block: { pos: [1, 64, 0], face: 'west', spec: { id: 'minecraft:obsidian' } },
+        clearToTarget: true,
+      });
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: ++seq,
+        tick: 110,
+        slotDiffs: [
+          { invSlot: 0, before: { item: 'minecraft:diamond_pickaxe', count: 1 }, after: { item: 'minecraft:cobblestone', count: 16 } },
+          { invSlot: 1, before: { item: 'minecraft:cobblestone', count: 16 }, after: null },
+          { invSlot: 40, before: null, after: { item: 'minecraft:diamond_pickaxe', count: 1 } },
+        ],
+      });
+      port.frames.push({
+        kind: 'window_changed',
+        seq: ++seq,
+        tick: 110,
+        window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: playerSlots.map((s) => ({ ...s })) },
+      });
+      port.frames.push({ kind: 'self_tick', tick: 110, dimension: 'minecraft:overworld', self: selfState({ mainHand: { item: 'minecraft:cobblestone', count: 16 } }) });
+      await sleep(25);
+      clickModes.length = 0;
+      const mined = await stdlib.invoke('act.block.mine', { target: { kind: 'cell', pos: [1, 64, 0] } });
+      expect(mined.effectStatus, JSON.stringify({ reason: mined.reason, detail: mined.reasonDetail, failedPhase: mined.failedPhase, trace: mined.trace, blockAt: store.blockAt([1, 64, 0]), inv: store.inventory?.value })).toBe('pass');
+      expect(clickModes.some((c) => c.mode === 'swap_hotbar')).toBe(false);
+    } finally {
+      await runtime.stop();
+      port.frames.end();
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('keeps Flow maxTicks above 6000 without truncating L1 session defaults, and exposes ActionBudget schema on L1/L2 MCP tools', async () => {
+    const { port, bus, store } = await makeLiveStore([], [
+      { pos: [2, 64, 0], spec: { id: 'minecraft:stone' }, solid: true },
+    ]);
+    const body = new FakeBodyPort();
+    let markWalkEntered!: () => void;
+    const walkEntered = new Promise<void>((resolve) => { markWalkEntered = resolve; });
+    body.motion.walk = async (_pos, opts) => {
+      markWalkEntered();
+      if (opts.signal) {
+        return await new Promise((resolve) => {
+          opts.signal!.addEventListener('abort', () => resolve({ accepted: false, code: 'cancelled', detail: 'aborted' }), { once: true });
+        });
+      }
+      return { accepted: true, code: 'ok' };
+    };
+    const runtime = new KernelRuntime({ store, body, selfName: 'Agent', l1: { actionBudget: { stallTicks: 20, maxTicks: 150 } } });
+    const invoker = new KernelActionInvoker(runtime.l1, store);
+    const flow = new FlowEvaluator({ store, actions: invoker, lease: runtime.lease, hud: runtime.l1.hud(), budget: { maxTicks: 12000 } });
+    await runtime.start();
+    try {
+      // Unbudgeted L1 walk inside a 12000-tick Flow must keep session default maxTicks (150), NOT expand to 12000 or fail Flow validation at 6000.
+      const run = flow.run({
+        name: 'lib.agent.long_flow',
+        budget: { maxSteps: 100, maxTicks: 12000, maxWallMs: 300000 },
+        steps: [
+          {
+            op: 'call',
+            action: 'body.motion.walk',
+            args: { target: { object: { kind: 'cell', pos: { array: [2, 64, 0] } } } },
+            onFail: 'abort',
+          },
+        ],
+      });
+      await walkEntered;
+      for (let t = 101; t <= 260; t += 1) {
+        port.frames.push({
+          kind: 'self_tick',
+          tick: t,
+          dimension: 'minecraft:overworld',
+          self: selfState({ pos: [0.5 + (t - 100) * 0.5, 64, 0.5], feetCell: [0, 64, 0] }),
+        });
+      }
+      const res = await run;
+      expect(res.controlStatus).toBe('interrupted');
+      expect(res.reason).toBe('budget_exceeded');
+
+      // Runtime MCP schemas: ActionBudget on L1/L2 actions (with optional equip.item & fixed mine description), FlowBudget on flow.run.
+      const rt = new ResidentRuntime(port, body, { username: 'Agent', autoJoin: false });
+      try {
+        const tools = new Map(rt.registry.list().map((t) => [t.name, t]));
+        const flowRunProps = (tools.get('flow.run')!.inputSchema as any).properties.budget.properties;
+        expect(Object.keys(flowRunProps).sort()).toEqual(['maxSteps', 'maxTicks', 'maxWallMs']);
+
+        for (const name of ['body.motion.walk', 'body.hand.mine', 'body.hand.hold', 'act.block.mine', 'act.inv.collect', 'act.inv.distribute']) {
+          const props = (tools.get(name)!.inputSchema as any).properties.budget.properties;
+          expect(Object.keys(props).sort()).toEqual(['maxTicks', 'stallTicks']);
+        }
+        const equipSchema = tools.get('act.inv.equip')!.inputSchema as any;
+        expect(equipSchema.required ?? []).toEqual([]);
+        expect(tools.get('act.block.mine')!.description).not.toContain('collect its drop');
+      } finally {
+        await rt.stop();
+      }
+    } finally {
+      await runtime.stop();
+      port.frames.end();
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('fixes toolCapability multi-batch inventory guard, cross-recipe preferIngredients, TerrainPlanner clearance, farm pickup race, and fuel-only smelt_load', async () => {
+    // 1. toolCapability aborts with Unknown if inventory mutates mid-batch before later batch commits.
+    const inv: InvItemStack[] = [{ invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 }];
+    const { port, bus, store } = await makeLiveStore(inv, [
+      { pos: [1, 64, 0], spec: { id: 'minecraft:stone' }, solid: true },
+      ...Array.from({ length: 65 }, (_, i) => ({ pos: [10 + i, 64, 0] as Vec3, spec: { id: 'minecraft:stone' }, solid: true })),
+    ]);
+    let batch = 0;
+    port.toolEvalHandler = (req) => {
+      batch += 1;
+      if (batch === 1) {
+        return fact<ToolCapabilityFact>({
+          cursor: { epoch: 1, seq: 1 },
+          dimension: req.dimension,
+          serverTick: 100,
+          inventory: [...inv],
+          targets: req.targets.map((t) => ({ pos: t.pos, spec: t.expected, requiresCorrectToolForDrops: false, tools: [] })),
+          caveat: 'base_destroy_speed_only',
+        });
+      }
+      const nextInv = [{ invSlot: 0, item: 'minecraft:diamond_pickaxe', count: 1 }];
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: 2,
+        tick: 101,
+        slotDiffs: [{ invSlot: 0, before: { item: 'minecraft:iron_pickaxe', count: 1 }, after: { item: 'minecraft:diamond_pickaxe', count: 1 } }],
+      });
+      return fact<ToolCapabilityFact>({
+        cursor: { epoch: 1, seq: 2 },
+        dimension: req.dimension,
+        serverTick: 101,
+        inventory: nextInv,
+        targets: req.targets.map((t) => ({ pos: t.pos, spec: t.expected, requiresCorrectToolForDrops: false, tools: [] })),
+        caveat: 'base_destroy_speed_only',
+      });
+    };
+    const multiTargets: Vec3[] = Array.from({ length: 65 }, (_, i) => [10 + i, 64, 0]);
+    const capMulti = await store.toolCapability(multiTargets);
+    expect(isUnknown(capMulti)).toBe(true);
+
+    // 2. planRecipe breaks equal-cost ties across distinct recipes using preferIngredients.
+    const stickPlans: RecipesResponse = {
+      fuelTicks: {},
+      recipes: [
+        {
+          id: 'oak_sticks',
+          kind: 'crafting_shaped',
+          requiresTable: false,
+          ingredients: [{ items: ['minecraft:oak_planks'], count: 2 }],
+          result: { item: 'minecraft:stick', count: 4 },
+        },
+        {
+          id: 'birch_sticks',
+          kind: 'crafting_shaped',
+          requiresTable: false,
+          ingredients: [{ items: ['minecraft:birch_planks'], count: 2 }],
+          result: { item: 'minecraft:stick', count: 4 },
+        },
+      ],
+    };
+    const preferredRecipe = planRecipe(
+      stickPlans,
+      [{ item: 'minecraft:oak_planks', count: 4 }, { item: 'minecraft:birch_planks', count: 4 }],
+      'minecraft:stick',
+      4,
+      { preferIngredients: ['minecraft:birch_planks'] },
+    );
+    expect(preferredRecipe?.recipeId).toBe('birch_sticks');
+
+    // 3. TerrainPlanner blocks dy=+1 when from.y+2 is solid and dy=-1 when to.y+2 is solid.
+    const body = new FakeBodyPort();
+    body.motion.walk = async () => ({ accepted: false, code: 'no_path', detail: 'no_path' });
+    const clearSetup = async () => {
+      port.frames.push({
+        kind: 'inventory_changed',
+        seq: 3,
+        tick: 102,
+        slotDiffs: [
+          { invSlot: 0, before: { item: 'minecraft:iron_pickaxe', count: 1 }, after: { item: 'minecraft:wheat_seeds', count: 4 } },
+          { invSlot: 1, before: null, after: { item: 'minecraft:coal', count: 2 } },
+        ],
+      });
+      await sleep(20);
+    };
+    await clearSetup();
+    const { port: p2, bus: b2, store: s2 } = await makeLiveStore(
+      [{ invSlot: 0, item: 'minecraft:cobblestone', count: 4 }],
+      [
+        { pos: [0, 63, 0], spec: { id: 'minecraft:stone' }, solid: true },
+        { pos: [0, 64, 0], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [0, 65, 0], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [0, 66, 0], spec: { id: 'minecraft:stone' }, solid: true }, // blocks dy=+1 headroom!
+        { pos: [1, 64, 0], spec: { id: 'minecraft:stone' }, solid: true },
+        { pos: [1, 65, 0], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [1, 66, 0], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [1, 62, 0], spec: { id: 'minecraft:stone' }, solid: true },
+        { pos: [1, 63, 0], spec: { id: 'minecraft:air' }, solid: false }, // dy=-1 landing, but [1,65,0] isn't clear? test both below
+        { pos: [0, 63, 1], spec: { id: 'minecraft:stone' }, solid: true },
+        { pos: [0, 64, 1], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [0, 65, 1], spec: { id: 'minecraft:stone' }, solid: true }, // blocks dy=-1 head clearance when dropping from [0,64,0] to [0,63,1]!
+        { pos: [0, 62, 1], spec: { id: 'minecraft:stone' }, solid: true },
+      ],
+    );
+    const rt2 = new KernelRuntime({ store: s2, body, selfName: 'Agent' });
+    const std2 = new StdlibActions(rt2.l1, s2, rt2.lease, 'Agent', rt2.l1.defaults);
+    await rt2.start();
+    try {
+      const blockedStepUp = await std2.invoke('act.nav.goto', {
+        target: { kind: 'cell', pos: [1, 65, 0] },
+        range: 0,
+        allowMine: true,
+        allowBridge: false,
+      });
+      expect(blockedStepUp.reason).toBe('no_path');
+
+      const blockedDrop = await std2.invoke('act.nav.goto', {
+        target: { kind: 'cell', pos: [0, 63, 1] },
+        range: 0,
+        allowBridge: true,
+      });
+      expect(blockedDrop.reason).toBe('no_path');
+    } finally {
+      await rt2.stop();
+      p2.frames.end();
+      b2.stop();
+      s2.stop();
+    }
+
+    // 4. act.farm.plant survival passes when simultaneous ground seed pickup offsets -1 delta.
+    // 5. act.work.smelt_load fuel-only on empty furnace passes cleanly with watchRegistered: false.
+    const { port: p3, bus: b3, store: s3 } = await makeLiveStore(
+      [{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 5 }, { invSlot: 1, item: 'minecraft:coal', count: 4 }],
+      [
+        { pos: [1, 64, 0], spec: { id: 'minecraft:farmland' }, solid: true },
+        { pos: [1, 65, 0], spec: { id: 'minecraft:air' }, solid: false },
+        { pos: [2, 64, 0], spec: { id: 'minecraft:furnace' }, solid: true },
+      ],
+    );
+    let seq3 = 1;
+    p3.frames.push({
+      kind: 'entity_delta',
+      seq: ++seq3,
+      tick: 100,
+      dimension: 'minecraft:overworld',
+      spawned: [{ id: 99, type: 'minecraft:item', pos: [0.5, 64, 0.5], itemDrop: { item: 'minecraft:wheat_seeds', count: 1 } }],
+      updated: [],
+      removed: [],
+    });
+    await sleep(20);
+    const body3 = new FakeBodyPort();
+    body3.hand.select = async (slot) => {
+      const st = (s3.inventory?.value ?? []).find((s) => s.invSlot === slot);
+      p3.frames.push({
+        kind: 'self_tick',
+        tick: s3.serverTick + 1,
+        dimension: 'minecraft:overworld',
+        self: selfState({ mainHand: st ? { item: st.item, count: st.count } : null }),
+      });
+      return { accepted: true, code: 'ok' };
+    };
+    body3.hand.useBlock = async (pos) => {
+      if (pos[0] === 1) {
+        p3.frames.push({
+          kind: 'block_changed',
+          seq: ++seq3,
+          tick: 101,
+          dimension: 'minecraft:overworld',
+          pos: [1, 65, 0],
+          before: { id: 'minecraft:air' },
+          after: { id: 'minecraft:wheat' },
+          actor: 'Agent',
+        });
+        // Seed drop vanishes simultaneously -> net count remains 5 while entity 99 disappears.
+        p3.frames.push({
+          kind: 'entity_delta',
+          seq: ++seq3,
+          tick: 101,
+          dimension: 'minecraft:overworld',
+          spawned: [],
+          updated: [],
+          removed: [99],
+        });
+      } else {
+        p3.frames.push({
+          kind: 'window_changed',
+          seq: ++seq3,
+          tick: 102,
+          window: {
+            windowId: 8,
+            type: 'minecraft:furnace',
+            carried: null,
+            slots: [
+              { menuSlot: 0, section: 'input', stack: null },
+              { menuSlot: 1, section: 'fuel', stack: null },
+              { menuSlot: 2, section: 'output', stack: null },
+              { menuSlot: 3, section: 'hotbar', invIndex: 1, stack: { item: 'minecraft:coal', count: 4 } },
+            ],
+          },
+        });
+      }
+      return { accepted: true, code: 'ok' };
+    };
+    body3.window.click = async (menuSlot, mode) => {
+      const w = s3.window!.value!;
+      const slots = w.slots.map((s) => ({ ...s }));
+      let carried = w.carried;
+      const slot = slots.find((s) => s.menuSlot === menuSlot);
+      if (mode === 'left' && slot) {
+        if (!carried && slot.stack) { carried = { ...slot.stack }; slot.stack = null; }
+        else if (carried) { slot.stack = { ...carried }; carried = null; }
+      } else if (mode === 'right' && slot && carried) {
+        slot.stack = slot.stack ? { ...slot.stack, count: slot.stack.count + 1 } : { item: carried.item, count: 1 };
+        carried = carried.count > 1 ? { ...carried, count: carried.count - 1 } : null;
+      }
+      p3.frames.push({ kind: 'window_changed', seq: ++seq3, tick: 103, window: { ...w, carried, slots } });
+      return { accepted: true, code: 'ok' };
+    };
+    body3.window.close = async () => {
+      p3.frames.push({ kind: 'window_changed', seq: ++seq3, tick: 104, window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] } });
+      return { accepted: true, code: 'ok' };
+    };
+    const rt3 = new KernelRuntime({ store: s3, body: body3, selfName: 'Agent' });
+    const std3 = new StdlibActions(rt3.l1, s3, rt3.lease, 'Agent', rt3.l1.defaults);
+    await rt3.start();
+    try {
+      const planted = await std3.invoke('act.farm.plant', {
+        target: { kind: 'cell', pos: [1, 64, 0] },
+        seed: 'minecraft:wheat_seeds',
+      });
+      expect(planted.effectStatus, `${planted.reason}: ${planted.reasonDetail}`).toBe('pass');
+
+      const fuelOnly = await std3.invoke('act.work.smelt_load', {
+        target: { kind: 'cell', pos: [2, 64, 0] },
+        fuel: { item: 'minecraft:coal', count: 1 },
+      });
+      expect(fuelOnly.effectStatus).toBe('pass');
+      expect(fuelOnly.data).toMatchObject({ watchRegistered: false, loadedInput: 0 });
+    } finally {
+      await rt3.stop();
+      p3.frames.end();
+      b3.stop();
+      s3.stop();
       port.frames.end();
       bus.stop();
       store.stop();

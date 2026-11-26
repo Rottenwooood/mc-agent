@@ -39,7 +39,7 @@ export interface StdlibKernel {
   recipes(item: string, opts?: RecipeQuery & PlanRecipeOptions): Promise<ActionResult>;
   walk(target: Target, range?: number, opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget }): Promise<ActionResult>;
   aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult>;
-  mine(pos: Vec3, face?: Face): Promise<ActionResult>;
+  mine(pos: Vec3, face?: Face, budget?: ActionBudget): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   select(slot: number): Promise<ActionResult>;
@@ -79,8 +79,6 @@ export interface L2Context {
   diff?: StateDiffEngine;
   /** Session defaults inherited from ResidentConfig / KernelRuntime. */
   defaults?: L2Defaults;
-  /** Remaining action budget deadline in ticks/ms inside current scope. */
-  budget?: { startTick: number; maxTicks: number; stallTicks: number };
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;

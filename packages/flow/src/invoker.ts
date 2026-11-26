@@ -10,6 +10,7 @@ export interface FlowActionInvoker {
   readonly lease?: import('@mc-agent/kernel').BodyLease;
   has(name: string): boolean;
   invoke(name: string, args: Record<string, unknown>, opts?: { report?: 'detail' | 'compact'; signal?: AbortSignal }): Promise<FlowActionResult>;
+  withParentBudget?<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T>;
   withBudgetScope?<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T>;
 }
 
@@ -19,6 +20,10 @@ export class KernelActionInvoker implements FlowActionInvoker {
 
   constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
     this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName, kernel.defaults);
+  }
+
+  withParentBudget<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T> {
+    return this.kernel.withParentBudget(budget, fn);
   }
 
   withBudgetScope<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T> {
@@ -63,7 +68,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'body.hand.select': return k.select(Number(args.slot));
       case 'body.hand.mine': {
         if (!isVec3(args.pos)) return this.blocked('body.hand.mine', 'precondition_failed');
-        return k.mine(args.pos, args.face as never);
+        return k.mine(args.pos, args.face as never, args.budget as ActionBudget | undefined);
       }
       case 'body.hand.use_block': {
         if (!isVec3(args.pos)) return this.blocked('body.hand.use_block', 'precondition_failed');
@@ -71,7 +76,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       }
       case 'body.hand.use_entity': return k.useEntity(Number(args.entityId), args as never);
       case 'body.hand.attack': return k.attack(Number(args.entityId));
-      case 'body.hand.hold': return k.hold((args.hand as 'main' | 'off') ?? 'main', Number(args.ticks ?? 100), args.until as Expr | undefined);
+      case 'body.hand.hold': return k.hold((args.hand as 'main' | 'off') ?? 'main', Number(args.ticks ?? 100), args.until as Expr | undefined, args.budget as ActionBudget | undefined);
       case 'body.window.click': return k.click(Number(args.menuSlot), args.mode as never, args.hotbar as number | undefined);
       case 'body.window.button': return k.button(Number(args.buttonId));
       case 'body.window.rename': return k.rename(String(args.text));

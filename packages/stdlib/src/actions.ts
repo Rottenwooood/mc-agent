@@ -768,10 +768,30 @@ export async function trade(
   }
 }
 
+async function bringInvSlotToHotbar0(ctx: L2Context, invSlot: number): Promise<void> {
+  const win = windowState(ctx);
+  if (win && win.windowId > 0) {
+    const closed = await closeWindowCleanup(ctx, win.windowId);
+    if (!closed) throw new Error('failed to close container before moving player slot');
+  }
+  if (invSlot <= 35) {
+    await click(ctx, invSlot, 'swap_hotbar', 0);
+    return;
+  }
+  // Offhand (40) and armor (36..39) sit outside 0..35: swap into hotbar 0 via left clicks
+  // rather than swap_hotbar, and park any displaced hotbar-0 stack in an empty main slot.
+  await click(ctx, invSlot, 'left');
+  await click(ctx, 0, 'left');
+  if (windowState(ctx)?.carried !== null) {
+    const cleared = await clearCursor(ctx, undefined, new Set([0]), 0);
+    if (!cleared && invSlot === 40) await click(ctx, 40, 'left');
+  }
+}
+
 export async function equip(
   ctx: L2Context,
   args: {
-    item: string | TagSelector;
+    item?: string | TagSelector;
     dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet';
     invSlot?: number;
     bestFor?: Target;
@@ -780,6 +800,9 @@ export async function equip(
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.equip';
   const hud = ctx.hud();
+  if (args.item === undefined && args.bestFor === undefined) {
+    return fail(tool, hud, 'precondition_failed', 'item or bestFor is required');
+  }
   const inv = inventory(ctx);
   const dest = args.dest ?? 'hand';
   const preferOrder = (args.prefer ?? []).map(normalizeId);
@@ -792,16 +815,24 @@ export async function equip(
   if (args.invSlot !== undefined) {
     const exact = inv.find((s) => s.invSlot === args.invSlot && s.count > 0);
     if (!exact) return fail(tool, hud, 'precondition_failed', `no item at invSlot ${args.invSlot}`);
-    if (!matchItem(exact, args.item, ctx)) {
+    if (args.item !== undefined && !matchItem(exact, args.item, ctx)) {
       return fail(tool, hud, 'precondition_failed', `invSlot ${args.invSlot} (${exact.item}) does not match ${describeSelector(args.item)}`);
     }
     candidates = [exact];
+  } else if (args.item !== undefined) {
+    const selector = args.item;
+    candidates = inv
+      .filter((s) => s.count > 0 && matchItem(s, selector, ctx))
+      .sort((a, b) => a.invSlot - b.invSlot);
   } else {
     candidates = inv
-      .filter((s) => s.count > 0 && matchItem(s, args.item, ctx))
+      .filter((s) => s.count > 0 && (dest !== 'hand' || s.invSlot < 36 || s.invSlot === 40))
       .sort((a, b) => a.invSlot - b.invSlot);
   }
-  if (candidates.length === 0) return fail(tool, hud, 'precondition_failed', `no ${describeSelector(args.item)} in inventory`);
+  if (candidates.length === 0) {
+    const desc = args.item !== undefined ? describeSelector(args.item) : 'item';
+    return fail(tool, hud, 'precondition_failed', `no ${desc} in inventory`);
+  }
 
   let stack: InvItemStack;
   if (args.bestFor !== undefined) {
@@ -857,16 +888,26 @@ export async function equip(
       const r = await ctx.kernel.select(stack.invSlot);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
     } else {
-      await click(ctx, stack.invSlot, 'swap_hotbar', 0);
+      await bringInvSlotToHotbar0(ctx, stack.invSlot);
       const r = await ctx.kernel.select(0);
       if (!succeeded(r)) return fail(tool, hud, 'precondition_failed', r.reasonDetail ?? 'select failed');
     }
   } else if (dest === 'offhand') {
+    const win = windowState(ctx);
+    if (win && win.windowId > 0) {
+      const closed = await closeWindowCleanup(ctx, win.windowId);
+      if (!closed) return fail(tool, hud, 'effect_not_observed', 'failed to close container before offhand equip');
+    }
     await click(ctx, stack.invSlot, 'left');
     await ctx.kernel.click(45, 'left');
     // If an old offhand item remains on the cursor, put it back into the source slot.
     if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
   } else {
+    const win = windowState(ctx);
+    if (win && win.windowId > 0) {
+      const closed = await closeWindowCleanup(ctx, win.windowId);
+      if (!closed) return fail(tool, hud, 'effect_not_observed', 'failed to close container before armor equip');
+    }
     await click(ctx, stack.invSlot, 'left');
     await ctx.kernel.click(menuForInv(ctx, armorInvSlot), 'left');
     if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
@@ -960,7 +1001,7 @@ export async function placeBlock(
   const stack = inv.find((s) => sameItem(s, item) && s.count > 0);
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${item} in inventory`);
   if (stack.invSlot >= 9) {
-    await click(ctx, stack.invSlot, 'swap_hotbar', 0);
+    await bringInvSlotToHotbar0(ctx, stack.invSlot);
   }
   const selected = await ctx.kernel.select(stack.invSlot < 9 ? stack.invSlot : 0);
   if (!succeeded(selected)) return fail(tool, hud, 'precondition_failed', selected.reasonDetail ?? 'select block failed');
@@ -997,7 +1038,7 @@ export async function placeBlock(
 
 export async function mineBlock(
   ctx: L2Context,
-  args: { target: Target; autoApproach?: boolean; allowModifyApproach?: boolean; breakThrough?: boolean; equipBest?: boolean },
+  args: { target: Target; autoApproach?: boolean; allowModifyApproach?: boolean; breakThrough?: boolean; equipBest?: boolean; budget?: ActionBudget },
 ): Promise<RawExecutionResult> {
   const tool = 'act.block.mine';
   const hud = ctx.hud();
@@ -1013,7 +1054,7 @@ export async function mineBlock(
     if (isUnknown(capFact)) return fail(tool, hud, 'insufficient_evidence', capFact.reason);
     const cap = capFact.value.targets[0];
     if (!cap) return fail(tool, hud, 'insufficient_evidence', 'missing tool capability result');
-    const qualified = cap.tools.filter((t) => t.correctForDrops);
+    const qualified = cap.tools.filter((t) => t.correctForDrops && (t.invSlot === null || t.invSlot < 36 || t.invSlot > 39));
     if (qualified.length === 0) {
       return fail(tool, hud, 'precondition_failed', `no qualified tool for ${normalizeId(before.value.id)}`);
     }
@@ -1056,7 +1097,7 @@ export async function mineBlock(
       return fail(tool, hud, 'blocked_by_obstacle', `still occluded after clearing ${cleared} blocks`);
     }
   }
-  const mined = await ctx.kernel.mine(pos, ray.value.block?.face);
+  const mined = await ctx.kernel.mine(pos, ray.value.block?.face, args.budget);
   if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'mine rejected');
   const after = await waitBlock(ctx, pos, (spec) => AIR.has(normalizeId(spec.id)), 1500);
   if (!after) {
@@ -1206,14 +1247,26 @@ export async function goto(
     }
     // Terrain modification steps remain bounded to dy in [-1, 1]; pure walk obeys maxDrop.
     if ((needsMine || needsBridge) && dy < -1) return { ok: false };
-    if (dy < -1) {
-      for (let dropY = from[1]; dropY >= q[1] + 2; dropY -= 1) {
+    if (dy === 1) {
+      const stepHead = cellStatus([from[0], from[1] + 2, from[2]]);
+      if (stepHead.status === 'unknown') {
+        sawUnknownFrontier = true;
+        return { ok: false };
+      }
+      if (stepHead.status !== 'open' && stepHead.status !== 'water') {
+        noteBlocker([from[0], from[1] + 2, from[2]], stepHead.spec);
+        return { ok: false };
+      }
+    }
+    if (dy < 0) {
+      for (let dropY = from[1] + 1; dropY >= q[1] + 2; dropY -= 1) {
         const col = cellStatus([q[0], dropY, q[2]]);
         if (col.status === 'unknown') {
           sawUnknownFrontier = true;
           return { ok: false };
         }
         if (col.status === 'solid' || col.status === 'hazard' || col.status === 'fluid_blocked') {
+          noteBlocker([q[0], dropY, q[2]], col.spec);
           return { ok: false };
         }
       }
@@ -1605,13 +1658,13 @@ export async function smeltLoad(
   };
 
   const sessionWatch = ctx.defaults?.smeltWatch;
-  if (args.watch === false || (args.watch === undefined && sessionWatch === false)) {
+  const recipeItem = observedInput?.item ?? args.input?.item;
+  if (args.watch === false || (args.watch === undefined && sessionWatch === false) || (!args.watch && !recipeItem)) {
     return ok(tool, hud, { ...loadedSummary, watchRegistered: false });
   }
 
   const watchId = args.watch?.id ?? `smelt:${pos.join(',')}:${Date.now()}`;
   const policy = args.watch?.policy ?? (sessionWatch ? sessionWatch.policy : 'notify');
-  const recipeItem = observedInput?.item ?? args.input?.item;
   let cookingTicks: number | undefined;
   if (recipeItem) {
     const rec = await ctx.kernel.recipes(recipeItem, { includeSmelting: true, byIngredient: true });
@@ -2075,7 +2128,20 @@ export async function farmPlant(
         const netSeedDelta = Object.entries(delta.inventory.netCounts)
           .filter(([k]) => normalizeId(k) === normalizedSeed)
           .reduce((sum, [, v]) => sum + v, 0);
-        if (netSeedDelta <= -1) {
+        const seedSlotDecreased = delta.inventory.slotDiffs.some((d) => {
+          const prevItem = d.before?.item;
+          if (!prevItem || normalizeId(prevItem) !== normalizedSeed) return false;
+          const nextCount = d.after && normalizeId(d.after.item) === normalizedSeed ? d.after.count : 0;
+          return nextCount < d.before!.count;
+        });
+        let pickedUpSeedDrop = false;
+        for (const [entityId, drop] of checkpoint.dropsNear?.entries?.() ?? []) {
+          if (normalizeId(drop.item) === normalizedSeed && !ctx.store.entities.has(entityId)) {
+            pickedUpSeedDrop = true;
+            break;
+          }
+        }
+        if (netSeedDelta <= -1 || seedSlotDecreased || (netSeedDelta >= 0 && pickedUpSeedDrop)) {
           return ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'survival' }, delta);
         }
       } else {

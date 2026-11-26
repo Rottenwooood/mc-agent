@@ -738,6 +738,9 @@ export class WorldStore implements ShellSource {
         return unknown('inventory changed during tool_eval');
       }
       const nowInvSig = stableInventoryKey(nowInv);
+      if (nowInvSig !== invSig) {
+        return unknown('inventory changed during tool_eval');
+      }
       for (const evaluated of res.value.targets) {
         const nowBlock = this.blockAt(evaluated.pos);
         if (isUnknown(nowBlock)) return unknown('target became unknown during tool_eval');
