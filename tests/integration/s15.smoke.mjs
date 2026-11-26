@@ -313,7 +313,10 @@ const archive = {
     },
     {
       name: 'lib.agent.restart_b', description: 'B', activeVersion: 1, history: [],
-      versions: [{ version: 1, status: 'active', program: { name: 'lib.agent.restart_b', steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] }, stats }],
+      versions: [
+        { version: 1, status: 'active', program: { name: 'lib.agent.restart_b', steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] }, stats },
+        { version: 2, status: 'draft', program: { name: 'lib.agent.restart_b', params: { newArg: { kind: 'string', required: true } }, steps: [{ op: 'call', action: 'obs.inventory', args: { detail: 'summary' } }] }, stats },
+      ],
     },
   ],
 };
@@ -324,6 +327,9 @@ const restarted = new ResidentRuntime(worldPort, bodyPort, {
 if (!restarted.registry.has('lib.agent.restart_a') || !restarted.registry.has('lib.agent.restart_b')) {
   throw new Error('A->B archive restart did not publish both active definitions');
 }
+const rejectedPromote = await restarted.call('flow.promote', { name: 'lib.agent.restart_b', version: 2 });
+if (rejectedPromote.effectStatus === 'pass') throw new Error('B v2 with an unpassed required argument was promoted');
+if (restarted.library.active('lib.agent.restart_b')?.version !== 1) throw new Error('failed promote changed the active B version');
 await restarted.stop();
 
 const draftInner = { name: 'lib.agent.draft_inner', steps: [{ op: 'let', name: 'x', value: 1 }] };

@@ -298,13 +298,21 @@ export class ActionLibrary {
     return decision;
   }
 
+  /** The version rollback would restore, using the same rule as rollback itself. */
+  rollbackTarget(name: string): ActionVersion | undefined {
+    const rec = this.actions.get(name);
+    if (!rec) return undefined;
+    const current = rec.activeVersion;
+    return [...rec.versions]
+      .filter((v) => v.status === 'superseded' && (current === null || v.version < current))
+      .sort((a, b) => b.version - a.version)[0];
+  }
+
   rollback(name: string, reason: string): boolean {
     const rec = this.actions.get(name);
     if (!rec) return false;
     const current = rec.activeVersion;
-    const prev = [...rec.versions]
-      .filter((v) => v.status === 'superseded' && (current === null || v.version < current))
-      .sort((a, b) => b.version - a.version)[0];
+    const prev = this.rollbackTarget(name);
     if (current !== null) {
       const cv = rec.versions.find((v) => v.version === current);
       if (cv) cv.status = 'broken';

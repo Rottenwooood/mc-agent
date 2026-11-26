@@ -79,6 +79,25 @@ describe('Flow Expr normalization', () => {
     expect(() => rejectedDraft.replaceFlows([a])).toThrow(/unknown action lib.agent.b/);
   });
 
+  it('rejects a call that omits a required subflow argument', () => {
+    const actions: FlowActionInvoker = {
+      names: ['body.motion.walk'],
+      has: () => true,
+      invoke: async (name) => ({ tool: name, effectStatus: 'pass', controlStatus: 'completed', hud: {} as never }),
+    };
+    const b1: FlowProgram = { name: 'lib.agent.b', steps: [{ op: 'let', name: 'x', value: 1 }] };
+    const b2: FlowProgram = {
+      name: 'lib.agent.b',
+      params: { newArg: { kind: 'string', required: true } },
+      steps: [{ op: 'let', name: 'x', value: { var: 'newArg' } }],
+    };
+    const a: FlowProgram = { name: 'lib.agent.a', steps: [{ op: 'call', action: 'lib.agent.b' }] };
+    const flow = new FlowEvaluator({ store: {} as never, actions, hud: {} as never });
+    expect(() => flow.replaceFlows([a, b1])).not.toThrow();
+    expect(() => flow.replaceFlows([a, b2])).toThrow(/missing required argument newArg/);
+    expect(flow.get('lib.agent.b')).toEqual(b1);
+  });
+
   it('normalizes the real seed and get_wood assets before validation', () => {
     const seed = JSON.parse(readFileSync('scenarios/actions.seed.json', 'utf8')) as {
       actions: Array<{ name: string; versions: Array<{ program: FlowProgram }> }>;

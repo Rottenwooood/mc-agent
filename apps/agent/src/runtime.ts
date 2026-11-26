@@ -377,12 +377,8 @@ export class ResidentRuntime {
           }
           case 'flow.rollback': {
             if (typeof args.name !== 'string') return this.bad(name, 'name required');
-            const rec = this.library.get(args.name);
-            if (!rec) return this.bad(name, `unknown flow ${args.name}`);
-            const current = rec.activeVersion;
-            const previous = [...rec.versions]
-              .filter((v) => v.status === 'superseded' && (current === null || v.version < current))
-              .sort((a, b) => b.version - a.version)[0];
+            if (!this.library.get(args.name)) return this.bad(name, `unknown flow ${args.name}`);
+            const previous = this.library.rollbackTarget(args.name);
             const invalid = this.validateCandidate(this.candidateActive(args.name, previous?.program));
             if (invalid) return this.bad(name, invalid);
             if (!this.library.rollback(args.name, typeof args.reason === 'string' ? args.reason : 'rollback requested')) return this.bad(name, `unknown flow ${args.name}`);

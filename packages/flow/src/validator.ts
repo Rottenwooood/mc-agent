@@ -110,6 +110,12 @@ export class StaticValidator {
         for (const [k, v] of Object.entries(stmt.args ?? {})) this.expr(v, scope, `${path}.args.${k}`, issues);
         if (stmt.save) scope.add(stmt.save);
         if (target) {
+          const supplied = stmt.args ?? {};
+          for (const [param, schema] of Object.entries(target.params ?? {})) {
+            if (schema.required && !(param in supplied)) {
+              issues.push({ path, message: `missing required argument ${param} for ${stmt.action}` });
+            }
+          }
           if (stack.has(stmt.action)) {
             issues.push({ path, message: `cyclic flow call ${stmt.action}` });
           } else if (depth + 1 > MAX_DEPTH) {
