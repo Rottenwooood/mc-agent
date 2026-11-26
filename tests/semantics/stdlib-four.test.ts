@@ -2074,3 +2074,47 @@ describe('S15 batch4 built-in flows', () => {
     expect(result.effectStatus).toBe('pass');
     expect(store.window.value.slots.find((s) => s.section === 'input')?.stack?.count).toBe(4);
   });
+
+  it('accepts an already-lit furnace when the requested fuel was already consumed', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:raw_iron', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:furnace', props: { lit: 'true' } });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      furnace: { litTime: 40, litDuration: 200, cookProgress: 0, cookTotal: 200 },
+      slots: [
+        { menuSlot: 0, section: 'input', stack: null },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      input: { item: 'minecraft:raw_iron', count: 1 },
+      fuel: { item: 'minecraft:coal', count: 1 },
+    });
+    expect(result.effectStatus).toBe('pass');
+  });
+
+  it('passes watch.await until as an unevaluated expression', async () => {
+    const store = new FakeStore([]);
+    let seen: unknown;
+    const invoker: FlowActionInvoker = {
+      names: ['watch.await'],
+      has: (name) => name === 'watch.await',
+      invoke: async (name, args) => {
+        seen = args.until;
+        return actionOk(name);
+      },
+    };
+    const flow = new FlowEvaluator({ store: store as unknown as WorldStore, actions: invoker, hud });
+    const result = await flow.run({
+      steps: [{ op: 'call', action: 'watch.await', args: {
+        until: { op: '>=', args: [{ query: { kind: 'self', field: 'attack_cooldown' } }, 0.92] },
+        maxTicks: 5,
+      } }],
+    });
+    expect(result.controlStatus).toBe('completed');
+    expect(seen).toMatchObject({ op: '>=', args: expect.any(Array) });
+  });

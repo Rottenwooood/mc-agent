@@ -255,28 +255,68 @@ export class L1Kernel {
 
   // ---- window ----
 
-  async click(menuSlot: number, mode: Parameters<BodyPort['window']['click']>[1], hotbar?: number): Promise<ActionResult> {
-    return this.bodyAction('body.window.click', 3, 'window.click', false, 'window', async () =>
-      this.deps.body.window.click(menuSlot, mode, hotbar),
+  async click(menuSlot: number, mode: Parameters<BodyPort['window']['click']>[1], hotbar?: number, expectedWindowId?: number): Promise<ActionResult> {
+    const mismatch = this.windowMismatch('body.window.click', expectedWindowId);
+    if (mismatch) return mismatch;
+    return this.bodyAction('body.window.click', 3, 'window.click', false, 'window', async (signal) => {
+      if (signal.aborted) return { accepted: false, code: 'cancelled' };
+      const current = this.deps.store.window?.value;
+      if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
+        return { accepted: false, code: 'invalid_window', detail: 'window changed before click' };
+      }
+      return this.deps.body.window.click(menuSlot, mode, hotbar);
+    },
     undefined, undefined, 'window');
   }
 
-  async button(buttonId: number): Promise<ActionResult> {
-    return this.bodyAction('body.window.button', 3, 'window.button', false, 'window', async () =>
-      this.deps.body.window.button(buttonId),
+  async button(buttonId: number, expectedWindowId?: number): Promise<ActionResult> {
+    const mismatch = this.windowMismatch('body.window.button', expectedWindowId);
+    if (mismatch) return mismatch;
+    return this.bodyAction('body.window.button', 3, 'window.button', false, 'window', async (signal) => {
+      if (signal.aborted) return { accepted: false, code: 'cancelled' };
+      const current = this.deps.store.window?.value;
+      if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
+        return { accepted: false, code: 'invalid_window', detail: 'window changed before button' };
+      }
+      return this.deps.body.window.button(buttonId);
+    },
     undefined, undefined, 'window');
   }
 
-  async rename(text: string): Promise<ActionResult> {
-    return this.bodyAction('body.window.rename', 3, 'window.rename', false, 'window', async () =>
-      this.deps.body.window.rename(text),
+  async rename(text: string, expectedWindowId?: number): Promise<ActionResult> {
+    const mismatch = this.windowMismatch('body.window.rename', expectedWindowId);
+    if (mismatch) return mismatch;
+    return this.bodyAction('body.window.rename', 3, 'window.rename', false, 'window', async (signal) => {
+      if (signal.aborted) return { accepted: false, code: 'cancelled' };
+      const current = this.deps.store.window?.value;
+      if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
+        return { accepted: false, code: 'invalid_window', detail: 'window changed before rename' };
+      }
+      return this.deps.body.window.rename(text);
+    },
     undefined, undefined, 'window');
   }
 
-  async trade(index: number): Promise<ActionResult> {
-    return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async () =>
-      this.deps.body.window.trade(index),
+  async trade(index: number, expectedWindowId?: number): Promise<ActionResult> {
+    const mismatch = this.windowMismatch('body.window.trade', expectedWindowId);
+    if (mismatch) return mismatch;
+    return this.bodyAction('body.window.trade', 3, 'window.trade', false, 'window', async (signal) => {
+      if (signal.aborted) return { accepted: false, code: 'cancelled' };
+      const current = this.deps.store.window?.value;
+      if (expectedWindowId !== undefined && current?.windowId !== expectedWindowId) {
+        return { accepted: false, code: 'invalid_window', detail: 'window changed before trade' };
+      }
+      return this.deps.body.window.trade(index);
+    },
     undefined, undefined, 'window');
+  }
+
+  private windowMismatch(tool: string, expectedWindowId?: number): ActionResult | null {
+    if (expectedWindowId === undefined) return null;
+    const win = this.deps.store.window?.value;
+    if (!win) return this.fail(tool, 'insufficient_evidence', 'window not observed');
+    if (win.windowId !== expectedWindowId) return this.fail(tool, 'precondition_failed', 'window changed before dispatch');
+    return null;
   }
 
   /** Return only the currently held cursor stack to its bounded player-inventory slot. */

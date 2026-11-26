@@ -291,7 +291,14 @@ export class FlowEvaluator {
         return this.execSteps(stmt.steps, vars, tool);
       case 'call': {
         const args: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(stmt.args ?? {})) args[k] = evalExpr(v, { store: this.opts.store, vars });
+        for (const [k, v] of Object.entries(stmt.args ?? {})) {
+      // watch.await's `until` is a watch expression, not a one-shot argument. Evaluating
+      // it here would freeze the pre-wait cooldown/condition and make the waiter return
+      // immediately or time out on a stale value.
+      args[k] = stmt.action === 'watch.await' && k === 'until'
+        ? v
+        : evalExpr(v, { store: this.opts.store, vars });
+    }
         let result: FlowActionResult;
         if (this.flows.has(stmt.action)) {
           const sub = this.flows.get(stmt.action)!;

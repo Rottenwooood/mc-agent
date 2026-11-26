@@ -30,12 +30,12 @@ export interface StdlibKernel {
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   select(slot: number): Promise<ActionResult>;
-  click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number): Promise<ActionResult>;
+  click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number, expectedWindowId?: number): Promise<ActionResult>;
   /** Bounded L1 cursor return used only by cleanup scopes. */
   returnCursor?(menuSlot?: number, expectedWindowId?: number): Promise<ActionResult>;
-  button(buttonId: number): Promise<ActionResult>;
-  rename(text: string): Promise<ActionResult>;
-  trade(index: number): Promise<ActionResult>;
+  button(buttonId: number, expectedWindowId?: number): Promise<ActionResult>;
+  rename(text: string, expectedWindowId?: number): Promise<ActionResult>;
+  trade(index: number, expectedWindowId?: number): Promise<ActionResult>;
   close(onCursorFull?: 'abort' | 'drop', expectedWindowId?: number): Promise<ActionResult>;
   stop(): Promise<ActionResult>;
   addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;
