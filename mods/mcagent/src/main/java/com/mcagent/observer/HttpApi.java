@@ -511,7 +511,8 @@ public final class HttpApi {
         }
 
         if (targetBlock != null) {
-            boolean withinReach = aimDistance <= maxDistance + 1.0E-6;
+            // Reach is proven by the actual hit point, not by the auxiliary aim vector.
+            boolean withinReach = from.distanceTo(end) <= maxDistance + 1.0E-6;
             boolean hitTarget = blockHit.getType() != HitResult.Type.MISS
                     && blockHit.getBlockPos().equals(targetBlock);
             boolean faceMatches = face == null || blockHit.getDirection() == face;
@@ -714,10 +715,23 @@ public final class HttpApi {
         }
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
         String requested = q.get("player");
-        ServerPlayer player = requested != null
-                ? s.getPlayerList().getPlayerByName(requested)
-                : (s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0));
-        if (player == null) {
+        String playerName;
+        try {
+            // getPlayerList is server-thread state; read it through the existing entry point,
+            // then keep registration, headers and queue order unchanged.
+            playerName = onServer(() -> {
+                MinecraftServer current = ObserverMod.server;
+                if (current == null) return null;
+                ServerPlayer player = requested != null
+                        ? current.getPlayerList().getPlayerByName(requested)
+                        : (current.getPlayerList().getPlayers().isEmpty() ? null : current.getPlayerList().getPlayers().get(0));
+                return player == null ? null : player.getName().getString();
+            });
+        } catch (Exception e) {
+            send(ex, 503, error("stream player lookup failed"));
+            return;
+        }
+        if (playerName == null) {
             send(ex, 503, error("no player for stream"));
             return;
         }
@@ -727,7 +741,7 @@ public final class HttpApi {
         // Register (and queue the authoritative boundary) BEFORE the headers reach the client:
         // otherwise a snapshot taken on the boundary could race a private frame published in
         // the window between headers and registration and lose it forever.
-        StreamHub.Client client = h.register(player.getName().getString(), () -> replayPlan(epoch, since));
+        StreamHub.Client client = h.register(playerName, () -> replayPlan(epoch, since));
         try {
             if (client.isDead()) {
                 return;
