@@ -13,12 +13,11 @@
   "dependencies": {
     "@mc-agent/adapters-mineflayer": "workspace:*",
     "@mc-agent/adapters-client-mod": "workspace:*",
-    "@mc-agent/adapters-telemetry": "workspace:*",
-    "@mc-agent/contracts": "workspace:*",
-    "@mc-agent/execution": "workspace:*",
-    "@mc-agent/foundation": "workspace:*",
+    "@mc-agent/adapters-observer": "workspace:*",
+    "@mc-agent/flow": "workspace:*",
     "@mc-agent/interfaces-mcp": "workspace:*",
-    "@mc-agent/knowledge": "workspace:*",
+    "@mc-agent/kernel": "workspace:*",
+    "@mc-agent/schema": "workspace:*",
     "@mc-agent/world": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.1"
   }

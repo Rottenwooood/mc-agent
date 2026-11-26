@@ -1,20 +1,15 @@
-// Tool surface types. The model-facing surface IS the atomic action library (all domains);
-// every tool returns an ActionResult.
-
-import type { ActionResult } from '@mc-agent/contracts';
-import type { ActionContext } from '@mc-agent/execution';
-
-export type ToolContext = ActionContext;
+// MCP tool surface primitives (spec §9.1–9.2). The resident owns ToolContext; this
+// package stays dependency-free so the wire bridge and the v2 runtime can share it.
 
 export interface ToolDef {
   name: string;
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler(ctx: ToolContext, args: Record<string, unknown>): Promise<ActionResult>;
+  handler(args: Record<string, unknown>): Promise<unknown>;
 }
 
-/** Simple in-memory registry supporting runtime add/remove (used by the resident). */
+/** In-memory registry supporting runtime add/remove and tools/list_changed. */
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDef>();
 
@@ -37,4 +32,13 @@ export class ToolRegistry {
   list(): ToolDef[] {
     return [...this.tools.values()];
   }
+}
+
+/** Internal names use dots; MCP names use the single reversible dot ↔ double underscore map. */
+export function toMcpName(name: string): string {
+  return name.replaceAll('.', '__');
+}
+
+export function fromMcpName(name: string): string {
+  return name.replaceAll('__', '.');
 }

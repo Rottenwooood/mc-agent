@@ -7,13 +7,14 @@
   },
   "include": ["src"],
   "references": [
-    { "path": "../../packages/contracts" },
+    { "path": "../../packages/schema" },
     { "path": "../../packages/foundation" },
     { "path": "../../packages/world" },
-    { "path": "../../packages/execution" },
+    { "path": "../../packages/kernel" },
+    { "path": "../../packages/stdlib" },
+    { "path": "../../packages/flow" },
     { "path": "../../packages/interfaces/mcp" },
-    { "path": "../../packages/knowledge" },
-    { "path": "../../packages/adapters/telemetry" },
+    { "path": "../../packages/adapters/observer" },
     { "path": "../../packages/adapters/mineflayer" },
     { "path": "../../packages/adapters/client-mod" }
   ]

@@ -71,6 +71,14 @@ export class FlowEvaluator {
     return [...this.flows.keys()];
   }
 
+  get(name: string): FlowProgram | undefined {
+    return this.flows.get(name);
+  }
+
+  remove(name: string): boolean {
+    return this.flows.delete(name);
+  }
+
   async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;

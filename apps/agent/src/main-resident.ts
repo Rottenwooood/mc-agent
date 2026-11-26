@@ -1,16 +1,12 @@
-// Entry point for the resident process.
+// Entry point for the v2 resident process.
 
 import { startResident } from './resident.js';
 
 const resident = await startResident();
-console.error(`[resident] listening at ${resident.sockPath} (user ${resident.ctx.username}; body connecting…)`);
+console.error(`[resident] listening at ${resident.sockPath} (body connecting…)`);
 
 const stop = async () => {
-  try {
-    await resident.close();
-  } catch {
-    /* ignore */
-  }
+  try { await resident.close(); } catch { /* ignore */ }
   process.exit(0);
 };
 process.on('SIGINT', stop);

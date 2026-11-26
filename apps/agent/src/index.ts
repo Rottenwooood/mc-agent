@@ -1,5 +1,5 @@
-// @mc-agent/app — assembly + resident process + MCP bridge.
+// @mc-agent/app — v2 ResidentRuntime, resident process and MCP bridge.
 
-export * from './context.js';
+export * from './runtime.js';
 export * from './resident.js';
 export * from './protocol.js';

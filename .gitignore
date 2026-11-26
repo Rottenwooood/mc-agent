@@ -28,7 +28,7 @@ docs/research/
 constraints/
 stages/
 # Legacy CommonJS prototype (superseded by apps/agent + packages/*)
-agent/
+/agent/
 # Single-file exporter used for private review bundles
 tools/export-codebase.mjs
 # Local dumps
