@@ -379,11 +379,19 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
       }
       expect((await runtime.call('flow__lib', { op: 'promote', args: { name: child.name } }) as ActionResult).effectStatus).toBe('pass');
 
-      // Draft parent cannot be executed via named flow__run.
+      // Draft parent cannot be executed via named flow__run; error includes active flow names for cold-start discovery.
       await runtime.call('flow__lib', { op: 'define', args: { program: parent } });
       const draftBlocked = await runtime.call('flow__run', { name: parent.name }) as ActionResult;
       expect(draftBlocked.controlStatus).toBe('blocked');
       expect(draftBlocked.reason).toBe('precondition_failed');
+      expect((draftBlocked.data as { activeFlows?: string[] })?.activeFlows).toContain(child.name);
+      expect(draftBlocked.reasonDetail).toContain(child.name);
+
+      // Cold-start obs__look surfaces active lib.agent.* names once promoted.
+      const lookBriefAfter = await runtime.call('obs__look', { detail: 'brief' }) as { data?: { activeAgentFlows?: string[] } };
+      expect(lookBriefAfter.data?.activeAgentFlows).toEqual([child.name]);
+      const lookStdAfter = await runtime.call('obs__look', { detail: 'standard' }) as { data?: { text?: string } };
+      expect(lookStdAfter.data?.text).toContain(`active lib.agent.*: ${child.name}`);
 
       const childBefore = runtime.library.active(child.name)!.stats.uses;
       const parentDraftBefore = runtime.library.version(parent.name, 1)!.stats.uses;

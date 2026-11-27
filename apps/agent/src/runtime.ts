@@ -273,6 +273,20 @@ export class ResidentRuntime {
       return { tool: opName, effectStatus: 'pass', controlStatus: 'completed', data: state, hud: this.hud() };
     }
     if (opName.startsWith('act.')) return this.invoker.invoke(opName, args, { report });
+    if (opName === 'obs.look') {
+      const res = await this.invoker.invoke(opName, args) as { effectStatus?: string; data?: Record<string, unknown> };
+      const agentFlows = this.activeAgentFlowNames();
+      if (agentFlows.length > 0 && res?.effectStatus === 'pass' && res.data && typeof res.data === 'object') {
+        const line = `active lib.agent.*: ${agentFlows.join(', ')}`;
+        const prevText = typeof res.data.text === 'string' ? res.data.text : undefined;
+        res.data = {
+          ...res.data,
+          activeAgentFlows: agentFlows,
+          ...(prevText !== undefined ? { text: prevText ? `${prevText}\n${line}` : line } : {}),
+        };
+      }
+      return res;
+    }
     if (opName.startsWith('obs.') || opName.startsWith('body.') || opName.startsWith('watch.')) {
       return this.invoker.invoke(opName, args);
     }
@@ -284,7 +298,14 @@ export class ResidentRuntime {
       }
       const name = String(args.name);
       const active = this.library.active(name);
-      if (!active) return this.bad('flow.run', `flow ${name} has no active version`);
+      if (!active) {
+        const activeFlows = this.library.activePrograms().map((v) => v.program.name!).sort();
+        return this.bad(
+          'flow.run',
+          `flow ${name} has no active version; active: [${activeFlows.join(', ')}]`,
+          { activeFlows },
+        );
+      }
       return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget);
     }
     if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report);
@@ -444,6 +465,13 @@ export class ResidentRuntime {
       .map((v) => v.program);
     if (replacement) programs.push(replacement);
     return programs;
+  }
+
+  private activeAgentFlowNames(): string[] {
+    return this.library.activePrograms()
+      .map((v) => v.program.name!)
+      .filter((n) => n.startsWith('lib.agent.'))
+      .sort();
   }
 
   private validator(): StaticValidator {
