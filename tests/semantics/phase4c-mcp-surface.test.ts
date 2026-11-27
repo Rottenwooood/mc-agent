@@ -122,6 +122,7 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
       const workTool = tools.find((t) => t.name === 'act__work')!;
       expect(workTool.description).toContain('smelt_load (input/fuel/mode/watch)');
       expect(workTool.description).toContain('{"op":"trade","args":{"target":{"kind":"entity","id":42},"index":0}}');
+      expect(tools.find((t) => t.name === 'flow__run')!.description).toContain('lib.std.*');
 
       const legacyCalls = [
         'obs.look',
@@ -288,11 +289,36 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
       expect(missingEntityTrade.reason).toBe('insufficient_evidence');
       expect(bodyPort.calls).toEqual([]);
 
+      // anyOf smart diagnostics: preserve exact variant field errors instead of errs[0].
+      const badCellPos = await runtime.call('act__block', { op: 'mine', args: { target: { kind: 'cell', pos: [1, 2] } } }) as ActionResult;
+      expect(badCellPos.controlStatus).toBe('blocked');
+      expect(badCellPos.reasonDetail).toContain('pos must have at least 3');
+      expect(badCellPos.reasonDetail).not.toContain('must be one of "self"');
+
+      const badBlockSpec = await runtime.call('act__block', { op: 'place', args: { target: { kind: 'cell', pos: [1, 64, 0] }, block: { id: '' } } }) as ActionResult;
+      expect(badBlockSpec.controlStatus).toBe('blocked');
+      expect(badBlockSpec.reasonDetail).toContain('args.block.id must be non-empty');
+
+      const nonEntityTrade = await runtime.call('act__work', { op: 'trade', args: { target: { kind: 'cell', pos: [0, 64, 0] }, index: 0 } }) as ActionResult;
+      expect(nonEntityTrade.controlStatus).toBe('blocked');
+      expect(nonEntityTrade.reason).toBe('precondition_failed');
+      expect(bodyPort.calls).toEqual([]);
+
       // Shared single-source validation inside KernelActionInvoker and StaticValidator.
+      let lookInvoked = 0;
+      const origLook = runtime.kernel.l1.look.bind(runtime.kernel.l1);
+      runtime.kernel.l1.look = (...a: Parameters<typeof origLook>) => {
+        lookInvoked += 1;
+        return origLook(...a);
+      };
       const invokerRes = await runtime.invoker.invoke('body.hand.select', { slot: 99 });
       expect(invokerRes.controlStatus).toBe('blocked');
       expect(invokerRes.reason).toBe('precondition_failed');
       expect((invokerRes.data as { op?: string })?.op).toBe('body.hand.select');
+      const l2InvalidRes = await runtime.invoker.invoke('act.block.mine', {});
+      expect(l2InvalidRes.controlStatus).toBe('blocked');
+      expect(l2InvalidRes.reason).toBe('precondition_failed');
+      expect(lookInvoked).toBe(0);
       expect(bodyPort.calls).toEqual([]);
 
       const validator = new StaticValidator(new Set(runtime.invoker.names));
@@ -304,6 +330,27 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
         name: 'lib.agent.bad_report',
         steps: [{ op: 'call', action: 'act.block.mine', args: { target: { kind: 'cell', pos: [0, 64, 0] }, report: 'compact' } }],
       })).toThrow();
+      expect(() => validator.validate({
+        name: 'lib.agent.bad_cell_literal',
+        steps: [{ op: 'call', action: 'act.block.mine', args: { target: { kind: 'cell', pos: [1, 2] } } }],
+      })).toThrow(/pos must have at least 3/);
+      expect(() => validator.validate({
+        name: 'lib.agent.bad_controls_literal',
+        steps: [{ op: 'call', action: 'body.motion.steer', args: { controls: { fly: true } } }],
+      })).toThrow(/fly/);
+      expect(() => validator.validate({
+        name: 'lib.agent.bad_equip_empty',
+        steps: [{ op: 'call', action: 'act.inv.equip' }],
+      })).toThrow(/at least one of item, bestFor, or invSlot/);
+      expect(() => validator.validate({
+        name: 'lib.agent.bad_trade_refine',
+        steps: [{ op: 'call', action: 'act.work.trade', args: { index: 0 } }],
+      })).toThrow(/exactly one of target or entityId/);
+      expect(() => validator.validate({
+        name: 'lib.agent.dynamic_pos',
+        params: { y: { kind: 'number', required: true } },
+        steps: [{ op: 'call', action: 'act.block.mine', args: { target: { kind: 'cell', pos: [1, { var: 'y' }, 3] } } }],
+      })).not.toThrow();
 
       // Validate validateMcpCall rejects bad direct calls uniformly.
       expect(validateMcpCall('act__work', { op: 'smelt_load', args: { target: { kind: 'cell', pos: [0, 64, 0] }, mode: 'invalid' } }).ok).toBe(false);
@@ -373,13 +420,20 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
     const { runtime, skillsPath, closeStream } = makeRuntime('skill');
     await runtime.start();
     try {
-      const list = await runtime.call('skill', { op: 'list' }) as { effectStatus: string; data: { skills: Array<{ name: string }> } };
+      const list = await runtime.call('skill', { op: 'list' }) as {
+        effectStatus: string;
+        data: { skills: Array<{ name: string; description: string; tags: string[]; builtin: boolean; text?: string }> };
+      };
       expect(list.effectStatus).toBe('pass');
-      expect(list.data.skills.some((s) => s.name === 'flow-ir-spec')).toBe(true);
+      const specSummary = list.data.skills.find((s) => s.name === 'flow-ir-spec');
+      expect(specSummary).toMatchObject({ name: 'flow-ir-spec', builtin: true });
+      expect(specSummary?.text).toBeUndefined();
 
       const read = await runtime.call('skill', { op: 'read', args: { name: 'flow-ir-spec' } }) as { effectStatus: string; data: { text: string } };
       expect(read.effectStatus).toBe('pass');
       expect(read.data.text).toContain('FlowProgram');
+      expect(read.data.text).toContain('"name": "lib.agent.example"');
+      expect(read.data.text).toContain('"afterTicks": <number>');
       expect(read.data.text).toContain('Session Survival Rule');
       expect(read.data.text).toContain(formatAllOpSignatures());
 

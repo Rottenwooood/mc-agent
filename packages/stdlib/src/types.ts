@@ -32,6 +32,7 @@ export interface L2Defaults {
 
 /** The subset of L1 that L2 may call; L2 never sees BodyPort or WorldPort. */
 export interface StdlibKernel {
+  hud?(): AmbientHud;
   look(params?: LookParams): Promise<ActionResult>;
   inventory(detail?: 'summary' | 'slots'): ActionResult;
   inspect(target: unknown): ActionResult;

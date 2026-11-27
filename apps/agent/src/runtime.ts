@@ -413,7 +413,15 @@ export class ResidentRuntime {
       return note ? this.ok(name, note) : this.bad(name, `unknown skill ${String(args.name ?? '')}`);
     }
     const notes = this.skills.search(String(args.query ?? ''));
-    return this.ok(name, { count: notes.length, skills: notes });
+    return this.ok(name, {
+      count: notes.length,
+      skills: notes.map((n) => ({
+        name: n.name,
+        description: n.description,
+        tags: n.tags,
+        builtin: this.skills.isBuiltin(n.name),
+      })),
+    });
   }
 
   private async runRecorded(

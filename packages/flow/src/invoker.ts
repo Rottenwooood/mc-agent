@@ -100,7 +100,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
   }
 
   private async blocked(tool: string, reason: ActionResult['reason'] & string, detail?: string): Promise<ActionResult> {
-    const hud = (await this.kernel.look({ detail: 'brief' })).hud;
+    const hud = this.kernel.hud();
     const signature = formatOpSignature(tool);
     const reasonDetail = detail
       ? (signature ? `${detail}\nsignature: ${signature}` : detail)

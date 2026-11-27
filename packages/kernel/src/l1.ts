@@ -738,7 +738,7 @@ export class L1Kernel {
 
   // ---- result plumbing ----
 
-  private hud(): ActionResult['hud'] {
+  hud(): ActionResult['hud'] {
     return this.deps.projector.buildHud(this.deps.alerts.drain(), this.deps.reflex.intervention);
   }
 

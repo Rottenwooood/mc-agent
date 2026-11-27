@@ -98,13 +98,20 @@ const TAG_SELECTOR: VSchema = sAnyOf([
   sObj({ kind: f(sEnum(['any_of']), true), ids: f(sArr(sStr(1), { minItems: 1 }), true) }),
 ], '{kind:"block",id}|{kind:"tag",tag}|{kind:"any_of",ids}');
 
+const ENTITY_TARGET: Extract<VSchema, { kind: 'object' }> = sObj({
+  kind: f(sEnum(['entity']), true),
+  id: f(sNum({ integer: true })),
+  type: f(sStr(1)),
+  radius: f(sNum({ min: 0.0001 })),
+});
+
 const TARGET_VARIANTS: readonly Extract<VSchema, { kind: 'object' }>[] = [
   sObj({ kind: f(sEnum(['self']), true) }),
   sObj({ kind: f(sEnum(['cell']), true), pos: f(VEC3, true) }),
   sObj({ kind: f(sEnum(['object']), true), handle: f(sStr(1), true) }),
   sObj({ kind: f(sEnum(['relative']), true), from: f(sStr(1)), dir: f(DIRECTION, true), steps: f(sNum({ min: 1 })) }),
   sObj({ kind: f(sEnum(['block']), true), match: f(TAG_SELECTOR, true), radius: f(sNum({ min: 0.0001 })) }),
-  sObj({ kind: f(sEnum(['entity']), true), id: f(sNum({ integer: true })), type: f(sStr(1)), radius: f(sNum({ min: 0.0001 })) }),
+  ENTITY_TARGET,
 ];
 const TARGET: VSchema = sAnyOf(TARGET_VARIANTS, 'Target({kind:"cell"|"object"|"self"|"relative"|"block"|"entity",...})');
 const INSPECT_TARGET: VSchema = sAnyOf(
@@ -361,7 +368,7 @@ export const OP_CATALOG: readonly OpContract[] = [
     name: 'act.work.trade', mcpTool: 'act__work', op: 'trade', supportsReport: true,
     summary: 'Execute a villager trade bound to observed target or entityId.',
     schema: sObj({
-      target: f(TARGET),
+      target: f(ENTITY_TARGET),
       entityId: f(sNum({ integer: true })),
       index: f(sNum({ integer: true, min: 0 }), true),
       budget: f(ACTION_BUDGET),
@@ -755,7 +762,7 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'flow__run', title: 'flow__run', kind: 'direct', directOp: 'flow.run',
-    description: 'Run active named Flow or inline FlowProgram (name XOR program), optional params/budget/report.',
+    description: 'Run active named Flow or inline FlowProgram (name XOR program). Discover active/std names (lib.std.*) via flow__lib op="list"; optional params/budget/report.',
   },
   {
     name: 'flow__lib', title: 'flow__lib', kind: 'multi', prefix: 'flow',
@@ -882,6 +889,27 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function shapeCompatible(val: unknown, schema: VSchema): boolean {
+  switch (schema.kind) {
+    case 'any': return true;
+    case 'string': return typeof val === 'string';
+    case 'number': return typeof val === 'number';
+    case 'boolean': return typeof val === 'boolean';
+    case 'enum': return schema.values.some((v) => typeof v === typeof val);
+    case 'array': return Array.isArray(val);
+    case 'record': return isPlainObject(val);
+    case 'object': {
+      if (!isPlainObject(val)) return false;
+      const kindSchema = schema.properties.kind?.schema;
+      if (kindSchema?.kind === 'enum') {
+        return typeof val.kind === 'string' && kindSchema.values.includes(val.kind);
+      }
+      return true;
+    }
+    case 'anyOf': return schema.variants.some((v) => shapeCompatible(val, v));
+  }
+}
+
 function validateValue(val: unknown, schema: VSchema, path: string): string | null {
   switch (schema.kind) {
     case 'any': return null;
@@ -942,6 +970,11 @@ function validateValue(val: unknown, schema: VSchema, path: string): string | nu
         if (err === null) return null;
         errs.push(err);
       }
+      const compatible = schema.variants.filter((v) => shapeCompatible(val, v));
+      if (compatible.length === 1) {
+        return validateValue(val, compatible[0]!, path) ?? errs[0] ?? `${path} did not match allowed type`;
+      }
+      if (schema.summary) return `${path} must match ${schema.summary}`;
       return errs[0] ?? `${path} did not match allowed type`;
     }
   }
@@ -1025,34 +1058,68 @@ export function validateMcpCall(mcpName: string, rawPayload: unknown): ValidateM
   return { ok: true, opName, args: validated.args, report };
 }
 
-/** Static-validation check for built-in ops inside Flow IR (checks keys and literal non-expr values). */
-function isDynamicExpr(v: unknown): boolean {
-  if (!isPlainObject(v)) return false;
-  return 'var' in v || 'query' in v || 'op' in v || 'array' in v || 'object' in v;
+/** Static-validation check for built-in ops inside Flow IR (unwraps normalized literals; skips dynamic subtrees). */
+const STATIC_DYNAMIC = Symbol('dynamic');
+
+function extractStaticLiteral(v: unknown): unknown {
+  if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
+  if (Array.isArray(v)) {
+    const out: unknown[] = [];
+    for (const item of v) {
+      const parsed = extractStaticLiteral(item);
+      if (parsed === STATIC_DYNAMIC) return STATIC_DYNAMIC;
+      out.push(parsed);
+    }
+    return out;
+  }
+  if (!isPlainObject(v)) return STATIC_DYNAMIC;
+  if ('var' in v || 'query' in v || 'op' in v) return STATIC_DYNAMIC;
+  if ('array' in v && Array.isArray(v.array) && Object.keys(v).length === 1) {
+    return extractStaticLiteral(v.array);
+  }
+  if ('object' in v && isPlainObject(v.object) && Object.keys(v).length === 1) {
+    return extractStaticLiteral(v.object);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, item] of Object.entries(v)) {
+    const parsed = extractStaticLiteral(item);
+    if (parsed === STATIC_DYNAMIC) return STATIC_DYNAMIC;
+    out[k] = parsed;
+  }
+  return out;
 }
 
 export function validateStaticOpArgs(opName: string, rawArgs: unknown): string | null {
   const contract = OP_BY_NAME.get(opName);
   if (!contract) return null;
-  if (rawArgs === undefined) {
-    const missing = Object.entries(contract.schema.properties).find(([, f]) => f.required);
-    return missing ? `missing required argument ${missing[0]} for ${opName}` : null;
-  }
-  if (!isPlainObject(rawArgs)) return `args for ${opName} must be an object`;
-  if ('report' in rawArgs) return `args.report is forbidden inside ${opName} args; use stmt.report`;
-  for (const k of Object.keys(rawArgs)) {
+  const argsObj = rawArgs === undefined ? {} : rawArgs;
+  if (!isPlainObject(argsObj)) return `args for ${opName} must be an object`;
+  if ('report' in argsObj) return `args.report is forbidden inside ${opName} args; use stmt.report`;
+  for (const k of Object.keys(argsObj)) {
     if (!(k in contract.schema.properties)) {
       return `unknown argument ${k} for ${opName}`;
     }
   }
+  const resolved: Record<string, unknown> = {};
+  let hasDynamic = false;
   for (const [k, field] of Object.entries(contract.schema.properties)) {
-    if (field.required && !(k in rawArgs)) {
-      return `missing required argument ${k} for ${opName}`;
+    const v = argsObj[k];
+    if (v === undefined) {
+      if (field.required) return `missing required argument ${k} for ${opName}`;
+      continue;
     }
-    const v = rawArgs[k];
-    if (v === undefined || isDynamicExpr(v)) continue;
-    const err = validateValue(v, field.schema, k);
+    const literal = extractStaticLiteral(v);
+    if (literal === STATIC_DYNAMIC) {
+      hasDynamic = true;
+      resolved[k] = true;
+      continue;
+    }
+    resolved[k] = literal;
+    const err = validateValue(literal, field.schema, `args.${k}`);
     if (err) return err;
+  }
+  if (contract.schema.refine && (!hasDynamic || Object.keys(resolved).length > 0)) {
+    return contract.schema.refine(resolved);
   }
   return null;
 }

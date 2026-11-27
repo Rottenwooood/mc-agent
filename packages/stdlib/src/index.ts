@@ -1,7 +1,7 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
 import type { ActionBudget, ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
-import { deltaHasChange, formatOpSignature, resolveActionBudget, validateOpArgs } from '@mc-agent/schema';
+import { deltaHasChange, resolveActionBudget, validateOpArgs } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { ActionBudgetExceededError, ActionBudgetInvalidError, LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
@@ -232,6 +232,7 @@ export class StdlibActions {
 
   private async fallbackHud(): Promise<AmbientHud> {
     try {
+      if (this.kernel.hud) return this.kernel.hud();
       return await this.hud();
     } catch {
       throw new Error('hud unavailable');

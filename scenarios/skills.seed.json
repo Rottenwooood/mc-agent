@@ -4,7 +4,7 @@
       "name": "mine-a-series",
       "description": "Mine a whole vein/tree (a SERIES of blocks) the one right way",
       "tags": ["mining", "flow", "object_cells"],
-      "text": "To mine a whole object: 1) obs__look or obs__memory to get its obj: handle. 2) flow__run with a for_each over object_cells(handle) and act.block.mine. 3) act__inv__collect. Do not loop block mining by hand for a series; use a Flow so it is reusable and assertable. Verify with obs__inventory.",
+      "text": "To mine a whole object: 1) obs__look or obs__query (op=\"memory\") to get its obj: handle. 2) flow__run with a for_each over object_cells(handle) and act.block.mine. 3) act__inv (op=\"collect\"). Do not loop block mining by hand for a series; use a Flow so it is reusable and assertable. Verify with obs__query (op=\"inventory\").",
       "created": "2026-10-12T00:00:00.000Z",
       "updated": "2026-10-12T00:00:00.000Z"
     },
@@ -12,7 +12,7 @@
       "name": "chopping",
       "description": "Chop a tree and collect the logs",
       "tags": ["wood", "flow"],
-      "text": "obs__look to find the tree handle -> act__nav__goto near it -> flow__run over its object_cells with act.block.mine -> act__inv__collect. Logs drop as item entities; always collect or the logs never enter the inventory.",
+      "text": "obs__look to find the tree handle -> act__nav near it -> flow__run over its object_cells with act.block.mine -> act__inv (op=\"collect\"). Logs drop as item entities; always collect or the logs never enter the inventory.",
       "created": "2026-10-12T00:00:00.000Z",
       "updated": "2026-10-12T00:00:00.000Z"
     },
@@ -20,7 +20,7 @@
       "name": "craft-a-pickaxe",
       "description": "From logs to a wooden pickaxe",
       "tags": ["crafting"],
-      "text": "Use obs__recipes for real ingredients. Craft planks and sticks with act__work__craft; place a crafting table (act__block__place) and then craft the wooden pickaxe at it. `count` is the desired result amount. Verify with obs__inventory.",
+      "text": "Use obs__query (op=\"recipes\") for real ingredients. Craft planks and sticks with act__work (op=\"craft\"); place a crafting table with act__block (op=\"place\") and then craft the wooden pickaxe at it. `count` is the desired result amount. Verify with obs__query (op=\"inventory\").",
       "created": "2026-10-12T00:00:00.000Z",
       "updated": "2026-10-12T00:00:00.000Z"
     }
