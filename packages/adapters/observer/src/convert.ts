@@ -312,7 +312,9 @@ export function toolCapability(w: WireToolEval): ToolCapabilityFact {
       spec: blockSpec(t.spec),
       requiresCorrectToolForDrops: t.requires_correct_tool_for_drops,
       tools: t.tools.map((cand) => ({
-        invSlot: cand.inv_slot,
+        // The mod serializes the empty-hand candidate without inv_slot; the schema
+        // contracts the hand as `null`, and Stdlib's qualified-tool filter relies on it.
+        invSlot: cand.inv_slot ?? null,
         correctForDrops: cand.correct_for_drops,
         baseDestroySpeed: cand.base_destroy_speed,
       })),

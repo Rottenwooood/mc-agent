@@ -198,7 +198,8 @@ export interface WireToolEval {
     spec: WireBlockSpec;
     requires_correct_tool_for_drops: boolean;
     tools: Array<{
-      inv_slot: number | null;
+      /** Absent on the wire for the explicit empty-hand candidate (Gson drops null fields). */
+      inv_slot?: number | null;
       correct_for_drops: boolean;
       base_destroy_speed: number;
     }>;

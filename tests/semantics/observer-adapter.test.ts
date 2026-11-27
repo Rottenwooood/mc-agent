@@ -766,3 +766,41 @@ describe('ObserverWorldPort stream recovery', () => {
     }
   });
 });
+
+describe('ObserverWorldPort tool capability', () => {
+  it('normalizes the empty-hand candidate when the wire omits inv_slot', async () => {
+    const fake = await fakeObserver((_req, res) => json(res, {
+      ok: true,
+      cursor: { epoch: 2, seq: 9 },
+      dimension: 'minecraft:overworld',
+      server_tick: 77,
+      inventory: [{ inv_slot: 0, item: 'minecraft:wooden_pickaxe', count: 1 }],
+      targets: [{
+        pos: [3, 64, 3],
+        spec: { id: 'minecraft:oak_log' },
+        requires_correct_tool_for_drops: false,
+        tools: [
+          { inv_slot: 0, correct_for_drops: true, base_destroy_speed: 2 },
+          { correct_for_drops: true, base_destroy_speed: 1 },
+        ],
+      }],
+      caveat: 'base_destroy_speed_only',
+    }));
+    try {
+      const port = new ObserverWorldPort({ config: { baseUrl: fake.url, timeoutMs: 2000 }, player: 'Agent' });
+      const fact = await port.toolEval({
+        dimension: 'minecraft:overworld',
+        targets: [{ pos: [3, 64, 3], expected: { id: 'minecraft:oak_log' } }],
+      });
+      expect(isUnknown(fact)).toBe(false);
+      if (isUnknown(fact)) return;
+      expect(fake.seen[0]?.url).toBe('/tool_eval');
+      expect(fact.value.targets[0]?.tools).toEqual([
+        { invSlot: 0, correctForDrops: true, baseDestroySpeed: 2 },
+        { invSlot: null, correctForDrops: true, baseDestroySpeed: 1 },
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+});
