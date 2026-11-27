@@ -261,4 +261,48 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
       w.bus.stop();
     }
   });
+
+  it('STAIRCASE_DOWN skips unemitted open-sky air (dy=2,1) on surface and digs step 0 ground', async () => {
+    const blocks = new Map<string, BlockSpec>();
+    // Flat surface at y=63 (exposed grass_block under y=64 air); y=65 is unemitted open sky (absent from blocks/shell!).
+    for (let x = -1; x <= 4; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        blocks.set(exposedKey([x, 62, z]), { id: 'minecraft:stone' });
+        blocks.set(exposedKey([x, 63, z]), { id: 'minecraft:grass_block' });
+        blocks.set(exposedKey([x, 64, z]), { id: 'minecraft:air' });
+      }
+    }
+    const w = await buildUndergroundWorld(blocks, [0, 64, 0]);
+    try {
+      const mined: Vec3[] = [];
+      const walked: Vec3[] = [];
+      const invoker: FlowActionInvoker = {
+        names: [...L2_ACTIONS, 'body.motion.walk'],
+        has: () => true,
+        invoke: async (name, args) => {
+          if (name === 'act.block.mine') {
+            const pos = (args.target as { pos: Vec3 }).pos;
+            mined.push(pos);
+            await w.mineCell(pos);
+            return { tool: name, effectStatus: 'pass', controlStatus: 'completed', data: { resolvedPos: pos }, evidence: stateChanged, hud };
+          }
+          if (name === 'body.motion.walk') {
+            const pos = (args.target as { pos: Vec3 }).pos;
+            walked.push(pos);
+            await w.setFeet(pos);
+            return { tool: name, effectStatus: 'pass', controlStatus: 'completed', data: { pos }, evidence: stateChanged, hud };
+          }
+          return { tool: name, effectStatus: 'no_op', controlStatus: 'completed', data: {}, hud };
+        },
+      };
+      const evaluator = new FlowEvaluator({ store: w.store, actions: invoker, hud });
+      const res = await evaluator.run(STAIRCASE_DOWN, { facing: 'east', targetY: 63, maxSteps: 4 });
+      expect(res.effectStatus).toBe('pass');
+      expect(res.controlStatus).toBe('completed');
+      expect(mined).toEqual([[1, 63, 0]]);
+      expect(walked).toEqual([[1, 63, 0]]);
+    } finally {
+      w.bus.stop();
+    }
+  });
 });

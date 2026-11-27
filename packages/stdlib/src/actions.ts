@@ -1919,11 +1919,20 @@ async function waitBlock(ctx: L2Context, pos: Vec3, pred: (spec: BlockSpec) => b
   const end = Date.now() + ms;
   while (Date.now() < end) {
     const f = ctx.store.blockAt(pos);
-    if (!isUnknown(f) && pred(f.value)) return f.value;
+    if (!isUnknown(f) && pred(f.value)) {
+      // Wait for any 3x3x3 SurfaceShell patch triggered by this block_changed so subsequent
+      // staircase/vein steps immediately observe newly exposed adjacent/underlying blocks.
+      await ctx.store.activeShell?.whenIdle?.();
+      return f.value;
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
   const f = ctx.store.blockAt(pos);
-  return !isUnknown(f) && pred(f.value) ? f.value : undefined;
+  if (!isUnknown(f) && pred(f.value)) {
+    await ctx.store.activeShell?.whenIdle?.();
+    return f.value;
+  }
+  return undefined;
 }
 
 function samePos(a: Vec3, b: Vec3): boolean {

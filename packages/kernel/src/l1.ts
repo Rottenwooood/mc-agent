@@ -1096,8 +1096,8 @@ export class L1Kernel {
       }
     });
   }
-  private settle(): Promise<void> {
-    return new Promise((resolve) => {
+  private async settle(): Promise<void> {
+    await new Promise<void>((resolve) => {
       let done = false;
       const finish = (): void => {
         if (done) return;
@@ -1110,6 +1110,7 @@ export class L1Kernel {
       const unsub = this.deps.store.eventBus.on('self_tick', finish);
       if (this.deps.store.eventBus.streamCursor === undefined) setTimeout(finish, this.cfg.settleMs);
     });
+    await this.deps.store.activeShell?.whenIdle?.();
   }
 }
 

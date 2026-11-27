@@ -187,7 +187,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
                   op: 'branch',
                   cond: { query: { kind: 'block_prop', pos: { var: 'cell' }, prop: 'is_air' } },
                   then: [],
-                  onUnknown: 'else',
+                  onUnknown: 'skip',
                   else: [
                     {
                       op: 'branch',
