@@ -254,7 +254,7 @@ async function clearCursor(ctx: L2Context, preferred: number | undefined, target
   if (!before) return false;
   if (before.carried === null) return true;
   const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
-  if (destination === undefined) return false;
+  if (destination === undefined) return await waitCursorEmpty(ctx, before.windowId, 1000);
   let menuSlot: number;
   try {
     menuSlot = menuForInv(ctx, destination);
@@ -389,6 +389,8 @@ export async function distribute(
         heldSource = undefined;
       }
     }
+    // Normal completion: allow the trailing window frame to clear before finally checks the cursor.
+    await waitCursorEmpty(ctx, 0, 1000);
   } catch (e) {
     const aborted = abortedFailure(ctx);
     return {
@@ -2024,7 +2026,7 @@ export async function collect(
   for (const drop of drops) {
     const item = drop.itemDrop?.item ?? '';
     const before = item ? itemCount(inventory(ctx), item) : 0;
-    const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(drop.pos[0]), Math.floor(drop.pos[1]), Math.floor(drop.pos[2])] }, 1.5);
+    const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(drop.pos[0]), Math.floor(drop.pos[1]), Math.floor(drop.pos[2])] }, 0.6);
     if (!succeeded(walked)) {
       unreachable.push({ id: drop.id, item, pos: drop.pos });
       continue;

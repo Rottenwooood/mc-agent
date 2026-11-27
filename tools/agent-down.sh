@@ -7,7 +7,7 @@ for d in /proc/[0-9]*; do
   [ "$pid" = "$$" ] && continue
   cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
   case "$cl" in
-    "node "*"main-resident.js"*) kill "$pid" 2>/dev/null && killed=$((killed + 1)) ;;
+    "node "*"main-resident.js"*|*"/node "*"main-resident.js"*) kill "$pid" 2>/dev/null && killed=$((killed + 1)) ;;
   esac
 done
 echo "agent-down: killed $killed resident(s)"

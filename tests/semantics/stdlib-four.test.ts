@@ -1695,6 +1695,50 @@ describe('S15 batch4 path budgets', () => {
 });
 
 describe('S15 batch4 inventory and transfer guards', () => {
+  it('waits for trailing carried=null settlement when all non-target slots are occupied', async () => {
+    const store = new FakeStore([
+      { invSlot: 0, item: 'minecraft:stone', count: 4 },
+      ...Array.from({ length: 34 }, (_, i) => ({ invSlot: i + 2, item: 'minecraft:dirt', count: 1 })),
+    ]);
+    class DelayedSettleKernel extends FakeKernel {
+      override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+        const invIdx = menuSlot >= 36 ? menuSlot - 36 : menuSlot;
+        const cur = store.window.value.carried;
+        if (mode === 'left' && !cur) {
+          const idx = store.inventory.value.findIndex((s) => s.invSlot === invIdx);
+          if (idx >= 0) {
+            const [picked] = store.inventory.value.splice(idx, 1);
+            store.window.value = { ...store.window.value, carried: { item: picked!.item, count: picked!.count } };
+          }
+        } else if (mode === 'right' && cur) {
+          const existing = store.inventory.value.find((s) => s.invSlot === invIdx);
+          if (existing) existing.count += 1;
+          else store.inventory.value.push({ invSlot: invIdx, item: cur.item, count: 1 });
+          const remaining = cur.count - 1;
+          if (remaining > 0) {
+            store.window.value = { ...store.window.value, carried: { item: cur.item, count: remaining } };
+          } else {
+            // Simulate 1-tick observer lag before carried clears to null when all non-target slots are full.
+            setTimeout(() => {
+              store.window.value = { ...store.window.value, carried: null };
+            }, 40);
+          }
+        }
+        return actionOk('body.window.click');
+      }
+      override async returnCursor(): Promise<ActionResult> {
+        throw new Error('returnCursor must not be called when cursor settles naturally');
+      }
+    }
+    const stdlib = new StdlibActions(new DelayedSettleKernel(store) as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.distribute', {
+      item: 'minecraft:stone',
+      layout: [{ slot: 0, count: 2 }, { slot: 1, count: 2 }],
+    });
+    expect(result.effectStatus).toBe('pass');
+    expect(store.window.value.carried).toBeNull();
+  });
+
   it('returns no_op with zero clicks when the requested layout already holds', async () => {
     const store = new FakeStore([
       { invSlot: 0, item: 'minecraft:stone', count: 2 },
