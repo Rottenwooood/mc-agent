@@ -664,9 +664,23 @@ export class WorldStore implements ShellSource {
 
   /**
    * Authoritative batch tool capability query bound to epoch, dimension, BlockSpec, and inventory.
-   * Reuses valid cached entries and batches remaining targets; fails closed with Unknown on any mismatch.
+   * Reuses valid cached entries and batches remaining targets; retries transient pickup races and
+   * fails closed with Unknown on persistent mismatch.
    */
   async toolCapability(
+    targets: ReadonlyArray<Vec3 | { pos: Vec3; expected?: BlockSpec }>,
+  ): Promise<MaybeFact<ToolCapabilityFact>> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const res = await this.evalToolCapabilityOnce(targets);
+      if (!isUnknown(res) || res.reason !== 'inventory changed during tool_eval' || attempt === 3) {
+        return res;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return unknown('inventory changed during tool_eval');
+  }
+
+  private async evalToolCapabilityOnce(
     targets: ReadonlyArray<Vec3 | { pos: Vec3; expected?: BlockSpec }>,
   ): Promise<MaybeFact<ToolCapabilityFact>> {
     if (!this.isFresh()) return unknown('observation stale');

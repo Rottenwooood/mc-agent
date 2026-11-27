@@ -309,4 +309,69 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
       w.bus.stop();
     }
   });
+
+  it('toolCapability retries transient pickup inventory races during tool_eval and still fails closed if churn persists', async () => {
+    const blocks = new Map<string, BlockSpec>([
+      ['0,64,0', { id: 'minecraft:air' }],
+      ['0,65,0', { id: 'minecraft:air' }],
+      ['1,64,0', { id: 'minecraft:stone' }],
+      ['1,65,0', { id: 'minecraft:stone' }],
+    ]);
+    const w = await buildUndergroundWorld(blocks, [0, 64, 0]);
+    try {
+      let invCount = 16;
+      let calls = 0;
+      let forceChurn = false;
+      w.port.toolEvalHandler = async (req) => {
+        calls += 1;
+        const t = req.targets[0]!;
+        if (calls === 1 || forceChurn) {
+          invCount += 1;
+          w.port.frames.push({
+            kind: 'inventory_changed',
+            seq: 2 + calls,
+            tick: 200 + calls,
+            inventory: [
+              { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 },
+              { invSlot: 1, item: 'minecraft:cobblestone', count: invCount },
+            ],
+          });
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return {
+          value: {
+            cursor: { epoch: 1, seq: w.store.eventSeq },
+            dimension: 'minecraft:overworld',
+            serverTick: w.store.serverTick,
+            inventory: (calls === 1 || forceChurn)
+              ? [
+                  { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 },
+                  { invSlot: 1, item: 'minecraft:cobblestone', count: invCount },
+                ]
+              : [...(w.store.inventory?.value ?? [])],
+            targets: [{
+              pos: t.pos,
+              spec: { id: 'minecraft:stone' },
+              requiresCorrectToolForDrops: true,
+              tools: [{ invSlot: 0, item: 'minecraft:iron_pickaxe', correctForDrops: true, baseDestroySpeed: 6 }],
+            }],
+            caveat: 'base_destroy_speed_only' as const,
+          },
+          source: 'authoritative' as const,
+          observedTick: w.store.serverTick,
+          coverage: { loaded: true, truncated: false },
+        };
+      };
+
+      const recovered = await w.store.toolCapability([[1, 64, 0]]);
+      expect('reason' in recovered).toBe(false);
+      expect(calls).toBe(2);
+
+      forceChurn = true;
+      const persistent = await w.store.toolCapability([[1, 65, 0]]);
+      expect('reason' in persistent && persistent.reason).toBe('inventory changed during tool_eval');
+    } finally {
+      w.bus.stop();
+    }
+  });
 });
