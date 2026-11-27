@@ -53,7 +53,7 @@ export const MINE_CLUSTER: FlowProgram = {
       op: 'guard',
       invariants: [
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } },
-        { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] } },
+        { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
       ],
       body: [{
         op: 'loop',
@@ -134,7 +134,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
       invariants: [
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 10] } },
         { id: 'no_hostile', when: { op: '>', args: [{ query: { kind: 'nearest_hostile_dist' } }, 6] } },
-        { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] } },
+        { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
       ],
       body: [
         {
@@ -196,7 +196,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
                       then: [{ op: 'assert', predicate: false, message: 'fluid ahead in tunnel', onFail: 'abort' }],
                       else: [],
                     },
-                    { op: 'call', action: 'act.block.mine', args: { target: { object: { kind: 'cell', pos: { var: 'cell' } } }, autoApproach: false, breakThrough: false, equipBest: true }, report: 'compact' },
+                    { op: 'call', action: 'act.block.mine', args: { target: { object: { kind: 'cell', pos: { var: 'cell' } } }, autoApproach: false, breakThrough: true, equipBest: true }, report: 'compact' },
                   ],
                 },
               ],
@@ -211,7 +211,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
                 { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'floorPos' } } }, block: { object: { id: { var: 'floorBlock' } } }, autoApproach: false }, report: 'compact' },
               ],
             },
-            { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'cell', pos: { var: 'nextFeet' } } }, range: 0.45 } },
+            { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'cell', pos: { var: 'nextFeet' } } }, range: 1 } },
           ],
         },
         { op: 'call', action: 'act.inv.collect', args: { radius: 6, maxPickups: 16 }, report: 'compact' },

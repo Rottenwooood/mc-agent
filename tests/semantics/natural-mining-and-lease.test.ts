@@ -265,6 +265,7 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
   it('STAIRCASE_DOWN skips unemitted open-sky air (dy=2,1) on surface and digs step 0 ground', async () => {
     const blocks = new Map<string, BlockSpec>();
     // Flat surface at y=63 (exposed grass_block under y=64 air); y=65 is unemitted open sky (absent from blocks/shell!).
+    // Bot stands in pink_petals so no_lava_near returns unknown without falsely tripping the guard.
     for (let x = -1; x <= 4; x += 1) {
       for (let z = -1; z <= 1; z += 1) {
         blocks.set(exposedKey([x, 62, z]), { id: 'minecraft:stone' });
@@ -272,8 +273,11 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
         blocks.set(exposedKey([x, 64, z]), { id: 'minecraft:air' });
       }
     }
+    blocks.set(exposedKey([0, 64, 0]), { id: 'minecraft:pink_petals' });
     const w = await buildUndergroundWorld(blocks, [0, 64, 0]);
     try {
+      const { GuardEngine } = await import('@mc-agent/kernel');
+      const guards = new GuardEngine(w.store);
       const mined: Vec3[] = [];
       const walked: Vec3[] = [];
       const invoker: FlowActionInvoker = {
@@ -295,7 +299,7 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
           return { tool: name, effectStatus: 'no_op', controlStatus: 'completed', data: {}, hud };
         },
       };
-      const evaluator = new FlowEvaluator({ store: w.store, actions: invoker, hud });
+      const evaluator = new FlowEvaluator({ store: w.store, actions: invoker, guards, hud });
       const res = await evaluator.run(STAIRCASE_DOWN, { facing: 'east', targetY: 63, maxSteps: 4 });
       expect(res.effectStatus).toBe('pass');
       expect(res.controlStatus).toBe('completed');
