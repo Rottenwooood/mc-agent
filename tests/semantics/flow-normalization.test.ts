@@ -104,15 +104,21 @@ describe('Flow Expr normalization', () => {
     };
     const mineObject = seed.actions.find((a) => a.name === 'lib.agent.mine_object')!.versions[0]!.program;
     const normalizedSeed = normalizeFlowProgram(mineObject);
-    const target = (normalizedSeed.steps[0] as unknown as {
-      body: Array<{ args: { target: unknown } }>;
-    }).body[0]!.args.target;
-    expect(target).toEqual({ object: { kind: 'cell', pos: { var: 'c.pos' } } });
+    expect((normalizedSeed.steps[0] as unknown as { action: string }).action).toBe('lib.std.mine_cluster');
+
+    const mineBlock = seed.actions.find((a) => a.name === 'lib.agent.mine_block')!.versions[0]!.program;
+    const normalizedBlock = normalizeFlowProgram(mineBlock);
+    const blockTarget = (normalizedBlock.steps[0] as unknown as { args: { target: unknown } }).args.target;
+    expect(blockTarget).toEqual({
+      object: { kind: 'block', match: { object: { kind: 'block', id: { var: 'block' } } }, radius: 8 },
+    });
 
     const getWood = JSON.parse(readFileSync('scenarios/actions/get_wood.v2.json', 'utf8')) as FlowProgram;
     const normalizedWood = normalizeFlowProgram(getWood);
+    const seedValidator = new StaticValidator(new Set(['lib.std.mine_cluster']));
     const validator = new StaticValidator(new Set(['act.block.mine', 'act.inv.collect']));
-    expect(() => validator.validate(normalizedSeed)).not.toThrow();
+    expect(() => seedValidator.validate(normalizedSeed)).not.toThrow();
+    expect(() => validator.validate(normalizedBlock)).not.toThrow();
     expect(() => validator.validate(normalizedWood)).not.toThrow();
   });
 });

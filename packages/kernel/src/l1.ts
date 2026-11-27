@@ -431,14 +431,14 @@ export class L1Kernel {
   async useBlock(pos: Vec3, face?: Face, opts: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
     // A block interaction can be a button, door, trade or placement; generic world deltas
     // cannot attribute its effect, so the control receipt is the only claim.
-    return this.bodyAction('body.hand.use_block', 3, 'use_block', true, 'generic', async () =>
-      this.deps.body.hand.useBlock(pos, face ?? 'up', opts),
+    return this.bodyAction('body.hand.use_block', 3, 'use_block', true, 'generic', async (signal) =>
+      this.deps.body.hand.useBlock(pos, face ?? 'up', { ...opts, signal }),
     );
   }
 
   async useEntity(entityId: number, opts: { hand?: Hand; sneak?: boolean } = {}): Promise<ActionResult> {
     return this.bodyAction('body.hand.use_entity', 3, 'use_entity', false, 'generic', async (signal) =>
-      this.deps.body.hand.useEntity(entityId, opts),
+      this.deps.body.hand.useEntity(entityId, { ...opts, signal }),
     );
   }
 

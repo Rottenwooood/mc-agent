@@ -88,8 +88,9 @@ export class StdlibActions {
       };
     }
     const explicitBudget = args.budget as ActionBudget | undefined;
+    let resolvedBudget: { stallTicks: number; maxTicks: number };
     try {
-      resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);
+      resolvedBudget = resolveActionBudget(explicitBudget, this.defaults?.actionBudget, this.defaults?.actionBudgetHardLimit);
     } catch (e) {
       return {
         tool: name,
@@ -128,7 +129,34 @@ export class StdlibActions {
     };
     const execute = (): Promise<CompoundActionResult> => {
       if (this.lease) {
-        return this.lease.runScoped(3, `l2:${name}`, (signal) => run(signal)).catch((e) => this.leaseFailure(name, e, mode));
+        const lease = this.lease;
+        const ownsScope = !lease.busy;
+        return lease.runScoped(3, `l2:${name}`, async (signal) => {
+          if (!ownsScope) return run(signal);
+          const startTick = this.store.serverTick;
+          const wallMs = Math.max(5000, resolvedBudget.maxTicks * 50 + 5000);
+          const wallTimer = setTimeout(() => {
+            void lease.preempt(3, 'budget_exceeded', `${name} wall budget`).catch(() => {});
+          }, wallMs);
+          const unsubTicks = this.store.eventBus?.on('self_tick', (frame) => {
+            const elapsed = frame.tick - startTick;
+            if (elapsed > resolvedBudget.maxTicks + 2) {
+              void lease.preempt(3, 'budget_exceeded', `${elapsed} > ${resolvedBudget.maxTicks}`).catch(() => {});
+            }
+          });
+          const onCallerAbort = (): void => {
+            void lease.preempt(3, 'cancelled', `${name} caller aborted`).catch(() => {});
+          };
+          if (opts.signal?.aborted) onCallerAbort();
+          else opts.signal?.addEventListener('abort', onCallerAbort, { once: true });
+          try {
+            return await run(signal);
+          } finally {
+            clearTimeout(wallTimer);
+            unsubTicks?.();
+            opts.signal?.removeEventListener('abort', onCallerAbort);
+          }
+        }).catch((e) => this.leaseFailure(name, e, mode));
       }
       return run(opts.signal ?? new AbortController().signal);
     };

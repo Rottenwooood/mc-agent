@@ -186,8 +186,8 @@ export interface BodyPort {
   readonly hand: {
     select(slot: number): Promise<Receipt>;
     mine(pos: Vec3, face: Face, opts?: AbortOpts): Promise<Receipt>;
-    useBlock(pos: Vec3, face: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<Receipt>;
-    useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<Receipt>;
+    useBlock(pos: Vec3, face: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } & AbortOpts): Promise<Receipt>;
+    useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean } & AbortOpts): Promise<Receipt>;
     attack(entityId: number): Promise<Receipt>;
     hold(hand: Hand, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
   };

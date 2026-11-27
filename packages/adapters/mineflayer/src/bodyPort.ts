@@ -134,7 +134,7 @@ export class MineflayerBodyAdapter implements BodyPort {
         const pre = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, search.thinkTimeoutMs);
         if (!pre || pre.status !== 'success') return no('no_path', `path status ${pre?.status ?? 'none'}`);
         if (op.signal.aborted) return cancelled();
-        await raceAbort(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
+        await raceOp(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
         if (op.signal.aborted) return cancelled();
         // Some mineflayer-pathfinder versions resolve goto with an empty path even when the
         // final replan failed. The physical position, not the library's status, is the
@@ -183,7 +183,13 @@ export class MineflayerBodyAdapter implements BodyPort {
     select: async (slot) => {
       const bot = this.b();
       if (!Number.isInteger(slot) || slot < 0 || slot > 8) return no('error', 'slot must be 0..8');
-      bot.setQuickBarSlot(slot);
+      if (bot.quickBarSlot === slot) {
+        // Re-sync held slot packet if Mineflayer cached state drifted from server inventory.
+        bot._client?.write?.('held_item_slot', { slotId: slot });
+        bot.updateHeldItem?.();
+      } else {
+        bot.setQuickBarSlot(slot);
+      }
       return ok();
     },
     mine: async (pos, face, opts) => {
@@ -232,7 +238,7 @@ export class MineflayerBodyAdapter implements BodyPort {
         if (los.blocker) {
           return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'LOS changed before dig', blocker: los.blocker };
         }
-        await raceAbort(bot.dig(block, true, V(direction)), op.signal, () => {
+        await raceOp(bot.dig(block, true, V(direction)), op.signal, () => {
           try { bot.stopDigging(); } catch { /* ignore */ }
         });
         return op.signal.aborted ? cancelled() : ok();
@@ -245,35 +251,51 @@ export class MineflayerBodyAdapter implements BodyPort {
     },
     useBlock: async (pos, face, opts) => {
       const bot = this.b();
+      if (opts?.signal?.aborted) return cancelled();
       const block = bot.blockAt(V(pos));
       if (!block) return no('error', 'no block at position');
+      const op = this.begin(opts?.signal);
       const direction = FACE_VEC[face];
       const center = new (vec3 as any)(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
       const uv = opts?.hitUv ?? [0.5, 0.5];
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
-        await bot.lookAt(block.position.offset(center.x, center.y, center.z), true);
+        await raceOp(
+          bot.lookAt(block.position.offset(center.x, center.y, center.z), true),
+          op.signal,
+          () => {},
+          { timeoutMs: 3000, label: 'use_block.lookAt' },
+        );
         const cursor = blockCursor(face, uv);
         if (opts?.hand === 'off') {
           const sent = sendUseBlock(bot, block, face, cursor);
           if (!sent) return no('error', 'offhand block interaction unsupported by this version');
         } else {
-          await bot.activateBlock(block, V(direction), V(cursor));
+          await raceOp(
+            bot.activateBlock(block, V(direction), V(cursor)),
+            op.signal,
+            () => {},
+            { timeoutMs: 5000, label: 'use_block.activate' },
+          );
         }
-        await sleep(50);
-        return ok();
+        await sleep(50, op.signal);
+        return op.signal.aborted ? cancelled() : ok();
       } catch (e) {
+        if (op.signal.aborted) return cancelled();
         return no('error', msg(e));
       } finally {
         if (opts?.sneak) {
           try { bot.setControlState('sneak', false); } catch { /* ignore */ }
         }
+        op.end();
       }
     },
     useEntity: async (entityId, opts) => {
       const bot = this.b();
+      if (opts?.signal?.aborted) return cancelled();
       const e = bot.entities[entityId];
       if (!e) return no('error', 'entity not found');
+      const op = this.begin(opts?.signal);
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
         if (opts?.hand === 'off') {
@@ -288,16 +310,18 @@ export class MineflayerBodyAdapter implements BodyPort {
             location: new (vec3 as any)(0, 0, 0),
           });
         } else {
-          await bot.useOn(e);
+          await raceOp(bot.useOn(e), op.signal, () => {}, { timeoutMs: 5000, label: 'use_entity' });
         }
-        await sleep(50);
-        return ok();
+        await sleep(50, op.signal);
+        return op.signal.aborted ? cancelled() : ok();
       } catch (err) {
+        if (op.signal.aborted) return cancelled();
         return no('error', msg(err));
       } finally {
         if (opts?.sneak) {
           try { bot.setControlState('sneak', false); } catch { /* ignore */ }
         }
+        op.end();
       }
     },
     attack: async (entityId) => {
@@ -354,10 +378,14 @@ export class MineflayerBodyAdapter implements BodyPort {
       if (final) return final;
       try {
         bot.lastDigTime = null;
-        await bot.clickWindow(menuSlot, button, m.mode);
-        await sleep(50);
-        return ok();
+        await raceOp(bot.clickWindow(menuSlot, button, m.mode), opts?.signal, () => {}, {
+          timeoutMs: 5000,
+          label: 'window.click',
+        });
+        await sleep(50, opts?.signal);
+        return opts?.signal?.aborted ? cancelled() : ok();
       } catch (e) {
+        if (opts?.signal?.aborted) return cancelled();
         return no('invalid_window', msg(e));
       } finally {
         bot.lastDigTime = lastDig;
@@ -394,9 +422,15 @@ export class MineflayerBodyAdapter implements BodyPort {
       const guard = windowGuard(bot, opts);
       if (guard) return guard;
       try {
-        if (bot.currentWindow) await bot.closeWindow(bot.currentWindow);
-        return ok();
+        if (bot.currentWindow) {
+          await raceOp(bot.closeWindow(bot.currentWindow), opts?.signal, () => {}, {
+            timeoutMs: 5000,
+            label: 'window.close',
+          });
+        }
+        return opts?.signal?.aborted ? cancelled() : ok();
       } catch (e) {
+        if (opts?.signal?.aborted) return cancelled();
         return no('invalid_window', msg(e));
       }
     },
@@ -665,32 +699,51 @@ function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function raceAbort<T>(p: Promise<T>, signal: AbortSignal | undefined, onAbort: () => void): Promise<T> {
-  if (!signal) return p;
-  if (signal.aborted) {
+function raceOp<T>(
+  p: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort: () => void,
+  opts?: { timeoutMs?: number; label?: string },
+): Promise<T> {
+  if (signal?.aborted) {
+    p.catch(() => {});
     onAbort();
     return Promise.reject(new Error('cancelled'));
   }
+  const hasTimeout = opts?.timeoutMs !== undefined && opts.timeoutMs > 0;
+  if (!signal && !hasTimeout) return p;
   return new Promise<T>((resolve, reject) => {
-    const done = (): void => {
-      signal.removeEventListener('abort', abort);
-      resolve(value);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
     };
-    let value!: T;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onAbort();
+      reject(err);
+    };
+    const abort = (): void => fail(new Error('cancelled'));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (hasTimeout) {
+      timer = setTimeout(() => fail(new Error(`${opts?.label ?? 'op'} timeout`)), opts!.timeoutMs);
+    }
     p.then(
       (v) => {
-        value = v;
-        done();
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(v);
       },
       (e) => {
-        signal.removeEventListener('abort', abort);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(e);
       },
     );
-    const abort = (): void => {
-      onAbort();
-      reject(new Error('cancelled'));
-    };
-    signal.addEventListener('abort', abort, { once: true });
   });
 }

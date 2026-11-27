@@ -3,7 +3,7 @@
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
 import { cardinalBasis, isUnknown, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
-import { DEFAULT_RAYCAST_DISTANCE, dayPhase, isAirSpec, type WorldStore } from '@mc-agent/world/v2';
+import { DEFAULT_RAYCAST_DISTANCE, classifyBlock, dayPhase, isAirSpec, type WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
   readonly store: WorldStore;
@@ -266,6 +266,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       if (q.prop === 'is_air') return isAirSpec(spec);
       if (q.prop === 'is_fluid') return spec.fluid !== undefined;
       if (q.prop === 'is_hazard') return store.hazards.isHazard(spec);
+      if (q.prop === 'is_ore') return classifyBlock(normalizeId(spec.id), spec) === 'ore';
       return store.solidAt?.(pos);
     }
     case 'crosshair': {

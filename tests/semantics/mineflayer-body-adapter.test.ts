@@ -308,4 +308,48 @@ describe('MineflayerBodyAdapter', () => {
     expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === 1)).toBe(false);
     expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === -1)).toBe(false);
   });
+
+  it('hand.select re-syncs held_item_slot when quickBarSlot drifted from server', async () => {
+    const body = new MineflayerBodyAdapter();
+    const writes: Array<{ name: string; data: unknown }> = [];
+    let setSlotCalls = 0;
+    let updateHeldCalls = 0;
+    attach(body, {
+      quickBarSlot: 6,
+      setQuickBarSlot: () => { setSlotCalls += 1; },
+      updateHeldItem: () => { updateHeldCalls += 1; },
+      _client: { write: (name: string, data: unknown) => writes.push({ name, data }) },
+    });
+
+    const synced = await body.hand.select(6);
+    expect(synced.accepted).toBe(true);
+    expect(setSlotCalls).toBe(0);
+    expect(updateHeldCalls).toBe(1);
+    expect(writes).toEqual([{ name: 'held_item_slot', data: { slotId: 6 } }]);
+
+    const switched = await body.hand.select(2);
+    expect(switched.accepted).toBe(true);
+    expect(setSlotCalls).toBe(1);
+  });
+
+  it('useBlock, window.click, and window.close cancel on AbortSignal without hanging', async () => {
+    const body = new MineflayerBodyAdapter();
+    const { bot } = fakeBot();
+    bot.activateBlock = () => new Promise(() => {});
+    bot.clickWindow = () => new Promise(() => {});
+    bot.closeWindow = () => new Promise(() => {});
+    bot.currentWindow = { id: 3 };
+    attach(body, bot);
+
+    for (const run of [
+      (signal: AbortSignal) => body.hand.useBlock([1, 64, 2], 'east', { signal }),
+      (signal: AbortSignal) => body.window.click(1, 'left', undefined, { expectedWindowId: 3, signal }),
+      (signal: AbortSignal) => body.window.close({ expectedWindowId: 3, signal }),
+    ]) {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 15);
+      const r = await run(ac.signal);
+      expect(r.code).toBe('cancelled');
+    }
+  });
 });

@@ -19,7 +19,7 @@ export type QuerySpec =
   | { kind: 'self'; field: SelfField }
   | { kind: 'block'; pos: Expr }
   | { kind: 'match_block'; pos: Expr; expect: Expr }
-  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' }
+  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' | 'is_ore' }
   | { kind: 'crosshair'; maxDist?: Expr }
   | { kind: 'inv_count'; item: Expr }
   | { kind: 'inv_slot'; invSlot: Expr }
