@@ -18,7 +18,7 @@ import type {
   WatchSpec,
 } from '@mc-agent/schema';
 import type { PlanRecipeOptions, StateDiffEngine, WorldStore } from '@mc-agent/world/v2';
-import type { BodyLease } from '@mc-agent/kernel';
+import type { BodyLease, GuardTrip } from '@mc-agent/kernel';
 
 export interface L2Defaults {
   walk?: WalkProfile;
@@ -52,7 +52,8 @@ export interface StdlibKernel {
   trade(index: number, expectedWindowId?: number): Promise<ActionResult>;
   close(onCursorFull?: 'abort' | 'drop', expectedWindowId?: number): Promise<ActionResult>;
   stop(): Promise<ActionResult>;
-  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult;
+  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean, trigger?: 'edge' | 'level'): ActionResult;
+  pushGuardScope?(id: string, guards: GuardSpec[], vars?: ReadonlyMap<string, unknown>): { pop: () => void; trip: () => GuardTrip | undefined };
   awaitWatch(opts: { ids?: string[]; until?: unknown; maxTicks: number; guards?: GuardSpec[] }): Promise<ActionResult>;
   withBudgetScope?<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T>;
   readonly defaults?: L2Defaults;
@@ -80,6 +81,8 @@ export interface L2Context {
   diff?: StateDiffEngine;
   /** Session defaults inherited from ResidentConfig / KernelRuntime. */
   defaults?: L2Defaults;
+  /** Optional resolver converting GuardInput (inline GuardSpec or `{ ref, params }` GuardRef) to GuardSpec[]. */
+  resolveGuards?: (inputs: readonly unknown[]) => GuardSpec[];
   /** Record a timed, named phase; a failed phase sets failedPhase and throws PhaseFailure. */
   phase<T>(name: string, fn: () => Promise<PhaseResult<T>>): Promise<T>;
   hud(): AmbientHud;

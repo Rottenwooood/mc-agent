@@ -7,6 +7,7 @@ import type {
   BodyPort,
   FlowBudget,
   FlowProgram,
+  GuardTemplate,
   ProjectionConfig,
   ReflexExecutor,
   SurvivalRuleConfig,
@@ -17,7 +18,7 @@ import type {
 import { buildMcpInputSchema, MCP_TOOLS, validateMcpCall } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { DEFAULT_SURVIVAL_RULES, KernelRuntime, LeaseBusyError, LeaseStepAbortedError } from '@mc-agent/kernel';
-import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS } from '@mc-agent/flow';
+import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS, STDLIB_GUARDS } from '@mc-agent/flow';
 import { ActionLibrary, FLOW_IR_SPEC, SkillLibrary } from '@mc-agent/knowledge';
 import { ToolRegistry } from '@mc-agent/interfaces-mcp';
 import { ObserverWorldPort } from '@mc-agent/adapters-observer';
@@ -91,7 +92,12 @@ export class ResidentRuntime {
         ...(config.smeltWatch !== undefined ? { smeltWatch: config.smeltWatch } : {}),
       },
     });
-    this.invoker = new KernelActionInvoker(this.kernel.l1, this.worldStore);
+    this.library = ActionLibrary.load(config.actionsPath);
+    for (const program of Object.values(STDLIB_FLOWS)) this.library.installBuiltin(program);
+    for (const guard of Object.values(STDLIB_GUARDS)) this.library.installBuiltinGuard(guard);
+    const resolveGuards = (inputs: readonly unknown[]) => this.library.resolveGuards(inputs as never);
+    const resolveGuardTemplate = (name: string) => this.library.activeGuard(name)?.template;
+    this.invoker = new KernelActionInvoker(this.kernel.l1, this.worldStore, resolveGuards);
     this.flow = new FlowEvaluator({
       store: this.worldStore,
       actions: this.invoker,
@@ -99,10 +105,10 @@ export class ResidentRuntime {
       lease: this.kernel.lease,
       hud: this.projector.buildHud(),
       internalScope: (fn) => this.kernel.l1.runInternal(fn),
+      resolveGuards,
+      resolveGuardTemplate,
       ...(config.flowHardLimit ? { hardLimit: config.flowHardLimit } : {}),
     });
-    this.library = ActionLibrary.load(config.actionsPath);
-    for (const program of Object.values(STDLIB_FLOWS)) this.library.installBuiltin(program);
     this.skills = SkillLibrary.load(config.skillsPath);
     this.skills.installBuiltin(FLOW_IR_SPEC);
     this.installStaticTools();
@@ -292,9 +298,10 @@ export class ResidentRuntime {
     }
     if (opName === 'flow.run') {
       const params = (args.params as Record<string, unknown> | undefined) ?? {};
+      const guards = Array.isArray(args.guards) ? args.guards : undefined;
       const budget = this.budgetFrom(args);
       if (args.program && typeof args.program === 'object') {
-        return this.flow.run(args.program as FlowProgram, params, report, budget, this.hud());
+        return this.flow.run(args.program as FlowProgram, params, report, budget, this.hud(), 3, guards);
       }
       const name = String(args.name);
       const active = this.library.active(name);
@@ -306,7 +313,7 @@ export class ResidentRuntime {
           { activeFlows },
         );
       }
-      return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget);
+      return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget, guards);
     }
     if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report);
     if (opName.startsWith('skill.')) return this.dispatchSkill(opName, args);
@@ -316,8 +323,16 @@ export class ResidentRuntime {
   private async dispatchFlowLib(name: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
     switch (name) {
       case 'flow.validate': {
+        if (args.guard && typeof args.guard === 'object') {
+          try {
+            const normalized = this.validator().validateGuard(args.guard as GuardTemplate);
+            return this.ok(name, { valid: true, kind: 'guard', name: normalized.name });
+          } catch (e) {
+            return this.bad(name, String((e as Error)?.message ?? e));
+          }
+        }
         const program = this.programFrom(args);
-        if (!program) return this.bad(name, 'program required');
+        if (!program) return this.bad(name, 'program or guard required');
         try {
           this.validator().validate(program);
           return this.ok(name, { valid: true, name: program.name ?? null });
@@ -326,8 +341,19 @@ export class ResidentRuntime {
         }
       }
       case 'flow.define': {
+        if (args.guard && typeof args.guard === 'object') {
+          const guardInput = args.guard as GuardTemplate;
+          if (!guardInput.name?.startsWith('lib.guard.')) return this.bad(name, 'guard name must start with lib.guard.');
+          try {
+            const normalized = this.validator().validateGuard(guardInput);
+            const v = this.library.defineGuard(normalized, { draft: args.draft === true });
+            return this.ok(name, { name: normalized.name, kind: 'guard', version: v.version, status: v.status });
+          } catch (e) {
+            return this.bad(name, String((e as Error)?.message ?? e));
+          }
+        }
         const program = this.programFrom(args);
-        if (!program) return this.bad(name, 'program required');
+        if (!program) return this.bad(name, 'program or guard required');
         if (!program.name?.startsWith('lib.agent.')) return this.bad(name, 'program name must start with lib.agent.');
         try {
           const normalized = this.validator().validate(program);
@@ -339,20 +365,26 @@ export class ResidentRuntime {
             postconditions: normalized.postconditions,
             steps: normalized.steps,
             budget: normalized.budget,
-          });
+          }, { draft: args.draft === true });
+          if (v.status === 'active') this.syncDynamicTools();
           return this.ok(name, { name: program.name, version: v.version, status: v.status });
         } catch (e) {
           return this.bad(name, String((e as Error)?.message ?? e));
         }
       }
       case 'flow.list':
-        return this.ok(name, { actions: this.library.summary() });
+        return this.ok(name, { actions: this.library.summary(), guards: this.library.guardSummary() });
       case 'flow.inspect': {
         const flowName = String(args.name);
         const rec = this.library.get(flowName);
-        if (!rec) return this.bad(name, `unknown flow ${flowName}`);
-        const version = typeof args.version === 'number' ? this.library.version(flowName, args.version) : this.library.active(flowName) ?? this.library.version(flowName);
-        return this.ok(name, { action: rec, version: version ?? null });
+        if (rec) {
+          const version = typeof args.version === 'number' ? this.library.version(flowName, args.version) : this.library.active(flowName) ?? this.library.version(flowName);
+          return this.ok(name, { action: rec, version: version ?? null });
+        }
+        const gRec = this.library.getGuard(flowName);
+        if (!gRec) return this.bad(name, `unknown flow or guard ${flowName}`);
+        const version = typeof args.version === 'number' ? this.library.guardVersion(flowName, args.version) : this.library.activeGuard(flowName) ?? this.library.guardVersion(flowName);
+        return this.ok(name, { guard: gRec, version: version ?? null });
       }
       case 'flow.test': {
         const flowName = String(args.name);
@@ -378,6 +410,12 @@ export class ResidentRuntime {
       case 'flow.promote': {
         const flowName = String(args.name);
         const version = typeof args.version === 'number' ? args.version : undefined;
+        const gRec = this.library.getGuard(flowName);
+        if (gRec && !this.library.get(flowName)) {
+          const activated = this.library.activateGuard(flowName, version);
+          if (!activated) return this.fail(name, 'unknown version');
+          return this.ok(name, { name: flowName, kind: 'guard', version: activated.version, status: activated.status });
+        }
         const target = this.library.version(flowName, version);
         if (!target) return this.fail(name, 'unknown version');
         const candidates = this.candidateActive(flowName, target.program);
@@ -390,23 +428,33 @@ export class ResidentRuntime {
       }
       case 'flow.rollback': {
         const flowName = String(args.name);
+        const reason = typeof args.reason === 'string' ? args.reason : 'rollback requested';
+        if (this.library.getGuard(flowName) && !this.library.get(flowName)) {
+          if (!this.library.rollbackGuard(flowName, reason)) return this.bad(name, `cannot rollback guard ${flowName}`);
+          return this.ok(name, { name: flowName, kind: 'guard', activeVersion: this.library.activeGuard(flowName)?.version ?? null });
+        }
         if (!this.library.get(flowName)) return this.bad(name, `unknown flow ${flowName}`);
         const previous = this.library.rollbackTarget(flowName);
         const invalid = this.validateCandidate(this.candidateActive(flowName, previous?.program));
         if (invalid) return this.bad(name, invalid);
-        if (!this.library.rollback(flowName, typeof args.reason === 'string' ? args.reason : 'rollback requested')) return this.bad(name, `unknown flow ${flowName}`);
+        if (!this.library.rollback(flowName, reason)) return this.bad(name, `unknown flow ${flowName}`);
         this.syncDynamicTools();
         return this.ok(name, { name: flowName, activeVersion: this.library.active(flowName)?.version ?? null });
       }
       case 'flow.retire': {
         const flowName = String(args.name);
+        const reason = typeof args.reason === 'string' ? args.reason : 'retired';
+        if (this.library.getGuard(flowName) && !this.library.get(flowName)) {
+          if (!this.library.retireGuard(flowName, reason)) return this.bad(name, `cannot retire guard ${flowName}`);
+          return this.ok(name, { name: flowName, kind: 'guard', activeVersion: null });
+        }
         if (!this.library.get(flowName)) return this.bad(name, `unknown flow ${flowName}`);
         if (this.kernel.sessionRules.requiredFlows().includes(flowName)) {
           return this.bad(name, `flow ${flowName} is required by a session rule`);
         }
         const invalid = this.validateCandidate(this.candidateActive(flowName, undefined));
         if (invalid) return this.bad(name, invalid);
-        if (!this.library.retire(flowName, typeof args.reason === 'string' ? args.reason : 'retired')) return this.bad(name, `unknown flow ${flowName}`);
+        if (!this.library.retire(flowName, reason)) return this.bad(name, `unknown flow ${flowName}`);
         this.syncDynamicTools();
         return this.ok(name, { name: flowName, activeVersion: null });
       }
@@ -452,8 +500,9 @@ export class ResidentRuntime {
     params: Record<string, unknown>,
     report: 'detail' | 'compact',
     budget?: Partial<FlowBudget>,
+    guards?: unknown[],
   ) {
-    const result = await this.flow.run(program, params, report, budget, this.hud());
+    const result = await this.flow.run(program, params, report, budget, this.hud(), 3, guards);
     const outcome = result.effectStatus === 'pass' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
     this.library.record(name, version, { outcome });
     return result;
@@ -480,6 +529,7 @@ export class ResidentRuntime {
     return new StaticValidator(
       new Set([...this.invoker.names, ...byName.keys()]),
       (name) => byName.get(name),
+      (name) => this.library.activeGuard(name)?.template,
     );
   }
 

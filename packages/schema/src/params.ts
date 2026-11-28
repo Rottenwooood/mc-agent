@@ -2,6 +2,7 @@
 // Static validation, Flow runtime args, and MCP input schemas all call these functions.
 
 import type { ParamSchema } from './flow.js';
+import { isTagSelector } from './helpers.js';
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -42,6 +43,8 @@ export function validateParamValue(schema: ParamSchema, value: unknown): boolean
         && typeof value.id === 'string'
         && (value.props === undefined || (isRecord(value.props) && Object.values(value.props).every((v) => typeof v === 'string')))
         && (value.fluid === undefined || validFluid(value.fluid));
+    case 'selector':
+      return isTagSelector(value);
     case 'target':
     case 'guard_spec':
       return isRecord(value);
@@ -128,6 +131,12 @@ function innerSchema(schema: ParamSchema): JsonSchema {
       return {
         type: 'object',
         description: 'Target: {kind:"cell",pos:[x,y,z]}, {kind:"block",match:{kind:"block",id:"minecraft:..."},radius?:n}, or {kind:"object",handle:"obj:..."}',
+        additionalProperties: true,
+      };
+    case 'selector':
+      return {
+        type: 'object',
+        description: 'TagSelector: {kind:"block",id}|{kind:"tag",tag}|{kind:"any_of",ids}',
         additionalProperties: true,
       };
     case 'guard_spec':

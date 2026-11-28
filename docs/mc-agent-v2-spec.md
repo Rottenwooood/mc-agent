@@ -452,7 +452,7 @@ export type Expr =
         | 'vec_add' | 'vec_sub' | 'vec_scale' | 'dist' | 'offset'
         | 'basis'
         | 'len' | 'at' | 'range' | 'sum' | 'concat' | 'contains'; args: Expr[] }
-  | { op: 'map' | 'filter' | 'sort_by'; source: Expr; as: string; expr: Expr; order?: 'asc' | 'desc' }
+  | { op: 'map' | 'filter' | 'sort_by' | 'any' | 'every'; source: Expr; as: string; expr: Expr; order?: 'asc' | 'desc' }
   | { op: 'grid3d_expand'; origin: Expr; grid: Expr; order?: 'y_asc_nearest' | 'y_asc' | 'y_desc'; skipNull?: boolean }
   // pattern 为 string[][]（字符画）或 number[][]（0 忽略，其余按数字顺序执行）
   | { op: 'grid2d_expand'; origin: Expr; facing: Expr; pattern: Expr; order?: 'numeric' | 'row_major' }
@@ -469,8 +469,8 @@ export type SelfField =
 export type QuerySpec =
   | { kind: 'self'; field: SelfField }
   | { kind: 'block'; pos: Expr }            // 返回 BlockSpec | unknown
-  | { kind: 'match_block'; pos: Expr; expect: Expr } // 返回 Tri（支持 BlockSpec 部分属性匹配）
-  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' } // 官方碰撞箱 + HazardRegistry
+  | { kind: 'match_block'; pos: Expr; expect: Expr } // 返回 Tri（支持 BlockSpec 部分属性匹配与 TagSelector）
+  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' | 'is_ore' } // 官方碰撞箱 + HazardRegistry
   | { kind: 'crosshair'; maxDist?: Expr }   // 最近一次准星 raycast 的 { pos, face, block }；位置/视角变化后 Unknown
   | { kind: 'inv_count'; item: Expr }       // 返回 number | unknown
   | { kind: 'inv_slot'; invSlot: Expr }     // 返回 InvItemStack | null | unknown
@@ -479,7 +479,8 @@ export type QuerySpec =
   | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr } // window_container 无 invIndex；window_player 有 invIndex；exclude 为槽位集合
   | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }
   | { kind: 'area_cells'; anchor: Expr; size: Expr; offset?: Expr }
-  // filter 默认 radius 由调用方给出；inFovDeg 是与玩家视角轴的夹角上限；sortBy 默认 dist，'angle' 即离准星夹角最小优先
+  | { kind: 'exposed_blocks'; match?: Expr; radius?: Expr } // SurfaceShell 已暴露方块（match 为 TagSelector 或 BlockSpec）
+  // filter 默认 radius 由调用方给出；filter 字段求值为 null 时跳过该过滤条件；inFovDeg 是与玩家视角轴的夹角上限；sortBy 默认 dist，'angle' 即离准星夹角最小优先
   | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
   | { kind: 'nearest_hostile_dist' }
   | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' } // kind 由 HazardRegistry 唯一匹配；中心格未知则 Unknown，中心开放时按暴露观测排除不可隐藏的相邻危险
@@ -487,8 +488,25 @@ export type QuerySpec =
 
 export interface GuardSpec {
   id: string;
-  when: Expr;                               // Scoped guard 安全极性：true = 安全；false 触发 P1 中断
+  when: Expr;                               // Scoped guard 安全极性：true = 安全；false 触发中断或干净刹停
+  mode?: 'trip' | 'halt';                   // 默认 'trip'（P1 抢占报错）；'halt' 仅刹停本步并干净返回 completed + data.haltedBy
   onUnknown?: 'ignore' | 'trip';            // 默认 'trip'（连续 3 tick unknown 才 fail-closed，见 §6.1）
+}
+
+export interface GuardRef {
+  ref: string;                              // 引用 lib.guard.* 命名模板
+  params?: Record<string, unknown>;
+  id?: string;
+  mode?: 'trip' | 'halt';
+  onUnknown?: 'ignore' | 'trip';
+}
+export type GuardInput = GuardSpec | GuardRef;
+
+export interface GuardTemplate {
+  name: string;                             // `lib.guard.*`
+  description?: string;
+  params?: Record<string, ParamSchema>;
+  guard: GuardSpec;
 }
 
 export type Stmt =
@@ -979,10 +997,10 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 * **不变量保留**：关闭生存策略不关闭急停、停机 barrier、观测新鲜度、取消/窗口身份、LOS/碰撞或非透视。新鲜度使用 WorldStore 既有单次截止通知；无事件时也必须中断在途具身作用域（包括反射）及独立 `watch.await`，恢复后再次失鲜仍有效，不能依赖下一帧才停。
 
 3. **`GuardEngine`（Scoped 连续安全约束）**：
-* 维护 `GuardScope[]` 栈；Scoped guard 的 `when` 极性是 **`true` = 安全**，与 Session 规则相反。Flow 的 `guard` 只能收紧当前作用域，不能用动作名白名单或全局动作分类放宽。
+* 维护 `GuardScope[]` 栈；Scoped guard 的 `when` 极性是 **`true` = 安全**，与 Session 规则相反。Flow 的 `guard`、`flow__run` 的顶层 `guards` 与 `act.nav.goto` 的 `guards` 只能收紧当前作用域，不能用动作名白名单或全局动作分类放宽；参数支持内联 `GuardSpec` 与命名模板引用 `GuardRef`。
 * 求值只由 `EventBus` 的新鲜事件驱动，不设独立轮询定时器；`GuardSpec` 不再有 `pollMs`。
-* 任一活跃 `GuardSpec` 求值为 `false`，走 `bodyLease.preempt(1, 'guard_tripped')` 并 abort 当前任务。`unknown` 默认 fail-closed：连续 3 tick 仍 `unknown` 才真正抢占；只有显式 `onUnknown:'ignore'` 的局部非致命守卫例外。
-* `onTrip` 先关闭**自身作用域**，再在独立短预算中执行应急步骤；其他作用域、观测链路与物理约束保持不动。`onTrip` 不得把自身 guard 重新压栈后继续长任务。
+* 任一活跃 `GuardSpec` 求值为 `false`：`mode: 'trip'`（默认）走 `bodyLease.preempt(1, 'guard_tripped')` 并以中断 abort 当前任务；`mode: 'halt'` 经 `bodyLease.haltActiveStep` 执行物理停机且仅刹停当前步骤/作用域（不毒化外层作用域），由 `act.nav.goto` / `FlowEvaluator` 清理 scope 后干净返回 `completed`（含 `data.haltedBy`）。`unknown` 默认 fail-closed：连续 3 tick 仍 `unknown` 才真正触发；只有显式 `onUnknown:'ignore'` 的局部非致命守卫例外。
+* `onTrip` 先关闭**自身作用域**，再在独立短预算中执行应急步骤；其他作用域、观测链路与物理约束保持不动。`onTrip` 不得把自身 guard 重新压栈后继续长任务。`halt` 触发属于预期收工条件达成，不走 emergency `onTrip`。
 
 4. **`IdleReflex`（受控空窗反射执行）**：
 
@@ -1003,7 +1021,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 * `predicate` 监视（如 `block(furnacePos).props.lit == "false"`、`block(cropPos).props.age == "7"`、`self.time_of_day == "day"`）；
 * `timer` 监视（精确按 `serverTick >= targetTick` 触发，如烧 4 个铁 = `startTick + 800`；`afterTicks` 可为 `number | Expr`）；
 * `at_tick` 可为 `number | Expr`；`any_of` 组合监视（如 `timer(800) OR furnace.lit == false`，谁先到触发谁并自动撤除该一次性 Watcher）。
-* 普通 predicate/any_of 注册时保存当前确定基线，随后 false→true 触发；Unknown 不覆盖上次确定状态。timer/at_tick 独立按到期触发，timer(0) 可立即触发。once=true 命中即移除；once=false 在确定 false 后重新武装，初始 true 不制造一条假边沿。它们不使用 Session 的响应或重武装状态机。
+* 普通 predicate/any_of 缺省 `trigger: 'edge'`，注册时保存当前确定基线，随后 false→true 触发；`trigger: 'level'` 不武装基线，若当前已为 `true` 则立即可触发。Unknown 不覆盖上次确定状态。timer/at_tick 独立按到期触发，timer(0) 可立即触发。once=true 命中即移除；once=false 在确定 false 后重新武装，初始 true 不在 edge 模式下制造假边沿。它们不使用 Session 的响应或重武装状态机。
 * `policy: 'notify'` 写入 `alerts` 邮箱随下次工具返回带给 LLM；`policy: 'preempt'` 走 `bodyLease.preempt(2, 'watch_preempted')` 打断当前动作并交还控制权。默认 `policy = 'notify'`、`once = true`。
 * 同一时钟也驱动 `motion.steer` / `hand.hold` 的 `until` 判定：每收到 `self_tick` 或相关变更帧求值一次，命中即在 P3 内自行停止；`until` 是继续条件而非安全条件，未知时继续直到 `ticks` 到期。
 
@@ -1115,7 +1133,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 所有动作共用 `report?: 'detail' | 'compact'`（默认 detail）与 `budget?: ActionBudget`，下列签名不逐行重复。L2 总时限在同一作用域内累计，子步只使用剩余预算，不每步重新获得一份完整时限；ProgressWatchdog 仍只观察对应 L1 子步。显式预算、会话默认与硬上限的解析只做一份，不能为每种动作再写超时机制。
 
-1. **`act.nav.goto`** `{ target: Target, range = 1.5, allowMine = false, allowBridge = false, bridgeBlocks?: TagSelector, profile?: WalkProfile, maxSteps = 64, maxNodes?, thinkTimeoutMs?, budget?: ActionBudget, report = 'detail' }`（`maxSteps` 是宏观路径段数上限，不是格数）
+1. **`act.nav.goto`** `{ target: Target, range = 1.5, allowMine = false, allowBridge = false, bridgeBlocks?: TagSelector, profile?: WalkProfile, maxSteps = 64, maxNodes?, thinkTimeoutMs?, budget?: ActionBudget, guards?: GuardInput[], report = 'detail' }`（`maxSteps` 是宏观路径段数上限，不是格数；`guards` 将作用域监控挂进本轮走位/掘进期间，支持内联 `GuardSpec` 与 `lib.guard.*` 引用）
 * **Phase 1 (`pure_walk`)**：优先尝试 `body.motion.walk({target, range, profile, maxNodes, thinkTimeoutMs, budget})`（零破坏）。成功直接返回。
 * **Phase 2 (`terrain_nav`)**：仅当 Phase 1 返回 `no_path` 且 `allowMine || allowBridge` 为真时，才启用 `@mc-agent/stdlib` 里唯一的 `TerrainPlanner`（在当前维度 `SurfaceShell` 上跑有界 3D A*，上限 4000 节点，以统一风险策略和 profile 判定危险源；allowWater=false 时拒绝水，true 时只允许有可证支撑的涉水节点，不扩大为游泳。纯步行段遵守 maxDrop；涉及逐格改造的段仍只上下一级，不凭放宽落差规划够不到的挖掘）。它把路径切成"纯步行段 + 挖块 + 垫块"三类，逐段调 `body.motion.walk` / `body.hand.mine` / `act.block.place`；`TerrainPlanner` 无解即最终 `no_path` 并附 `blocker`（含 `fluidFlowDir`），绝不空转。
 * **`bridgeBlocks`**：显式选择器优先，否则使用单一会话默认；规划阶段检查库存与支撑，水/风险约束与执行阶段共用同一判定。无可用垫块或水/岩浆风险不允许时返回 `no_path`，不得边规划边猜。
@@ -1431,9 +1449,8 @@ steps:
 
 ### 8.3 知识库 (`@mc-agent/knowledge`)
 
-保留原有已验证优秀设计：
-
-* **`ActionLibrary`**：管理 Agent 自主定义/迭代的 L3 动作。强状态机 `draft -> active -> superseded / broken / retired`，纯在线门禁阈值在此冻结：`minUses = 3`、`minPassRate = 0.6`、`recentWindow = 5`、`minRecentPassRate = 0.6`、`regressions <= repairs`；连续 2 次失败或回归自动置 `rollbackRequired`。
+* **`ActionLibrary`**：同时管理 Agent 自主定义/迭代的 L3 Flow 动作（`lib.agent.*`）与独立守卫模板（`lib.guard.*`），内置标准 Flow（`lib.std.*`）与内置守卫模板（`lib.guard.cliff_ahead` / `lib.guard.exposed_block` / `lib.guard.entity_near`，完全由 `any`/`every`/`exposed_blocks`/`entities` 等声明式 Expr 表达）随装配安装，不写入持久化文件。
+* **即时激活与可选 `draft`**：`flow__lib` 的 `define` 经静态校验通过后默认**立即激活**（`DEFAULT_THRESHOLDS` 不设 `minUses=3` 预审门槛，仅当显式传入 `draft: true` 时留在草稿态供 `flow.test`/`flow.promote` 验证）。运行期间仍保留版本历史、`stats` 统计与连续 2 次失败/回归自动置 `rollbackRequired` 及 `rollback` / `retire` 回退机制。
 * **`SkillLibrary`**：纯文本方法论/踩坑笔记（`skill.write / list / read`），按需检索注入，不进工具表。
 
 ---
@@ -1458,8 +1475,8 @@ steps:
 | `body__window` | `body.window.click` / `button` / `rename` / `trade` / `close` | `{ op, args, report? }` |
 | `body__session` | `body.session.state` / `join` / `leave` / `respawn` / `chat` / `command` | `{ op, args, report? }` |
 | `watch` | `watch.add` / `remove` / `list` / `await` | `{ op, args, report? }` |
-| `flow__run` | 命名或内联 Flow 执行 | `{ name? , program?, params?, report?, budget? }` |
-| `flow__lib` | `flow.define` / `validate` / `list` / `inspect` / `test` / `promote` / `rollback` / `retire` | `{ op, args, report? }` |
+| `flow__run` | 命名或内联 Flow 执行 | `{ name?, program?, params?, guards?, report?, budget? }` |
+| `flow__lib` | `flow.define` / `validate` / `list` / `inspect` / `test` / `promote` / `rollback` / `retire`（同时覆盖 `lib.agent.*` 与 `lib.guard.*`） | `{ op, args, report? }` |
 | `skill` | `skill.write` / `list` / `read`，以及内置只读 `flow-ir-spec` | `{ op, args, report? }` |
 
 * 内部代码、Flow IR、日志继续使用点号与七根职责；MCP 桥只按上表固定路由翻译，不再把任意内部点号自动映射为公开工具，也不保留旧 68 个别名。
@@ -1469,10 +1486,10 @@ steps:
 
 ### 9.2 Flow 生命周期与执行记账
 
-* `flow__run` 的 `name` 与 `program` 互斥：命名执行只使用存档版本；内联执行只执行本次提交的 IR，不写入版本证据。
+* `flow__run` 的 `name` 与 `program` 互斥：命名执行只使用存档版本；内联执行只执行本次提交的 IR，不写入版本证据。双方均可附带顶层 `guards?: GuardInput[]` 挂载作用域守卫。
 * 外部命名 flow__run 与 flow.test 经同一 runRecorded 记账；每次外部执行一次计数，准确落在实际版本上。内部 Flow 调用命名子流不另造公开 lib 工具，也不把同一次执行重复计数。inline Flow 不因带有 name 或引用动作库就污染存档证据。
-* `flow.test` 只接受存档的 `name`/`version`，不混入 inline program；测试结果可作为晋升证据。
-* 晋升、回滚、退役沿用现有状态机与门禁；`draft` 只能经 flow.test 测试，不可作为普通命名调用或依赖；只有 active 进入普通可执行集合。生命周期只改变 `flow__lib` 的结果与 `inspect` 内容，不改变 15 个工具名称。
+* `flow.test` 只接受存档的 `name`/`version`，不混入 inline program；测试结果可作为保留证据。
+* `define` 经 `StaticValidator` 校验后默认直接激活（显式 `draft: true` 可先置为草稿经 `flow.test`/`flow.promote` 激活）；只有 active 进入普通可执行集合（含 `GuardRef` 解析）。生命周期只改变 `flow__lib` 的结果与 `inspect` 内容，不改变 15 个工具名称。
 * 动作库历史只保留 `define` / `activate` / `rollback` / `retire` 等版本生命周期事件；逐次执行证据由既有 `stats` 与有界 `recent` 维护，不另建日志、存储或轮转层。
 
 ### 9.3 `ResidentRuntime` 实例装配（零全局变量）

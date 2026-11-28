@@ -3,10 +3,35 @@
 import type { BlockSpec, CardinalDir, Vec3 } from './core.js';
 import type { ReceiptCode } from './ports.js';
 import type { FailureReason } from './result.js';
+import type { TagSelector } from './self.js';
 
 /** `stone` and `minecraft:stone` denote the same block. */
 export function normalizeId(id: string): string {
   return id.includes(':') ? id : `minecraft:${id}`;
+}
+
+export function isTagSelector(value: unknown): value is TagSelector {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  if (r.kind === 'block') return typeof r.id === 'string' && r.id.length > 0;
+  if (r.kind === 'tag') return typeof r.tag === 'string' && r.tag.length > 0;
+  if (r.kind === 'any_of') return Array.isArray(r.ids) && r.ids.length > 0 && r.ids.every((x) => typeof x === 'string' && x.length > 0);
+  return false;
+}
+
+/** Shared block-id matcher for TagSelector across world, kernel, and expr. */
+export function matchBlockSelector(
+  actualId: string,
+  selector: TagSelector,
+  blockTags?: Readonly<Record<string, readonly string[]>>,
+): boolean | undefined {
+  const normalized = normalizeId(actualId);
+  if (selector.kind === 'block') return normalized === normalizeId(selector.id);
+  if (selector.kind === 'any_of') return selector.ids.some((x) => normalizeId(x) === normalized);
+  if (!blockTags) return undefined;
+  const bare = selector.tag.replace(/^#/, '');
+  const entries = blockTags[selector.tag] ?? blockTags[bare] ?? blockTags[normalizeId(bare)] ?? [];
+  return entries.some((x) => normalizeId(x) === normalized);
 }
 
 /**

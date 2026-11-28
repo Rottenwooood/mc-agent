@@ -1,5 +1,5 @@
-import type { Expr, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
-import { ExprNormalizationError, normalizeFlowProgram, paramSchemaToJsonSchema, validateStaticOpArgs } from '@mc-agent/schema';
+import type { Expr, FlowProgram, GuardTemplate, ParamSchema, Stmt } from '@mc-agent/schema';
+import { ExprNormalizationError, normalizeFlowProgram, normalizeGuardTemplate, paramSchemaToJsonSchema, validateStaticOpArgs } from '@mc-agent/schema';
 
 export interface FlowValidationIssue {
   path: string;
@@ -13,13 +13,14 @@ export class FlowValidationError extends Error {
   }
 }
 
-const PARAM_KINDS = new Set(['string', 'number', 'integer', 'boolean', 'vec3', 'cardinal_dir', 'block_spec', 'target', 'guard_spec', 'array', 'object']);
+const PARAM_KINDS = new Set(['string', 'number', 'integer', 'boolean', 'vec3', 'cardinal_dir', 'block_spec', 'selector', 'target', 'guard_spec', 'array', 'object']);
 const MAX_DEPTH = 8;
 
 export class StaticValidator {
   constructor(
     private readonly actions: ReadonlySet<string>,
     private readonly resolveFlow?: (name: string) => FlowProgram | undefined,
+    private readonly resolveGuard?: (name: string) => GuardTemplate | undefined,
   ) {}
 
   validate(program: FlowProgram): FlowProgram {
@@ -37,6 +38,27 @@ export class StaticValidator {
     const stack = new Map<string, FlowProgram>();
     if (normalized.name) stack.set(normalized.name, normalized);
     this.definition(normalized, '', 0, stack, issues);
+    if (issues.length > 0) throw new FlowValidationError(issues);
+    return normalized;
+  }
+
+  validateGuard(template: GuardTemplate): GuardTemplate {
+    const issues: FlowValidationIssue[] = [];
+    let normalized: GuardTemplate;
+    try {
+      normalized = normalizeGuardTemplate(template);
+    } catch (e) {
+      if (e instanceof ExprNormalizationError) {
+        issues.push({ path: e.path, message: e.message });
+        throw new FlowValidationError(issues);
+      }
+      throw e;
+    }
+    for (const [name, schema] of Object.entries(normalized.params ?? {})) {
+      this.param(schema, `params.${name}`, issues);
+    }
+    const scope = new Set(Object.keys(normalized.params ?? {}));
+    this.expr(normalized.guard.when, scope, 'guard.when', issues);
     if (issues.length > 0) throw new FlowValidationError(issues);
     return normalized;
   }
@@ -109,6 +131,7 @@ export class StaticValidator {
         const target = this.resolveFlow?.(stmt.action) ?? stack.get(stmt.action);
         for (const [k, v] of Object.entries(stmt.args ?? {})) {
           if (stmt.action === 'watch.add' && k === 'spec') this.watchSpec(v, scope, `${path}.args.${k}`, issues);
+          else if (stmt.action === 'act.nav.goto' && k === 'guards') this.guardInputs(v, scope, `${path}.args.${k}`, issues);
           else this.expr(v, scope, `${path}.args.${k}`, issues);
         }
         if (stmt.save) scope.add(stmt.save);
@@ -175,7 +198,7 @@ export class StaticValidator {
         if (stmt.recover) this.steps(stmt.recover, new Set(scope), `${path}.recover`, depth + 1, stack, issues);
         return;
       case 'guard':
-        for (const [i, g] of stmt.invariants.entries()) this.expr(g.when, scope, `${path}.invariants[${i}]`, issues);
+        for (const [i, g] of stmt.invariants.entries()) this.guardInput(g, scope, `${path}.invariants[${i}]`, issues);
         if (stmt.extraInvariants) this.expr(stmt.extraInvariants, scope, `${path}.extraInvariants`, issues);
         this.steps(stmt.body, new Set(scope), `${path}.body`, depth + 1, stack, issues);
         if (stmt.onTrip) this.steps(stmt.onTrip, new Set(scope), `${path}.onTrip`, depth + 1, stack, issues);
@@ -188,6 +211,55 @@ export class StaticValidator {
     }
   }
 
+
+  private guardInputs(value: unknown, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
+    if (Array.isArray(value)) {
+      value.forEach((item, i) => this.guardInput(item, scope, `${path}[${i}]`, issues));
+      return;
+    }
+    this.expr(value as Expr, scope, path, issues);
+  }
+
+  private guardInput(value: unknown, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
+    if (!value || typeof value !== 'object') {
+      issues.push({ path, message: 'guard must be an object' });
+      return;
+    }
+    const rec = value as Record<string, unknown>;
+    if ('ref' in rec) {
+      if (typeof rec.ref !== 'string' || rec.ref.length === 0) {
+        issues.push({ path: `${path}.ref`, message: 'guard ref must be a non-empty string' });
+        return;
+      }
+      const tmpl = this.resolveGuard?.(rec.ref);
+      if (this.resolveGuard && !tmpl) {
+        issues.push({ path: `${path}.ref`, message: `unknown or inactive guard ${rec.ref}` });
+      }
+      if (rec.params !== undefined) {
+        if (!rec.params || typeof rec.params !== 'object' || Array.isArray(rec.params)) {
+          issues.push({ path: `${path}.params`, message: 'guard params must be an object' });
+        } else {
+          for (const [k, v] of Object.entries(rec.params as Record<string, unknown>)) {
+            this.expr(v as Expr, scope, `${path}.params.${k}`, issues);
+          }
+          if (tmpl?.params) {
+            const supplied = rec.params as Record<string, unknown>;
+            for (const [pName, schema] of Object.entries(tmpl.params)) {
+              if (schema.required && !(pName in supplied)) {
+                issues.push({ path: `${path}.params`, message: `missing required parameter ${pName} for guard ${rec.ref}` });
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+    if ('when' in rec) {
+      this.expr(rec.when as Expr, scope, `${path}.when`, issues);
+      return;
+    }
+    this.expr(value as Expr, scope, path, issues);
+  }
 
   private watchSpec(value: unknown, scope: Set<string>, path: string, issues: FlowValidationIssue[]): void {
     const spec = value as {
@@ -259,7 +331,7 @@ export class StaticValidator {
         const arg = expr.args[0];
         if (typeof arg === 'string' && !['north', 'east', 'south', 'west'].includes(arg)) issues.push({ path, message: `invalid basis ${arg}` });
         if (arg && typeof arg === 'object') this.expr(arg, scope, `${path}.basis`, issues);
-      } else if (expr.op === 'map' || expr.op === 'filter' || expr.op === 'sort_by') {
+      } else if (expr.op === 'map' || expr.op === 'filter' || expr.op === 'sort_by' || expr.op === 'any' || expr.op === 'every') {
         this.expr(expr.source, scope, `${path}.source`, issues);
         const inner = new Set(scope); inner.add(expr.as);
         this.expr(expr.expr, inner, `${path}.expr`, issues);

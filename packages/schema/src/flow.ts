@@ -28,6 +28,7 @@ export type QuerySpec =
   | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr }
   | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }
   | { kind: 'area_cells'; anchor: Expr; size: Expr; offset?: Expr }
+  | { kind: 'exposed_blocks'; match?: Expr; radius?: Expr }
   | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
   | { kind: 'nearest_hostile_dist' }
   | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' }
@@ -44,16 +45,35 @@ export type Expr =
   | { array: Expr[] }
   | { object: Record<string, Expr> }
   | { op: ExprOp; args: Expr[] }
-  | { op: 'map' | 'filter' | 'sort_by'; source: Expr; as: string; expr: Expr; order?: 'asc' | 'desc' }
+  | { op: 'map' | 'filter' | 'sort_by' | 'any' | 'every'; source: Expr; as: string; expr: Expr; order?: 'asc' | 'desc' }
   | { op: 'grid3d_expand'; origin: Expr; grid: Expr; order?: 'y_asc_nearest' | 'y_asc' | 'y_desc'; skipNull?: boolean }
   | { op: 'grid2d_expand'; origin: Expr; facing: Expr; pattern: Expr; order?: 'numeric' | 'row_major' }
   | { query: QuerySpec };
 
 export interface GuardSpec {
   id: string;
-  /** Safety polarity: true = safe, false = preempt. unknown defaults to 'trip'. */
+  /** Safety polarity: true = safe, false = trigger. unknown defaults to 'trip'. */
   when: Expr;
   onUnknown?: 'ignore' | 'trip';
+  /** 'trip' (default): abort as guard_tripped; 'halt': stop scope cleanly as completed. */
+  mode?: 'trip' | 'halt';
+}
+
+export interface GuardRef {
+  ref: string;
+  params?: Record<string, unknown>;
+  id?: string;
+  onUnknown?: 'ignore' | 'trip';
+  mode?: 'trip' | 'halt';
+}
+
+export type GuardInput = GuardSpec | GuardRef;
+
+export interface GuardTemplate {
+  name: string;
+  description?: string;
+  params?: Record<string, ParamSchema>;
+  guard: GuardSpec;
 }
 
 export type Stmt =
@@ -67,12 +87,13 @@ export type Stmt =
   | { op: 'branch'; cond: Expr; then: Stmt[]; else?: Stmt[]; onUnknown?: 'abort' | 'skip' | 'else' | Stmt[] }
   /** retries defaults to 0; onFail defaults to abort; recover must be non-empty when declared. */
   | { op: 'assert'; predicate: Expr; message?: string; retries?: number; onFail?: 'abort' | 'recover'; recover?: Stmt[] }
-  | { op: 'guard'; invariants: GuardSpec[]; extraInvariants?: Expr; body: Stmt[]; onTrip?: Stmt[] }
+  | { op: 'guard'; invariants: GuardInput[]; extraInvariants?: Expr; body: Stmt[]; onTrip?: Stmt[] }
   | { op: 'try'; body: Stmt[]; catch?: Stmt[]; finally?: Stmt[] };
 
 
 /** Action arguments that carry delayed expressions into a watch/step monitor. */
 export const DELAYED_ACTION_ARGS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  'act.nav.goto': new Set(['guards']),
   'watch.await': new Set(['until']),
   'watch.add': new Set(['spec']),
   'body.motion.steer': new Set(['until']),
@@ -95,7 +116,7 @@ export type ParamSchema =
   | { kind: 'string'; enum?: readonly string[]; description?: string; default?: string; required?: boolean; nullable?: boolean }
   | { kind: 'number' | 'integer'; min?: number; max?: number; description?: string; default?: number; required?: boolean; nullable?: boolean }
   | { kind: 'boolean'; description?: string; default?: boolean; required?: boolean; nullable?: boolean }
-  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean; nullable?: boolean }
+  | { kind: 'vec3' | 'cardinal_dir' | 'block_spec' | 'selector' | 'target' | 'guard_spec'; description?: string; default?: unknown; required?: boolean; nullable?: boolean }
   | { kind: 'array'; items: ParamSchema; maxItems?: number; description?: string; default?: unknown[]; required?: boolean; nullable?: boolean }
   | { kind: 'object'; properties: Record<string, ParamSchema>; description?: string; default?: Record<string, unknown>; required?: boolean; nullable?: boolean };
 

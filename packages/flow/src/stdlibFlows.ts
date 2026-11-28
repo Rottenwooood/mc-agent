@@ -39,6 +39,7 @@ export const MINE_CLUSTER: FlowProgram = {
   params: {
     handle: { kind: 'string', required: true },
     expandVein: { kind: 'boolean', default: true },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   steps: [
     { op: 'let', name: 'initCells', value: { query: { kind: 'object_cells', handle: { var: 'handle' } } } },
@@ -55,6 +56,7 @@ export const MINE_CLUSTER: FlowProgram = {
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } },
         { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
       ],
+      extraInvariants: { var: 'extraGuards' },
       body: [{
         op: 'loop',
         maxIters: 8,
@@ -125,6 +127,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
     maxSteps: { kind: 'integer', default: 24 },
     floorBlock: { kind: 'string', default: 'minecraft:cobblestone' },
     stopOnOre: { kind: 'boolean', default: true },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   budget: { maxWallMs: 85000 },
   steps: [
@@ -136,6 +139,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
         { id: 'no_hostile', when: { op: '>', args: [{ query: { kind: 'nearest_hostile_dist' } }, 6] } },
         { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
       ],
+      extraInvariants: { var: 'extraGuards' },
       body: [
         {
           op: 'loop',
@@ -310,10 +314,14 @@ export const PARKOUR_JUMP: FlowProgram = {
 
 export const COMBAT_MELEE: FlowProgram = {
   name: 'lib.std.combat_melee',
-  params: { entityId: { kind: 'integer', required: true } },
+  params: {
+    entityId: { kind: 'integer', required: true },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
+  },
   steps: [{
     op: 'guard',
     invariants: [{ id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 6] } }],
+    extraInvariants: { var: 'extraGuards' },
     body: [{
       op: 'loop', maxIters: 40, until: { op: '==', args: [{ query: { kind: 'entity_alive', entityId: { var: 'entityId' } } }, false] },
       body: [

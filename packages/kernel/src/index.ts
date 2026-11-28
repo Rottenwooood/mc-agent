@@ -14,7 +14,7 @@ export type { RuleBatch } from './rules.js';
 export { SessionRuleEngine } from './session.js';
 export type { SessionRuleDescription } from './session.js';
 export { DEFAULT_SURVIVAL_RULES } from './survival.js';
-export type { AwaitResult, WatchDescription, WatchPolicy, WatchRegistration } from './watcher.js';
+export type { AwaitResult, WatchDescription, WatchPolicy, WatchRegistration, WatchTrigger } from './watcher.js';
 export { AlertMailbox } from './alerts.js';
 export { evalExpr, evalTri } from './expr.js';
 export type { ExprContext } from './expr.js';

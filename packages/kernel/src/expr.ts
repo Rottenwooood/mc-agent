@@ -2,7 +2,7 @@
 // Queries read only WorldStore; no evaluator here performs I/O or owns control.
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
-import { cardinalBasis, isUnknown, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
+import { cardinalBasis, isTagSelector, isUnknown, matchBlockSelector, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
 import { DEFAULT_RAYCAST_DISTANCE, classifyBlock, dayPhase, isAirSpec, type WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
@@ -49,7 +49,7 @@ function asTri(value: unknown): true | false | undefined {
 
 function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown {
   const op = expr.op;
-  if (op === 'map' || op === 'filter' || op === 'sort_by') {
+  if (op === 'map' || op === 'filter' || op === 'sort_by' || op === 'any' || op === 'every') {
     const src = evalExpr(expr.source, ctx);
     if (!Array.isArray(src)) return undefined;
     if (op === 'filter') {
@@ -60,6 +60,24 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
     }
     if (op === 'map') {
       return src.map((item) => evalExpr(expr.expr, withVar(ctx, expr.as, item)));
+    }
+    if (op === 'any') {
+      let sawUnknown = false;
+      for (const item of src) {
+        const v = evalExpr(expr.expr, withVar(ctx, expr.as, item));
+        if (v === true) return true;
+        if (v !== false) sawUnknown = true;
+      }
+      return sawUnknown ? undefined : false;
+    }
+    if (op === 'every') {
+      let sawUnknown = false;
+      for (const item of src) {
+        const v = evalExpr(expr.expr, withVar(ctx, expr.as, item));
+        if (v === false) return false;
+        if (v !== true) sawUnknown = true;
+      }
+      return sawUnknown ? undefined : true;
     }
     const keyed = src.map((item: unknown) => ({ item, key: evalExpr(expr.expr, withVar(ctx, expr.as, item)) }));
     keyed.sort((a, b) => compare(a.key, b.key) * (expr.order === 'desc' ? -1 : 1));
@@ -82,7 +100,7 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       return tri === undefined ? undefined : !tri;
     }
     case 'coalesce':
-      return args.find((v: unknown) => v !== undefined);
+      return args.find((v: unknown) => v !== undefined && v !== null);
     case 'floor':
     case 'ceil':
     case 'abs': {
@@ -99,6 +117,9 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
     case 'len':
       return Array.isArray(args[0]) || typeof args[0] === 'string' ? args[0].length : undefined;
     case 'at': {
+      if (typeof args[1] === 'string' && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+        return (args[0] as Record<string, unknown>)[args[1]];
+      }
       const i = num(args[1]);
       if (i === undefined) return undefined;
       return Array.isArray(args[0]) ? args[0][i] : typeof args[0] === 'string' ? args[0][i] : undefined;
@@ -253,9 +274,12 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     case 'match_block': {
       const pos = vec(evalExpr(q.pos, ctx));
       const expect = evalExpr(q.expect, ctx);
-      if (!pos || !isBlockSpec(expect)) return undefined;
+      if (!pos) return undefined;
       const f = store.blockAt(pos);
-      return isUnknown(f) ? undefined : matchBlockSpec(f.value, expect);
+      if (isUnknown(f)) return undefined;
+      if (isTagSelector(expect)) return matchBlockSelector(f.value.id, expect, store.tags?.value.blocks);
+      if (!isBlockSpec(expect)) return undefined;
+      return matchBlockSpec(f.value, expect);
     }
     case 'block_prop': {
       const pos = vec(evalExpr(q.pos, ctx));
@@ -354,6 +378,38 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       }
       return out;
     }
+    case 'exposed_blocks': {
+      if (!store.isFresh()) return undefined;
+      const self = store.self?.value;
+      if (!self || !store.activeShell?.ready) return undefined;
+      const radius = q.radius !== undefined ? num(evalExpr(q.radius, ctx)) : 8;
+      if (radius === undefined || radius < 0) return undefined;
+      let matchVal: unknown;
+      if (q.match !== undefined) {
+        matchVal = evalExpr(q.match, ctx);
+        if (matchVal === undefined) return undefined;
+        if (matchVal !== null && !isTagSelector(matchVal) && !isBlockSpec(matchVal)) return undefined;
+      }
+      const tags = store.tags?.value.blocks;
+      if (isTagSelector(matchVal) && matchVal.kind === 'tag' && !tags) return undefined;
+      const matches: Array<{ pos: Vec3; spec: BlockSpec; dist: number }> = [];
+      for (const cell of store.activeShell.all()) {
+        const d = Math.hypot(cell.pos[0] - self.pos[0], cell.pos[1] - self.pos[1], cell.pos[2] - self.pos[2]);
+        if (d > radius) continue;
+        if (matchVal !== undefined && matchVal !== null) {
+          if (isTagSelector(matchVal)) {
+            const matched = matchBlockSelector(cell.spec.id, matchVal, tags);
+            if (matched === undefined) return undefined;
+            if (!matched) continue;
+          } else if (!matchBlockSpec(cell.spec, matchVal as BlockSpec)) {
+            continue;
+          }
+        }
+        matches.push({ pos: cell.pos, spec: cell.spec, dist: d });
+      }
+      matches.sort((a, b) => a.dist - b.dist);
+      return matches.map((m, index) => ({ pos: m.pos, spec: m.spec, index }));
+    }
     case 'entities': {
       if (!store.isFresh()) return undefined;
       const self = store.self?.value;
@@ -361,23 +417,33 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       let out = store.entityList();
       if (q.filter?.hostile !== undefined) {
         const want = evalExpr(q.filter.hostile, ctx);
-        if (typeof want !== 'boolean') return undefined;
-        out = out.filter((e) => e.hostile === want);
+        if (want !== null) {
+          if (typeof want !== 'boolean') return undefined;
+          out = out.filter((e) => e.hostile === want);
+        }
       }
       if (q.filter?.type !== undefined) {
         const want = evalExpr(q.filter.type, ctx);
-        if (typeof want !== 'string') return undefined;
-        out = out.filter((e) => e.type === normalizeId(want));
+        if (want !== null) {
+          if (typeof want !== 'string') return undefined;
+          out = out.filter((e) => e.type === normalizeId(want));
+        }
       }
       if (q.filter?.radius !== undefined) {
-        const r = num(evalExpr(q.filter.radius, ctx));
-        if (r === undefined) return undefined;
-        out = out.filter((e) => entityDistance(self.pos, e.pos) <= r);
+        const raw = evalExpr(q.filter.radius, ctx);
+        if (raw !== null) {
+          const r = num(raw);
+          if (r === undefined) return undefined;
+          out = out.filter((e) => entityDistance(self.pos, e.pos) <= r);
+        }
       }
       if (q.filter?.inFovDeg !== undefined) {
-        const fov = num(evalExpr(q.filter.inFovDeg, ctx));
-        if (fov === undefined) return undefined;
-        out = out.filter((e) => entityAngle(self, e.pos) <= fov);
+        const raw = evalExpr(q.filter.inFovDeg, ctx);
+        if (raw !== null) {
+          const fov = num(raw);
+          if (fov === undefined) return undefined;
+          out = out.filter((e) => entityAngle(self, e.pos) <= fov);
+        }
       }
       const sortBy = q.sortBy ?? 'dist';
       if (sortBy === 'angle') {

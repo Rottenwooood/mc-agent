@@ -31,6 +31,7 @@ import {
   DEFAULT_ACTION_BUDGET,
   invSlotToMenuSlot,
   isUnknown,
+  matchBlockSelector,
   normalizeId,
   receiptCodeToReason,
   resolveActionBudget,
@@ -657,11 +658,11 @@ export class L1Kernel {
 
   // ---- watches ----
 
-  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean): ActionResult {
+  addWatch(id: string, spec: WatchSpec, policy?: 'notify' | 'preempt', once?: boolean, trigger?: 'edge' | 'level'): ActionResult {
     if (!this.deps.store.isFresh()) return this.fail('watch.add', 'insufficient_evidence', 'observation stale');
     if (spec.kind === 'session') {
-      if (policy !== undefined || once !== undefined) {
-        return this.fail('watch.add', 'precondition_failed', 'session rules do not accept policy/once');
+      if (policy !== undefined || once !== undefined || trigger !== undefined) {
+        return this.fail('watch.add', 'precondition_failed', 'session rules do not accept policy/once/trigger');
       }
       if (this.deps.watchers.has(id)) return this.fail('watch.add', 'precondition_failed', `watch already exists: ${id}`);
       try {
@@ -672,11 +673,24 @@ export class L1Kernel {
     }
     if (this.deps.sessionRules.has(id)) return this.fail('watch.add', 'precondition_failed', `watch already exists: ${id}`);
     try {
-      const record = this.deps.watchers.add(id, spec, policy ?? 'notify', once ?? true);
+      const record = this.deps.watchers.add(id, spec, policy ?? 'notify', once ?? true, trigger ?? 'edge');
       return this.ok('watch.add', record, true);
     } catch (e) {
       return this.fail('watch.add', 'precondition_failed', String((e as Error)?.message ?? e));
     }
+  }
+
+  /** Push a scoped guard set onto GuardEngine; returns handle to inspect trip and pop scope. */
+  pushGuardScope(
+    id: string,
+    guards: GuardSpec[],
+    vars?: ReadonlyMap<string, unknown>,
+  ): { pop: () => void; trip: () => GuardTrip | undefined } {
+    const pop = this.deps.guards.pushScope({ id, guards, ...(vars ? { vars } : {}) });
+    return {
+      pop,
+      trip: () => this.deps.guards.tripForScope(id),
+    };
   }
 
   removeWatch(id?: string): ActionResult {
@@ -1183,11 +1197,7 @@ export function resolveTarget(store: WorldStore, target: Target): Vec3 | undefin
 }
 
 function matchesSelector(store: WorldStore, selector: TagSelector, id: string): boolean {
-  const normalized = normalizeId(id);
-  if (selector.kind === 'block') return normalized === normalizeId(selector.id);
-  if (selector.kind === 'any_of') return selector.ids.some((x) => normalizeId(x) === normalized);
-  const tags = store.tags?.value.blocks?.[selector.tag] ?? [];
-  return tags.some((x) => normalizeId(x) === normalized);
+  return matchBlockSelector(id, selector, store.tags?.value.blocks) === true;
 }
 
 function directionDelta(dir: string): Vec3 {

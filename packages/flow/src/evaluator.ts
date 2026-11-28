@@ -7,13 +7,14 @@ import type {
   FlowProgram,
   FailureReason,
   GuardSpec,
+  GuardTemplate,
   ParamSchema,
   ReportMode,
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { DELAYED_ACTION_ARGS, deltaHasChange, validateFlowParams } from '@mc-agent/schema';
-import { ActionBudgetExceededError, evalExpr, evalTri, type BodyLease, type GuardEngine, type LeasePriority } from '@mc-agent/kernel';
+import { bindExprVars, DELAYED_ACTION_ARGS, deltaHasChange, normalizeGuardSpec, validateFlowParams } from '@mc-agent/schema';
+import { ActionBudgetExceededError, evalExpr, evalTri, type BodyLease, type GuardEngine, type GuardTrip, type LeasePriority } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
 import type { RawExecutionResult } from '@mc-agent/stdlib';
@@ -35,6 +36,7 @@ export const DEFAULT_FLOW_HARD_LIMIT: Required<FlowBudget> = Object.freeze({
 interface ExecOutcome {
   result?: FlowActionResult;
   failed?: boolean;
+  halted?: boolean;
   reason?: string;
 }
 
@@ -51,57 +53,29 @@ export interface FlowEvaluatorOptions {
   diff?: StateDiffEngine;
   /** Internal cleanup/onTrip authorization supplied by the assembly layer. */
   internalScope?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Resolve GuardInput (inline GuardSpec or `{ ref, params }`) into GuardSpec[]. */
+  resolveGuards?: (inputs: readonly unknown[]) => GuardSpec[];
+  /** Look up an active GuardTemplate by name during static validation. */
+  resolveGuardTemplate?: (name: string) => GuardTemplate | undefined;
 }
 
-
-
-function literalExpr(value: unknown): unknown {
-  if (Array.isArray(value)) return { array: value.map((item) => literalExpr(item)) };
-  if (value && typeof value === 'object') {
-    const object: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) object[key] = literalExpr(item);
-    return { object };
-  }
-  return value;
-}
-
-function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }, bound = new Set<string>()): unknown {
-  if (Array.isArray(value)) return value.map((item) => bindLexical(item, ctx, bound));
-  if (!value || typeof value !== 'object') return value;
-  const record = value as Record<string, unknown>;
-  if (Object.keys(record).length === 1 && typeof record.var === 'string') {
-    const root = record.var.split('.')[0]!;
-    return bound.has(root) ? value : literalExpr(evalExpr({ var: record.var }, ctx));
-  }
+function expandDelayTiming(node: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }): unknown {
+  if (Array.isArray(node)) return node.map((item) => expandDelayTiming(item, ctx));
+  if (!node || typeof node !== 'object') return node;
+  const record = node as Record<string, unknown>;
   if (record.kind === 'timer' && typeof record.afterTicks !== 'number') {
     return { ...record, afterTicks: evalExpr(record.afterTicks as Expr, ctx) };
   }
   if (record.kind === 'at_tick' && typeof record.serverTick !== 'number') {
     return { ...record, serverTick: evalExpr(record.serverTick as Expr, ctx) };
   }
-  if (record.kind === 'session') {
-    const rearmScope = new Set(bound);
-    rearmScope.add('previous');
-    rearmScope.add('current');
-    return {
-      ...record,
-      when: bindLexical(record.when, ctx, bound),
-      rearm: bindLexical(record.rearm, ctx, rearmScope),
-      response: bindLexical(record.response, ctx, rearmScope),
-    };
-  }
-  if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by') {
-    const inner = new Set(bound);
-    if (typeof record.as === 'string') inner.add(record.as);
-    return {
-      ...record,
-      source: bindLexical(record.source, ctx, bound),
-      expr: bindLexical(record.expr, ctx, inner),
-    };
-  }
   const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(record)) out[key] = bindLexical(item, ctx, bound);
+  for (const [key, item] of Object.entries(record)) out[key] = expandDelayTiming(item, ctx);
   return out;
+}
+
+function bindLexical(value: unknown, ctx: { store: WorldStore; vars: ReadonlyMap<string, unknown> }, bound = new Set<string>()): unknown {
+  return expandDelayTiming(bindExprVars(value, (name) => evalExpr({ var: name }, ctx), bound), ctx);
 }
 
 export class FlowEvaluator {
@@ -123,12 +97,14 @@ export class FlowEvaluator {
   private activeSignal: AbortSignal = new AbortController().signal;
   private activeLease?: BodyLease;
   private budgetOverride?: Partial<FlowBudget>;
+  private guardsOverride?: unknown[];
+  private readonly haltChecks: Array<() => boolean> = [];
   private runQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: FlowEvaluatorOptions) {
     this.baseActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
     this.knownActions = new Set(this.baseActions);
-    this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name));
+    this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name), opts.resolveGuardTemplate);
     this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
     this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
     this.diff = opts.diff ?? new StateDiffEngine(opts.store);
@@ -149,7 +125,7 @@ export class FlowEvaluator {
     for (const program of programs) {
       if (program.name) candidate.set(program.name, program);
     }
-    const validator = new StaticValidator(this.baseActions, (name) => candidate.get(name));
+    const validator = new StaticValidator(this.baseActions, (name) => candidate.get(name), this.opts.resolveGuardTemplate);
     return programs.map((program) => validator.validate(program));
   }
 
@@ -177,17 +153,27 @@ export class FlowEvaluator {
     return this.flows.delete(name);
   }
 
-  async run(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', budget?: Partial<FlowBudget>, initialHud?: AmbientHud, priority: LeasePriority = 3): Promise<CompoundActionResult> {
+  async run(
+    program: FlowProgram | string,
+    params: Record<string, unknown> = {},
+    report: ReportMode = 'detail',
+    budget?: Partial<FlowBudget>,
+    initialHud?: AmbientHud,
+    priority: LeasePriority = 3,
+    guards?: unknown[],
+  ): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;
     this.runQueue = new Promise<void>((resolve) => { release = resolve; });
     await prev.catch(() => {});
     try {
       this.budgetOverride = budget;
+      this.guardsOverride = guards;
       if (initialHud) this.hud = initialHud;
       return await this.runNow(program, params, report, priority);
     } finally {
       this.budgetOverride = undefined;
+      this.guardsOverride = undefined;
       release();
     }
   }
@@ -291,7 +277,17 @@ export class FlowEvaluator {
         }
       }
       const checkpoint = this.checkpoint();
-      const outcome = await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
+      let topGuards: GuardSpec[] | undefined;
+      if (this.guardsOverride && this.guardsOverride.length > 0) {
+        try {
+          topGuards = this.resolveGuardList(this.guardsOverride);
+        } catch (e) {
+          return this.failResult(prog.name ?? 'flow.run', 'precondition_failed', String((e as Error)?.message ?? e));
+        }
+      }
+      const outcome = topGuards && topGuards.length > 0
+        ? await this.execGuardScope(`flow:${prog.name ?? 'flow.run'}:top`, topGuards, undefined, prog.steps, vars, prog.name ?? 'flow.run')
+        : await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
       if (outcome.result) this.mergeHud(outcome.result);
       if (outcome.failed || this.activeSignal.aborted || (outcome.result && !actionSucceeded(outcome.result))) {
         const result = outcome.result;
@@ -333,6 +329,9 @@ export class FlowEvaluator {
   private async execSteps(stmts: Stmt[], vars: Map<string, unknown>, tool: string): Promise<ExecOutcome> {
     let lastResult: FlowActionResult | undefined;
     for (const stmt of stmts) {
+      if (this.haltChecks.some((fn) => fn())) {
+        return { halted: true, ...(lastResult ? { result: lastResult } : {}) };
+      }
       if (this.cancelled || this.activeSignal.aborted) {
         return { failed: true, reason: interruptionReason(undefined, this.activeSignal) };
       }
@@ -351,7 +350,11 @@ export class FlowEvaluator {
           if (!this.flows.has(out.result.tool) && isPositiveEvidence(out.result)) this.positive = true;
         }
       }
+      if (out.halted) return out;
       if (unsuccessful) return out;
+      if (this.haltChecks.some((fn) => fn())) {
+        return { halted: true, ...(lastResult ? { result: lastResult } : {}) };
+      }
     }
     return lastResult ? { result: lastResult } : {};
   }
@@ -425,13 +428,14 @@ export class FlowEvaluator {
           let attempt = 0;
           for (;;) {
             const out = await this.execSteps(stmt.body, inner, tool);
-            if (isInterruption(out, this.activeSignal)) return out;
+            if (out.halted || isInterruption(out, this.activeSignal)) return out;
             if (!out.failed && (!out.result || actionSucceeded(out.result))) break;
             if (stmt.onItemFail === 'continue') break;
             if (stmt.onItemFail === 'retry' && attempt < Math.min(3, stmt.maxRetries ?? 0)) { attempt += 1; continue; }
             if (stmt.onItemFail === 'abort' || stmt.onItemFail === undefined) return out;
             break;
           }
+          if (this.haltChecks.some((fn) => fn())) return { halted: true };
           if (stmt.onItemFail === 'continue') continue;
         }
         return {};
@@ -440,9 +444,10 @@ export class FlowEvaluator {
         const max = Number(evalExpr(stmt.maxIters, { store: this.opts.store, vars }));
         if (!Number.isFinite(max)) return { failed: true, reason: 'precondition_failed' };
         for (let i = 0; i < max; i += 1) {
+          if (this.haltChecks.some((fn) => fn())) return { halted: true };
           if (stmt.until && evalTri(stmt.until, { store: this.opts.store, vars }) === true) return {};
           const out = await this.execSteps(stmt.body, vars, tool);
-          if (out.failed || (out.result && !actionSucceeded(out.result))) return out;
+          if (out.halted || out.failed || (out.result && !actionSucceeded(out.result))) return out;
         }
         return {};
       }
@@ -480,38 +485,23 @@ export class FlowEvaluator {
       case 'guard': {
         const extra = stmt.extraInvariants ? evalExpr(stmt.extraInvariants, { store: this.opts.store, vars }) : [];
         if (stmt.extraInvariants && !Array.isArray(extra)) return { failed: true, reason: 'precondition_failed' };
-        const guards: GuardSpec[] = [...stmt.invariants, ...(extra as unknown[]).filter(isGuard)];
-        const id = `flow:${tool}:${this.steps}`;
-        const pop = this.opts.guards?.pushScope({ id, guards, vars });
-        let popped = false;
-        const closeScope = (): void => {
-          if (popped) return;
-          popped = true;
-          pop?.();
-        };
-        try {
-          const out = await this.execSteps(stmt.body, vars, tool);
-          const unsafe = this.opts.guards?.safetyCheck();
-          const detail = out.result?.reasonDetail;
-          const localGuardTrip = out.result?.reason === 'guard_tripped' &&
-            (!detail || detail.startsWith(`${id}/`) || detail.startsWith(`${id}:`));
-          const localSafetyTrip = out.failed && unsafe !== undefined && !unsafe.safe &&
-            (unsafe.detail?.startsWith(`${id}/`) === true);
-          const tripped = localGuardTrip || localSafetyTrip;
-          if (tripped) {
-            // The triggering scope must not block its own onTrip rescue; other scopes and
-            // the kernel safety baseline remain active.
-            closeScope();
-            if (stmt.onTrip) await this.cleanup(stmt.onTrip, vars, tool);
-            const result = out.result
-              ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const }
-              : undefined;
-            return { ...out, failed: true, reason: 'guard_tripped', ...(result ? { result } : {}) };
+        const evaluatedInvariants = stmt.invariants.map((g) => {
+          if ('ref' in g && g.params) {
+            const boundParams = Object.fromEntries(
+              Object.entries(g.params).map(([k, v]) => [k, evalExpr(v as Expr, { store: this.opts.store, vars })]),
+            );
+            return { ...g, params: boundParams };
           }
-          return out;
-        } finally {
-          closeScope();
+          return g;
+        });
+        let guards: GuardSpec[];
+        try {
+          guards = this.resolveGuardList([...evaluatedInvariants, ...(Array.isArray(extra) ? extra : [])]);
+        } catch {
+          return { failed: true, reason: 'precondition_failed' };
         }
+        const id = `flow:${tool}:${this.steps}`;
+        return this.execGuardScope(id, guards, stmt.onTrip, stmt.body, vars, tool);
       }
       case 'try': {
         let out: ExecOutcome = {};
@@ -532,6 +522,74 @@ export class FlowEvaluator {
         return out;
       }
     }
+  }
+
+  /** Execute a Flow body under a guard scope, distinguishing emergency `trip` from clean `halt`. */
+  private async execGuardScope(
+    id: string,
+    guards: GuardSpec[],
+    onTrip: Stmt[] | undefined,
+    body: Stmt[],
+    vars: Map<string, unknown>,
+    tool: string,
+  ): Promise<ExecOutcome> {
+    let localTrip: GuardTrip | undefined;
+    const unsubTrip = this.opts.guards?.onGuardTrip((trip) => {
+      if (trip.scopeId === id) localTrip = trip;
+    });
+    const haltCheck = (): boolean => (localTrip ?? this.opts.guards?.tripForScope(id))?.mode === 'halt' && !this.activeSignal.aborted;
+    this.haltChecks.push(haltCheck);
+    const pop = this.opts.guards?.pushScope({ id, guards, vars });
+    let popped = false;
+    const closeScope = (): void => {
+      if (popped) return;
+      popped = true;
+      pop?.();
+    };
+    try {
+      const out = await this.execSteps(body, vars, tool);
+      const trip = localTrip ?? this.opts.guards?.tripForScope(id);
+      if (!this.activeSignal.aborted && trip?.mode === 'halt') {
+        closeScope();
+        const prevData = out.result?.data && typeof out.result.data === 'object'
+          ? out.result.data as Record<string, unknown>
+          : {};
+        return {
+          result: this.raw(tool, this.positive ? 'pass' : 'no_op', 'completed', {
+            ...prevData,
+            haltedBy: { guardId: trip.guardId, detail: trip.detail },
+          }),
+        };
+      }
+      const unsafe = this.opts.guards?.safetyCheck();
+      const detail = out.result?.reasonDetail;
+      const localGuardTrip = out.result?.reason === 'guard_tripped' &&
+        (!detail || detail.startsWith(`${id}/`) || detail.startsWith(`${id}:`));
+      const localSafetyTrip = out.failed && unsafe !== undefined && !unsafe.safe &&
+        (unsafe.detail?.startsWith(`${id}/`) === true);
+      if (trip || localGuardTrip || localSafetyTrip) {
+        // The triggering scope must not block its own onTrip rescue; other scopes and
+        // the kernel safety baseline remain active.
+        closeScope();
+        if (onTrip) await this.cleanup(onTrip, vars, tool);
+        const result = out.result
+          ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const }
+          : undefined;
+        return { ...out, failed: true, reason: 'guard_tripped', ...(result ? { result } : {}) };
+      }
+      return out;
+    } finally {
+      const idx = this.haltChecks.lastIndexOf(haltCheck);
+      if (idx >= 0) this.haltChecks.splice(idx, 1);
+      unsubTrip?.();
+      closeScope();
+    }
+  }
+
+  private resolveGuardList(inputs: readonly unknown[]): GuardSpec[] {
+    return this.opts.resolveGuards
+      ? this.opts.resolveGuards(inputs)
+      : inputs.map((g) => normalizeGuardSpec(g));
   }
 
   /** Execute recovery/finally with a fresh, short budget and a non-aborted cleanup signal. */

@@ -9,12 +9,14 @@ import type { BodyLease } from './lease.js';
 import { RuleRuntime } from './rules.js';
 
 export type WatchPolicy = 'notify' | 'preempt';
+export type WatchTrigger = 'edge' | 'level';
 
 export interface WatchRegistration {
   id: string;
   spec: OrdinaryWatchSpec;
   policy: WatchPolicy;
   once: boolean;
+  trigger?: WatchTrigger;
 }
 
 export interface WatchDescription extends WatchRegistration {
@@ -84,18 +86,25 @@ export class WatcherManager {
     return this.watches.has(id);
   }
 
-  add(id: string, spec: OrdinaryWatchSpec, policy: WatchPolicy = 'notify', once = true): WatchDescription {
+  add(
+    id: string,
+    spec: OrdinaryWatchSpec,
+    policy: WatchPolicy = 'notify',
+    once = true,
+    trigger: WatchTrigger = 'edge',
+  ): WatchDescription {
     if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
-    const record: WatchDescription = { id, spec, policy, once, createdAtTick: this.store.serverTick, fired: false };
-    // Arm predicate and composite watchers at their current level: a furnace that is
-    // already dark before ignition must not consume its one-shot immediately. Timer and
-    // at_tick watchers stay unarmed so an already-expired timer still fires immediately.
-    record.lastValue = spec.kind === 'timer' || spec.kind === 'at_tick'
+    const record: WatchDescription = { id, spec, policy, once, trigger, createdAtTick: this.store.serverTick, fired: false };
+    // Arm edge watchers at their current level so an already-true condition waits for a
+    // rising transition. Level watchers and timer/at_tick stay unarmed and fire immediately
+    // if already satisfied.
+    const arm = trigger !== 'level';
+    record.lastValue = !arm || spec.kind === 'timer' || spec.kind === 'at_tick'
       ? undefined
       : this.evaluateSpec(spec, record, this.store.serverTick);
     if (spec.kind === 'any_of') {
       record.lastBranches = flattenLeaves(spec).map((branch) =>
-        branch.kind === 'timer' || branch.kind === 'at_tick'
+        !arm || branch.kind === 'timer' || branch.kind === 'at_tick'
           ? undefined
           : this.evaluateSpec(branch, record, this.store.serverTick));
     }
@@ -200,7 +209,7 @@ export class WatcherManager {
             if (level !== true) return false;
             const branch = leaves[i];
             const timed = branch?.kind === 'timer' || branch?.kind === 'at_tick';
-            return timed ? record.lastBranches?.[i] !== true : record.lastBranches?.[i] === false;
+            return (timed || record.trigger === 'level') ? record.lastBranches?.[i] !== true : record.lastBranches?.[i] === false;
           });
           // Keep the last determined level across an Unknown sample. A lit→unknown→dark
           // sequence must still see the previous lit=false predicate level and fire.

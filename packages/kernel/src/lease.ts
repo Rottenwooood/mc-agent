@@ -65,6 +65,7 @@ function abortFromSignal(signal: AbortSignal): LeaseStepAbortedError {
 
 export class BodyLease {
   private current: LeaseEntry | null = null;
+  private activeStep: LeaseStep | null = null;
   private nextId = 1;
   private transition: Promise<unknown> = Promise.resolve();
   private readonly idleListeners = new Set<(idle: boolean) => void>();
@@ -138,6 +139,20 @@ export class BodyLease {
   }
 
   /**
+   * Abort only the active step and run the 1-tick physical stop barrier without preempting
+   * the enclosing Flow/L2 lease scope (used by `mode: 'halt'` guards).
+   */
+  async haltActiveStep(reason: FailureReason, detail?: string): Promise<void> {
+    if (this.activeStep) {
+      await this.activeStep.cancel(reason, detail);
+      return;
+    }
+    if (this.current) {
+      await this.beginStop();
+    }
+  }
+
+  /**
    * One L1 body step inside the currently held scope. The step gets its own abort signal so
    * until/watchdog can stop only this step; outer guard/stop/budget abort still relays down.
    * A standalone call claims the lease exactly like acquire().
@@ -185,9 +200,11 @@ export class BodyLease {
         return stopRequested;
       },
     };
+    this.activeStep = step;
     try {
       return await fn(controller.signal, step);
     } finally {
+      if (this.activeStep === step) this.activeStep = null;
       owner.controller.signal.removeEventListener('abort', relay);
       if (stopRequested) await stopRequested;
       if (stopError) throw stopError;

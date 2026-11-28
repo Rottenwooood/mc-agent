@@ -159,6 +159,21 @@ const EXPR_LIKE: VSchema = sAnyOf([
   sStr(), sNum(), sBool, sObj({}, { additionalProperties: true }),
 ], 'Expr');
 const ANY_OBJ: VSchema = sObj({}, { additionalProperties: true });
+const GUARD_INPUT: VSchema = sAnyOf([
+  sObj({
+    id: f(sStr(1), true),
+    when: f(EXPR_LIKE, true),
+    onUnknown: f(sEnum(['ignore', 'trip'])),
+    mode: f(sEnum(['trip', 'halt'])),
+  }),
+  sObj({
+    ref: f(sStr(1), true),
+    params: f(sRec()),
+    id: f(sStr(1)),
+    onUnknown: f(sEnum(['ignore', 'trip'])),
+    mode: f(sEnum(['trip', 'halt'])),
+  }),
+], 'GuardSpec|GuardRef');
 
 export const OP_CATALOG: readonly OpContract[] = [
   // ---- obs ----
@@ -225,6 +240,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       maxSteps: f(sNum({ integer: true, min: 1 })),
       maxNodes: f(sNum({ integer: true, min: 1 })),
       thinkTimeoutMs: f(sNum({ integer: true, min: 1 })),
+      guards: f(sArr(GUARD_INPUT)),
       budget: f(ACTION_BUDGET),
     }),
   },
@@ -592,6 +608,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       spec: f(ANY_OBJ, true),
       policy: f(sEnum(['notify', 'preempt'])),
       once: f(sBool),
+      trigger: f(sEnum(['edge', 'level'])),
     }),
   },
   {
@@ -623,6 +640,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       name: f(sStr(1)),
       program: f(ANY_OBJ),
       params: f(sRec()),
+      guards: f(sArr(GUARD_INPUT)),
       budget: f(FLOW_BUDGET),
     }, {
       refine: (o) => ((o.name !== undefined) !== (o.program !== undefined))
@@ -632,13 +650,28 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'flow.define', mcpTool: 'flow__lib', op: 'define',
-    summary: 'Define lib.agent.* FlowProgram as draft.',
-    schema: sObj({ program: f(ANY_OBJ, true) }),
+    summary: 'Define & activate lib.agent.* Flow or lib.guard.* Guard (draft?:true).',
+    schema: sObj({
+      program: f(ANY_OBJ),
+      guard: f(ANY_OBJ),
+      draft: f(sBool),
+    }, {
+      refine: (o) => ((o.program !== undefined) !== (o.guard !== undefined))
+        ? null
+        : 'exactly one of program or guard is required',
+    }),
   },
   {
     name: 'flow.validate', mcpTool: 'flow__lib', op: 'validate',
-    summary: 'Statically validate a FlowProgram.',
-    schema: sObj({ program: f(ANY_OBJ, true) }),
+    summary: 'Statically validate a FlowProgram or GuardTemplate.',
+    schema: sObj({
+      program: f(ANY_OBJ),
+      guard: f(ANY_OBJ),
+    }, {
+      refine: (o) => ((o.program !== undefined) !== (o.guard !== undefined))
+        ? null
+        : 'exactly one of program or guard is required',
+    }),
   },
   {
     name: 'flow.list', mcpTool: 'flow__lib', op: 'list',
@@ -862,6 +895,7 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
         maxSteps: { type: 'integer', minimum: 1 },
         maxNodes: { type: 'integer', minimum: 1 },
         thinkTimeoutMs: { type: 'integer', minimum: 1 },
+        guards: { type: 'array', items: { type: 'object', additionalProperties: true } },
         budget: { type: 'object', additionalProperties: true },
         report,
       },
@@ -876,6 +910,7 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
       name: { type: 'string' },
       program: { type: 'object', additionalProperties: true },
       params: { type: 'object', additionalProperties: true },
+      guards: { type: 'array', items: { type: 'object', additionalProperties: true } },
       budget: { type: 'object', additionalProperties: true },
       report,
     },

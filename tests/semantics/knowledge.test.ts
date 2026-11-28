@@ -10,16 +10,21 @@ const pass = { outcome: 'pass' as const };
 const fail = { outcome: 'fail' as const };
 
 describe('ActionLibrary: online activation gate', () => {
-  it('defines drafts and does not activate them', () => {
+  it('activates immediately on define unless draft:true is passed', () => {
     const lib = new ActionLibrary();
-    const v = lib.define(def('lib.agent.get_wood'));
-    expect(v.version).toBe(1);
-    expect(v.status).toBe('draft');
-    expect(lib.active('lib.agent.get_wood')).toBeUndefined();
+    const immediate = lib.define(def('lib.agent.get_wood'));
+    expect(immediate.version).toBe(1);
+    expect(immediate.status).toBe('active');
+    expect(lib.active('lib.agent.get_wood')?.version).toBe(1);
+
+    const draftOnly = lib.define(def('lib.agent.draft_only'), { draft: true });
+    expect(draftOnly.version).toBe(1);
+    expect(draftOnly.status).toBe('draft');
+    expect(lib.active('lib.agent.draft_only')).toBeUndefined();
   });
 
-  it('activates only after enough real uses with a good pass rate', () => {
-    const lib = new ActionLibrary();
+  it('supports explicit draft + threshold gating when configured', () => {
+    const lib = new ActionLibrary({ thresholds: { minUses: 3, minPassRate: 0.6, recentWindow: 5, minRecentPassRate: 0.6 } });
     lib.define(def('lib.agent.get_wood'));
     lib.record('lib.agent.get_wood', 1, pass);
     expect(lib.evaluate('lib.agent.get_wood', 1).activate).toBe(false);
@@ -31,16 +36,16 @@ describe('ActionLibrary: online activation gate', () => {
     expect(lib.active('lib.agent.get_wood')?.status).toBe('active');
   });
 
-  it('rejects a low pass rate and a degraded recent window', () => {
+  it('rejects a low pass rate and a degraded recent window when thresholds require it', () => {
     const lib = new ActionLibrary({ thresholds: { minUses: 3, minPassRate: 0.9, recentWindow: 5, minRecentPassRate: 0.5 } });
-    lib.define(def('lib.agent.x'));
+    lib.define(def('lib.agent.x'), { draft: true });
     lib.record('lib.agent.x', 1, pass);
     lib.record('lib.agent.x', 1, fail);
     lib.record('lib.agent.x', 1, fail);
     expect(lib.evaluate('lib.agent.x', 1).activate).toBe(false);
 
-    const recent = new ActionLibrary();
-    recent.define(def('lib.agent.y'));
+    const recent = new ActionLibrary({ thresholds: { minUses: 3, minPassRate: 0.6, recentWindow: 5, minRecentPassRate: 0.6 } });
+    recent.define(def('lib.agent.y'), { draft: true });
     for (let i = 0; i < 5; i++) recent.record('lib.agent.y', 1, pass);
     recent.record('lib.agent.y', 1, fail);
     recent.record('lib.agent.y', 1, fail);
@@ -51,16 +56,13 @@ describe('ActionLibrary: online activation gate', () => {
 
 describe('ActionLibrary: rollback lifecycle', () => {
   const activate = (lib: ActionLibrary, name: string, version: number) => {
-    for (let i = 0; i < 3; i++) lib.record(name, version, pass);
     lib.activate(name, version);
   };
 
   it('supersedes the previous active and rolls back to it', () => {
     const lib = new ActionLibrary();
     lib.define(def('lib.agent.build'));
-    activate(lib, 'lib.agent.build', 1);
     lib.define(def('lib.agent.build'));
-    activate(lib, 'lib.agent.build', 2);
     expect(lib.active('lib.agent.build')?.version).toBe(2);
     expect(lib.version('lib.agent.build', 1)!.status).toBe('superseded');
 
@@ -72,14 +74,12 @@ describe('ActionLibrary: rollback lifecycle', () => {
   it('marks rollbackRequired on a regression or two consecutive failures', () => {
     const lib = new ActionLibrary();
     lib.define(def('lib.agent.mine'));
-    activate(lib, 'lib.agent.mine', 1);
     lib.record('lib.agent.mine', 1, { ...fail, regression: true });
     expect(lib.get('lib.agent.mine')!.rollbackRequired?.version).toBe(1);
     lib.rollback('lib.agent.mine', 'regression');
     expect(lib.get('lib.agent.mine')!.rollbackRequired).toBeUndefined();
 
     lib.define(def('lib.agent.mine'));
-    activate(lib, 'lib.agent.mine', 2);
     lib.record('lib.agent.mine', 2, fail);
     lib.record('lib.agent.mine', 2, fail);
     expect(lib.get('lib.agent.mine')!.rollbackRequired?.reason).toContain('consecutive');
@@ -88,17 +88,16 @@ describe('ActionLibrary: rollback lifecycle', () => {
   it('round-trips through JSON and keeps only active programs publishable', () => {
     const lib = new ActionLibrary();
     lib.define(def('lib.agent.get_wood'));
-    activate(lib, 'lib.agent.get_wood', 1);
-    lib.define(def('lib.agent.get_wood'));
+    lib.define(def('lib.agent.get_wood'), { draft: true });
     const restored = ActionLibrary.fromJSON(lib.toJSON());
     expect(restored.active('lib.agent.get_wood')?.version).toBe(1);
     expect(restored.activePrograms().map((v) => v.program.name)).toEqual(['lib.agent.get_wood']);
     expect(restored.version('lib.agent.get_wood')?.status).toBe('draft');
   });
 
-  it('uses sane defaults', () => {
-    expect(DEFAULT_THRESHOLDS.minUses).toBeGreaterThanOrEqual(3);
-    expect(DEFAULT_THRESHOLDS.minPassRate).toBeGreaterThan(0);
+  it('uses immediate-activation defaults with recent window tracking', () => {
+    expect(DEFAULT_THRESHOLDS.minUses).toBe(0);
+    expect(DEFAULT_THRESHOLDS.minPassRate).toBe(0);
     expect(DEFAULT_THRESHOLDS.recentWindow).toBeGreaterThanOrEqual(3);
   });
 });
@@ -145,13 +144,13 @@ describe('ActionLibrary: bounded evidence without per-run history', () => {
     expect(lib.history('lib.agent.evidence')).toHaveLength(initialHistory);
   });
 
-  it('does not promote on unknown/no-op evidence and preserves rollback state', () => {
-    const lib = new ActionLibrary();
+  it('does not promote on unknown/no-op evidence with strict thresholds and preserves rollback state', () => {
+    const lib = new ActionLibrary({ thresholds: { minUses: 3, minPassRate: 0.6, recentWindow: 5, minRecentPassRate: 0.6 } });
     lib.define(def('lib.agent.unknown'));
     for (let i = 0; i < 3; i++) lib.record('lib.agent.unknown', 1, unknown);
     expect(lib.evaluate('lib.agent.unknown', 1).activate).toBe(false);
 
-    lib.define(def('lib.agent.rollback'));
+    lib.define(def('lib.agent.rollback'), { draft: true });
     for (let i = 0; i < 3; i++) lib.record('lib.agent.rollback', 1, pass);
     lib.activate('lib.agent.rollback', 1);
     lib.record('lib.agent.rollback', 1, fail);
@@ -215,5 +214,77 @@ describe('ActionLibrary: bounded evidence without per-run history', () => {
     expect(loaded.get('lib.std.staircase_down')?.rollbackRequired).toBeUndefined();
     expect(loaded.retire('lib.std.staircase_down', 'blocked')).toBe(false);
     expect(loaded.toJSON().actions).toEqual([]);
+  });
+});
+
+describe('ActionLibrary: standalone GuardTemplate lifecycle & resolution', () => {
+  it('defines, activates, resolves refs, rolls back, retires, and excludes builtins from JSON', () => {
+    const lib = new ActionLibrary();
+    lib.installBuiltinGuard({
+      name: 'lib.guard.entity_near',
+      params: {
+        radius: { kind: 'number', default: 8 },
+        hostile: { kind: 'boolean', nullable: true },
+      },
+      guard: {
+        id: 'entity_near',
+        mode: 'trip',
+        when: {
+          op: '==',
+          args: [
+            { op: 'len', args: [{ query: { kind: 'entities', filter: { hostile: { var: 'hostile' }, radius: { var: 'radius' } } } }] },
+            0,
+          ],
+        },
+      },
+    });
+
+    const userGuard = lib.defineGuard({
+      name: 'lib.guard.min_hp',
+      params: { minHp: { kind: 'integer', default: 10 } },
+      guard: {
+        id: 'min_hp',
+        mode: 'trip',
+        when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, { var: 'minHp' }] },
+      },
+    });
+    expect(userGuard.status).toBe('active');
+    expect(lib.activeGuard('lib.guard.min_hp')?.version).toBe(1);
+
+    const draftGuard = lib.defineGuard({
+      name: 'lib.guard.min_hp',
+      params: { minHp: { kind: 'integer', default: 14 } },
+      guard: {
+        id: 'min_hp',
+        mode: 'halt',
+        when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, { var: 'minHp' }] },
+      },
+    }, { draft: true });
+    expect(draftGuard.status).toBe('draft');
+    expect(lib.activeGuard('lib.guard.min_hp')?.version).toBe(1);
+
+    lib.activateGuard('lib.guard.min_hp', 2);
+    expect(lib.activeGuard('lib.guard.min_hp')?.version).toBe(2);
+
+    const resolved = lib.resolveGuards([
+      { ref: 'lib.guard.entity_near', params: { hostile: true }, mode: 'halt' },
+      { ref: 'lib.guard.min_hp', params: { minHp: 12 } },
+      { ref: 'lib.guard.min_hp', params: { minHp: 6 } },
+    ]);
+    expect(resolved).toHaveLength(3);
+    expect(resolved[0]).toMatchObject({ id: 'entity_near', mode: 'halt' });
+    expect(resolved[1]).toMatchObject({ id: 'min_hp', mode: 'halt' });
+    expect(resolved[2]).toMatchObject({ id: 'min_hp#1', mode: 'halt' });
+
+    const persisted = JSON.parse(JSON.stringify(lib.toJSON()));
+    expect(persisted.guards.map((g: { name: string }) => g.name)).toEqual(['lib.guard.min_hp']);
+    const restored = ActionLibrary.fromJSON(persisted);
+    expect(restored.activeGuard('lib.guard.min_hp')?.version).toBe(2);
+
+    expect(lib.rollbackGuard('lib.guard.min_hp', 'revert')).toBe(true);
+    expect(lib.activeGuard('lib.guard.min_hp')?.version).toBe(1);
+    expect(lib.retireGuard('lib.guard.min_hp', 'done')).toBe(true);
+    expect(lib.activeGuard('lib.guard.min_hp')).toBeUndefined();
+    expect(lib.retireGuard('lib.guard.entity_near', 'builtin')).toBe(false);
   });
 });

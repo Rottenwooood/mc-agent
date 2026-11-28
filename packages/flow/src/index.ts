@@ -19,6 +19,13 @@ export {
   REFLEX_SURVIVAL,
 } from './stdlibFlows.js';
 
+export {
+  STDLIB_GUARDS,
+  GUARD_CLIFF_AHEAD,
+  GUARD_EXPOSED_BLOCK,
+  GUARD_ENTITY_NEAR,
+} from './stdlibGuards.js';
+
 import type { FlowEvaluator } from './evaluator.js';
 import { STDLIB_FLOWS } from './stdlibFlows.js';
 

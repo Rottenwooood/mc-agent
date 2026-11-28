@@ -19,8 +19,12 @@ export interface FlowActionInvoker {
 export class KernelActionInvoker implements FlowActionInvoker {
   private readonly l2: StdlibActions;
 
-  constructor(private readonly kernel: L1Kernel, private readonly world: WorldStore) {
-    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName, kernel.defaults);
+  constructor(
+    private readonly kernel: L1Kernel,
+    private readonly world: WorldStore,
+    resolveGuards?: (inputs: readonly unknown[]) => GuardSpec[],
+  ) {
+    this.l2 = new StdlibActions(kernel, world, kernel.bodyLease, kernel.selfName, kernel.defaults, resolveGuards);
   }
 
   withParentBudget<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T> {
@@ -91,7 +95,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'body.session.respawn': return k.respawn();
       case 'body.session.join': return k.join(a);
       case 'body.session.leave': return k.leave();
-      case 'watch.add': return k.addWatch(String(args.id), args.spec as WatchSpec, args.policy as never, args.once as boolean | undefined);
+      case 'watch.add': return k.addWatch(String(args.id), args.spec as WatchSpec, args.policy as never, args.once as boolean | undefined, args.trigger as 'edge' | 'level' | undefined);
       case 'watch.remove': return k.removeWatch(args.id as string | undefined);
       case 'watch.list': return k.listWatches();
       case 'watch.await': return k.awaitWatch(args as never, opts.signal);

@@ -4,6 +4,7 @@ import type {
   AmbientHud,
   BlockSpec,
   Face,
+  GuardSpec,
   Hand,
   InvItemStack,
   ItemStackData,
@@ -20,6 +21,7 @@ import {
   invSlotToMenuSlot,
   isUnknown,
   matchBlockSpec,
+  normalizeGuardSpec,
   normalizeId,
   resolveWalkProfile,
   resolveWalkSearch,
@@ -1166,12 +1168,26 @@ export async function goto(
     maxNodes?: number;
     thinkTimeoutMs?: number;
     budget?: ActionBudget;
+    guards?: unknown[];
   },
 ): Promise<RawExecutionResult> {
   const tool = 'act.nav.goto';
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  let resolvedGuards: GuardSpec[] = [];
+  if (args.guards && args.guards.length > 0) {
+    try {
+      resolvedGuards = ctx.resolveGuards
+        ? ctx.resolveGuards(args.guards)
+        : args.guards.map((g) => normalizeGuardSpec(g));
+    } catch (e) {
+      return fail(tool, hud, 'precondition_failed', String((e as Error)?.message ?? e));
+    }
+    if (!ctx.kernel.pushGuardScope) {
+      return fail(tool, hud, 'precondition_failed', 'scoped guards are not supported in this kernel');
+    }
+  }
   let profile: ResolvedWalkProfile;
   let search: { maxNodes: number; thinkTimeoutMs: number };
   try {
@@ -1184,26 +1200,50 @@ export async function goto(
     return fail(tool, hud, 'precondition_failed', String((e as Error)?.message ?? e));
   }
   const range = Math.max(0, args.range ?? 1.5);
-  const walked = await ctx.kernel.walk({ kind: 'cell', pos }, range, {
-    profile,
-    maxNodes: search.maxNodes,
-    thinkTimeoutMs: search.thinkTimeoutMs,
-    ...(args.budget ? { budget: args.budget } : {}),
-  });
-  if (succeeded(walked)) return ok(tool, walked.hud, { resolvedPos: pos, mode: 'pure_walk', profile }, walked.delta);
-  if (walked.reason !== 'no_path') {
-    return {
-      ...walked,
-      tool,
-      hud: walked.hud ?? hud,
+  const initialSelfPos = ctx.store.self?.value?.pos;
+  const scopeId = `nav:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  const guardScope = resolvedGuards.length > 0
+    ? ctx.kernel.pushGuardScope!(scopeId, resolvedGuards)
+    : undefined;
+  const checkHalted = (navMode: 'pure_walk' | 'terrain_nav', currentHud: AmbientHud): RawExecutionResult | undefined => {
+    const trip = guardScope?.trip();
+    if (!trip || trip.mode !== 'halt' || ctx.signal.aborted) return undefined;
+    const curPos = ctx.store.self?.value?.pos;
+    const moved = initialSelfPos !== undefined && curPos !== undefined
+      && Math.hypot(curPos[0] - initialSelfPos[0], curPos[1] - initialSelfPos[1], curPos[2] - initialSelfPos[2]) > 0.1;
+    const data = {
+      resolvedPos: pos,
+      mode: navMode,
+      profile,
+      haltedBy: { guardId: trip.guardId, detail: trip.detail },
     };
-  }
-  if (!args.allowMine && !args.allowBridge) {
-    return {
-      ...fail(tool, walked.hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'pure walk has no path'),
-      ...(walked.evidence ? { evidence: walked.evidence } : {}),
-    };
-  }
+    return moved ? ok(tool, currentHud, data) : noOp(tool, currentHud, data);
+  };
+  try {
+    const earlyHalt = checkHalted('pure_walk', hud);
+    if (earlyHalt) return earlyHalt;
+    const walked = await ctx.kernel.walk({ kind: 'cell', pos }, range, {
+      profile,
+      maxNodes: search.maxNodes,
+      thinkTimeoutMs: search.thinkTimeoutMs,
+      ...(args.budget ? { budget: args.budget } : {}),
+    });
+    if (succeeded(walked)) return ok(tool, walked.hud, { resolvedPos: pos, mode: 'pure_walk', profile }, walked.delta);
+    const walkHalt = checkHalted('pure_walk', walked.hud ?? hud);
+    if (walkHalt) return walkHalt;
+    if (walked.reason !== 'no_path') {
+      return {
+        ...walked,
+        tool,
+        hud: walked.hud ?? hud,
+      };
+    }
+    if (!args.allowMine && !args.allowBridge) {
+      return {
+        ...fail(tool, walked.hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'pure walk has no path'),
+        ...(walked.evidence ? { evidence: walked.evidence } : {}),
+      };
+    }
   // Bounded 3D terrain planner (spec §7.2): A* over observed cells, shared profile/risk rules.
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
@@ -1389,6 +1429,8 @@ export async function goto(
   let cur = startPos;
   for (const next of path.slice(1)) {
     checkActive(ctx);
+    const preStepHalt = checkHalted('terrain_nav', ctx.hud());
+    if (preStepHalt) return preStepHalt;
     let feet = cellStatus(next);
     let head = cellStatus([next[0], next[1] + 1, next[2]]);
     let floor = cellStatus([next[0], next[1] - 1, next[2]]);
@@ -1402,13 +1444,13 @@ export async function goto(
     if (feet.status === 'solid') {
       if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: next }, autoApproach: false, breakThrough: false });
-      if (!succeeded(mined)) return mined;
+      if (!succeeded(mined)) return checkHalted('terrain_nav', mined.hud ?? hud) ?? mined;
       feet = cellStatus(next);
     }
     if (head.status === 'solid') {
       if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain head requires mining but allowMine is false');
       const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] + 1, next[2]] }, autoApproach: false, breakThrough: false });
-      if (!succeeded(mined)) return mined;
+      if (!succeeded(mined)) return checkHalted('terrain_nav', mined.hud ?? hud) ?? mined;
       head = cellStatus([next[0], next[1] + 1, next[2]]);
     }
     if (floor.status === 'open') {
@@ -1416,7 +1458,7 @@ export async function goto(
       const bridgeStack = pickBridgeBlock();
       if (!bridgeStack) return fail(tool, hud, 'no_path', 'no matching bridgeBlocks in inventory');
       const placed = await placeBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] - 1, next[2]] }, block: { id: bridgeStack.item }, autoApproach: false });
-      if (!succeeded(placed)) return placed;
+      if (!succeeded(placed)) return checkHalted('terrain_nav', placed.hud ?? hud) ?? placed;
       floor = cellStatus([next[0], next[1] - 1, next[2]]);
     }
     // Re-observe support/head/feet immediately before dispatching walk using the same policy.
@@ -1443,15 +1485,20 @@ export async function goto(
       ...(args.budget ? { budget: args.budget } : {}),
     });
     if (!succeeded(step)) {
-      return {
+      return checkHalted('terrain_nav', step.hud ?? hud) ?? {
         ...fail(tool, step.hud, step.reason ?? 'no_path', step.reasonDetail ?? 'terrain step failed'),
         ...(step.evidence ? { evidence: step.evidence } : {}),
       };
     }
     cur = next;
   }
+  const postLoopHalt = checkHalted('terrain_nav', ctx.hud());
+  if (postLoopHalt) return postLoopHalt;
   if (!withinRange(cur)) return fail(tool, hud, 'no_path', 'terrain path did not reach the requested range');
   return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav', nodes: visited, profile });
+  } finally {
+    guardScope?.pop();
+  }
 }
 
 export async function craft(

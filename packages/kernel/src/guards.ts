@@ -23,6 +23,9 @@ export interface GuardScope {
 
 export interface GuardTrip {
   guardId: string;
+  key: string;
+  scopeId: string;
+  mode: 'trip' | 'halt';
   detail: string;
 }
 
@@ -37,7 +40,7 @@ export class GuardEngine {
   private readonly scopes: GuardScope[] = [];
   private readonly unknown = new Map<string, number>();
   private readonly unknownTick = new Map<string, number>();
-  private readonly tripped = new Set<string>();
+  private readonly tripped = new Map<string, GuardTrip>();
   private readonly tripSubscribers = new Set<(trip: GuardTrip) => void>();
   private readonly rules: RuleRuntime;
   private readonly ownsRules: boolean;
@@ -101,6 +104,14 @@ export class GuardEngine {
     return this.cfg;
   }
 
+  /** First active tripped guard within `scopeId`, if any. */
+  tripForScope(scopeId: string): GuardTrip | undefined {
+    for (const trip of this.tripped.values()) {
+      if (trip.scopeId === scopeId) return trip;
+    }
+    return undefined;
+  }
+
   /**
    * The one readiness + Scoped safety gate used by L1. Session danger is deliberately
    * not consulted here: a latched survival event must not become a permanent body block.
@@ -114,7 +125,8 @@ export class GuardEngine {
       return { ready: false, safe: false, reason: 'insufficient_evidence', detail: 'self not observed' };
     }
     if (this.tripped.size > 0) {
-      return { ready: true, safe: false, reason: 'guard_tripped', detail: [...this.tripped][0] };
+      const first = this.tripped.values().next().value as GuardTrip | undefined;
+      return { ready: true, safe: false, reason: 'guard_tripped', detail: first?.detail ?? first?.key };
     }
     for (const scope of this.scopes) {
       for (const guard of scope.guards) {
@@ -131,7 +143,9 @@ export class GuardEngine {
     for (const scope of [...this.scopes]) {
       for (const guard of scope.guards) {
         this.observe(
-          `${scope.id}:${guard.id}`,
+          scope.id,
+          guard.id,
+          guard.mode ?? 'trip',
           evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) }),
           guard.onUnknown === 'ignore' ? 'ignore' : 'trip',
           1,
@@ -142,37 +156,45 @@ export class GuardEngine {
   }
 
   private observe(
-    id: string,
+    scopeId: string,
+    guardId: string,
+    mode: 'trip' | 'halt',
     tri: true | false | undefined,
     unknownPolicy: 'trip' | 'ignore',
     priority: LeasePriority,
     detail: string,
   ): void {
+    const key = `${scopeId}:${guardId}`;
     if (tri === true) {
-      this.unknown.delete(id);
-      this.unknownTick.delete(id);
-      this.tripped.delete(id);
+      this.unknown.delete(key);
+      this.unknownTick.delete(key);
+      this.tripped.delete(key);
       return;
     }
     if (tri === false) {
-      this.trip(id, `${detail}: false`, priority);
+      this.trip(scopeId, guardId, mode, `${detail}: false`, priority);
       return;
     }
     if (unknownPolicy === 'ignore') return;
     const tick = this.store.serverTick;
-    if (this.unknownTick.get(id) === tick) return;
-    this.unknownTick.set(id, tick);
-    const count = (this.unknown.get(id) ?? 0) + 1;
-    this.unknown.set(id, count);
-    if (count >= this.cfg.unknownTicks) this.trip(id, `${detail}: unknown for ${count} ticks`, priority);
+    if (this.unknownTick.get(key) === tick) return;
+    this.unknownTick.set(key, tick);
+    const count = (this.unknown.get(key) ?? 0) + 1;
+    this.unknown.set(key, count);
+    if (count >= this.cfg.unknownTicks) this.trip(scopeId, guardId, mode, `${detail}: unknown for ${count} ticks`, priority);
   }
 
-  private trip(id: string, detail: string, priority: LeasePriority): void {
-    // A persistent unsafe scope must also stop a new holder on the next batch.
-    void this.lease.preempt(priority, 'guard_tripped', detail).catch(() => {});
-    if (this.tripped.has(id)) return;
-    this.tripped.add(id);
-    const trip = { guardId: id, detail };
+  private trip(scopeId: string, guardId: string, mode: 'trip' | 'halt', detail: string, priority: LeasePriority): void {
+    // A persistent unsafe scope must stop the active body action immediately.
+    if (mode === 'halt') {
+      void this.lease.haltActiveStep('guard_tripped', detail).catch(() => {});
+    } else {
+      void this.lease.preempt(priority, 'guard_tripped', detail).catch(() => {});
+    }
+    const key = `${scopeId}:${guardId}`;
+    if (this.tripped.has(key)) return;
+    const trip: GuardTrip = { guardId, key, scopeId, mode, detail };
+    this.tripped.set(key, trip);
     try {
       this.onTrip?.(trip);
     } catch {

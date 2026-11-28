@@ -1,6 +1,6 @@
 // @mc-agent/stdlib — L2 white-box standard library (spec §7). L2 talks only to L1 and WorldStore.
 
-import type { ActionBudget, ActionResult, AmbientHud, CompoundActionResult } from '@mc-agent/schema';
+import type { ActionBudget, ActionResult, AmbientHud, CompoundActionResult, GuardSpec } from '@mc-agent/schema';
 import { deltaHasChange, resolveActionBudget, validateOpArgs } from '@mc-agent/schema';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { ActionBudgetExceededError, ActionBudgetInvalidError, LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
@@ -47,6 +47,7 @@ export class StdlibActions {
     private readonly lease?: BodyLease,
     private readonly selfName?: string,
     defaults?: L2Defaults,
+    private readonly resolveGuards?: (inputs: readonly unknown[]) => GuardSpec[],
   ) {
     this.diff = new StateDiffEngine(store);
     this.defaults = defaults ?? kernel.defaults;
@@ -125,6 +126,7 @@ export class StdlibActions {
         ...ctx,
         lease: this.lease,
         ...(this.defaults !== undefined ? { defaults: this.defaults } : {}),
+        ...(this.resolveGuards !== undefined ? { resolveGuards: this.resolveGuards } : {}),
       }, args), (raw) => this.decorateRaw(raw, checkpoint)) as Promise<CompoundActionResult>;
     };
     const execute = (): Promise<CompoundActionResult> => {

@@ -10,12 +10,11 @@ import type {
   MaybeFact,
   ProjectionConfig,
   SelfState,
-  TagTable,
   TagSelector,
   Vec3,
   WatchAlert,
 } from '@mc-agent/schema';
-import { isUnknown, normalizeId, unknown } from '@mc-agent/schema';
+import { isUnknown, matchBlockSelector, normalizeId, unknown } from '@mc-agent/schema';
 import { LOOK_DEFAULTS } from '@mc-agent/schema';
 import type { WorldStore } from './store.js';
 import type {
@@ -373,14 +372,8 @@ export class ObservationProjector {
 
   private _selector(filter: TagSelector | undefined): (spec: BlockSpec) => boolean {
     if (!filter) return () => true;
-    const tags: TagTable | undefined = this.store.tags?.value;
-    const ids = (selector: TagSelector): Set<string> => {
-      if (selector.kind === 'block') return new Set([normalizeId(selector.id)]);
-      if (selector.kind === 'tag') return new Set((tags?.blocks[selector.tag] ?? []).map((id) => normalizeId(id)));
-      return new Set(selector.ids.map((id) => normalizeId(id)));
-    };
-    const allowed = ids(filter);
-    return (spec) => allowed.has(normalizeId(spec.id));
+    const tags = this.store.tags?.value.blocks;
+    return (spec) => matchBlockSelector(spec.id, filter, tags) === true;
   }
 }
 

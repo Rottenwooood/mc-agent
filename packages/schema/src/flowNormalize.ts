@@ -1,7 +1,7 @@
 // The one Expr normalizer (spec §3.5). It only runs at Expr positions and rewrites
 // bare JSON/YAML objects to the explicit { object } form. Reserved-key mixing is rejected.
 
-import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardSpec, type QuerySpec, type SessionResponse, type Stmt, type WatchSpec } from './flow.js';
+import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardInput, type GuardSpec, type GuardTemplate, type QuerySpec, type SessionResponse, type Stmt, type WatchSpec } from './flow.js';
 
 const RESERVED = new Set(['var', 'op', 'query', 'array', 'object']);
 
@@ -55,6 +55,119 @@ export function normalizeExpr(value: unknown, path = 'expr'): Expr {
     return { query: normalizeQuery(value.query, `${path}.query`) };
   }
   return normalizeOp(value, keys, path);
+}
+
+export function literalExpr(value: unknown): Expr {
+  if (Array.isArray(value)) return { array: value.map((item) => literalExpr(item)) };
+  if (value && typeof value === 'object') {
+    const object: Record<string, Expr> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) object[key] = literalExpr(item);
+    return { object };
+  }
+  return value as Expr;
+}
+
+/** Substitute unbound var references in an Expr/WatchSpec while preserving local binder scopes. */
+export function bindExprVars(
+  value: unknown,
+  resolveVar: (name: string) => unknown,
+  bound = new Set<string>(),
+): unknown {
+  if (Array.isArray(value)) return value.map((item) => bindExprVars(item, resolveVar, bound));
+  if (!value || typeof value !== 'object') return value;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length === 1 && typeof record.var === 'string') {
+    const root = record.var.split('.')[0]!;
+    return bound.has(root) ? value : literalExpr(resolveVar(record.var));
+  }
+  if (record.kind === 'session') {
+    const rearmScope = new Set(bound);
+    rearmScope.add('previous');
+    rearmScope.add('current');
+    return {
+      ...record,
+      when: bindExprVars(record.when, resolveVar, bound),
+      rearm: bindExprVars(record.rearm, resolveVar, rearmScope),
+      response: bindExprVars(record.response, resolveVar, rearmScope),
+    };
+  }
+  if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by' || record.op === 'any' || record.op === 'every') {
+    const inner = new Set(bound);
+    if (typeof record.as === 'string') inner.add(record.as);
+    return {
+      ...record,
+      source: bindExprVars(record.source, resolveVar, bound),
+      expr: bindExprVars(record.expr, resolveVar, inner),
+    };
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) out[key] = bindExprVars(item, resolveVar, bound);
+  return out;
+}
+
+export function normalizeGuardSpec(value: unknown, path = 'guard'): GuardSpec {
+  if (!isRecord(value)) throw new ExprNormalizationError(path, 'guard must be an object');
+  onlyKeys(value, Object.keys(value), ['id', 'when', 'onUnknown', 'mode'], path);
+  if (typeof value.id !== 'string' || value.id.length === 0) {
+    throw new ExprNormalizationError(`${path}.id`, 'guard.id must be a non-empty string');
+  }
+  if (value.onUnknown !== undefined && value.onUnknown !== 'ignore' && value.onUnknown !== 'trip') {
+    throw new ExprNormalizationError(`${path}.onUnknown`, 'guard.onUnknown must be ignore or trip');
+  }
+  if (value.mode !== undefined && value.mode !== 'trip' && value.mode !== 'halt') {
+    throw new ExprNormalizationError(`${path}.mode`, 'guard.mode must be trip or halt');
+  }
+  return {
+    id: value.id,
+    when: normalizeExpr(value.when, `${path}.when`),
+    ...(value.onUnknown !== undefined ? { onUnknown: value.onUnknown } : {}),
+    ...(value.mode !== undefined ? { mode: value.mode } : {}),
+  };
+}
+
+export function normalizeGuardInput(value: unknown, path = 'guard'): GuardInput {
+  if (!isRecord(value)) throw new ExprNormalizationError(path, 'guard must be an object');
+  if ('ref' in value) {
+    onlyKeys(value, Object.keys(value), ['ref', 'params', 'id', 'onUnknown', 'mode'], path);
+    if (typeof value.ref !== 'string' || value.ref.length === 0) {
+      throw new ExprNormalizationError(`${path}.ref`, 'guard.ref must be a non-empty string');
+    }
+    if (value.onUnknown !== undefined && value.onUnknown !== 'ignore' && value.onUnknown !== 'trip') {
+      throw new ExprNormalizationError(`${path}.onUnknown`, 'guard.onUnknown must be ignore or trip');
+    }
+    if (value.mode !== undefined && value.mode !== 'trip' && value.mode !== 'halt') {
+      throw new ExprNormalizationError(`${path}.mode`, 'guard.mode must be trip or halt');
+    }
+    if (value.id !== undefined && (typeof value.id !== 'string' || value.id.length === 0)) {
+      throw new ExprNormalizationError(`${path}.id`, 'guard.id must be a non-empty string');
+    }
+    let normalizedParams: Record<string, unknown> | undefined;
+    if (value.params !== undefined) {
+      if (!isRecord(value.params)) throw new ExprNormalizationError(`${path}.params`, 'guard.params must be an object');
+      normalizedParams = {};
+      for (const [k, v] of Object.entries(value.params)) {
+        normalizedParams[k] = normalizeExpr(v, `${path}.params.${k}`);
+      }
+    }
+    return {
+      ref: value.ref,
+      ...(normalizedParams !== undefined ? { params: normalizedParams } : {}),
+      ...(value.id !== undefined ? { id: value.id } : {}),
+      ...(value.onUnknown !== undefined ? { onUnknown: value.onUnknown } : {}),
+      ...(value.mode !== undefined ? { mode: value.mode } : {}),
+    };
+  }
+  return normalizeGuardSpec(value, path);
+}
+
+export function normalizeGuardTemplate(template: GuardTemplate): GuardTemplate {
+  if (!isRecord(template) || typeof template.name !== 'string' || template.name.length === 0) {
+    throw new ExprNormalizationError('guard', 'guard template requires a non-empty name');
+  }
+  return {
+    ...template,
+    guard: normalizeGuardSpec(template.guard, 'guard'),
+  };
 }
 
 export function normalizeFlowProgram(program: FlowProgram): FlowProgram {
@@ -168,10 +281,7 @@ function normalizeStmt(stmt: Stmt, path: string): Stmt {
         ...(stmt.recover ? { recover: stmt.recover.map((s, i) => normalizeStmt(s, `${path}.recover[${i}]`)) } : {}),
       };
     case 'guard': {
-      const invariants: GuardSpec[] = stmt.invariants.map((g, i) => ({
-        ...g,
-        when: normalizeExpr(g.when, `${path}.invariants[${i}].when`),
-      }));
+      const invariants: GuardInput[] = stmt.invariants.map((g, i) => normalizeGuardInput(g, `${path}.invariants[${i}]`));
       return {
         ...stmt,
         invariants,
@@ -195,7 +305,7 @@ function normalizeStmt(stmt: Stmt, path: string): Stmt {
 function normalizeOp(value: Record<string, unknown>, keys: string[], path: string): Expr {
   if (typeof value.op !== 'string') throw new ExprNormalizationError(path, 'op must be a string');
   const op = value.op;
-  if (op === 'map' || op === 'filter' || op === 'sort_by') {
+  if (op === 'map' || op === 'filter' || op === 'sort_by' || op === 'any' || op === 'every') {
     onlyKeys(value, keys, ['op', 'source', 'as', 'expr', 'order'], path);
     if (typeof value.as !== 'string') throw new ExprNormalizationError(path, `${op}.as must be a string`);
     return {
@@ -288,6 +398,13 @@ function normalizeQuery(value: unknown, path: string): QuerySpec {
         anchor: normalizeExpr(value.anchor, `${path}.anchor`),
         size: normalizeExpr(value.size, `${path}.size`),
         ...(value.offset !== undefined ? { offset: normalizeExpr(value.offset, `${path}.offset`) } : {}),
+      };
+    case 'exposed_blocks':
+      onlyKeys(value, Object.keys(value), ['kind', 'match', 'radius'], path);
+      return {
+        kind: 'exposed_blocks',
+        ...(value.match !== undefined ? { match: normalizeExpr(value.match, `${path}.match`) } : {}),
+        ...(value.radius !== undefined ? { radius: normalizeExpr(value.radius, `${path}.radius`) } : {}),
       };
     case 'entities': {
       onlyKeys(value, Object.keys(value), ['kind', 'filter', 'sortBy'], path);

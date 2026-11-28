@@ -7,7 +7,23 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { FlowBudget, FlowProgram, ParamSchema, Stmt } from '@mc-agent/schema';
+import type {
+  FlowBudget,
+  FlowProgram,
+  GuardInput,
+  GuardRef,
+  GuardSpec,
+  GuardTemplate,
+  ParamSchema,
+  Stmt,
+} from '@mc-agent/schema';
+import {
+  bindExprVars,
+  literalExpr,
+  normalizeGuardSpec,
+  normalizeGuardTemplate,
+  validateFlowParams,
+} from '@mc-agent/schema';
 
 export interface ActivationThresholds {
   minUses: number;
@@ -90,16 +106,41 @@ export interface ActivationDecision {
   stats: ActionStats;
 }
 
+export interface GuardVersion {
+  version: number;
+  status: VersionStatus;
+  template: GuardTemplate;
+}
+
+export interface GuardRecord {
+  name: string;
+  description: string;
+  activeVersion: number | null;
+  versions: GuardVersion[];
+  history: ActionHistoryEntry[];
+}
+
+export interface GuardSummary {
+  name: string;
+  description: string;
+  activeVersion: number | null;
+  status: VersionStatus;
+  versions: number;
+  mode: 'trip' | 'halt';
+  params: string[];
+}
+
 export interface ActionLibraryJSON {
   thresholds: ActivationThresholds;
   actions: ActionRecord[];
+  guards?: GuardRecord[];
 }
 
 export const DEFAULT_THRESHOLDS: ActivationThresholds = {
-  minUses: 3,
-  minPassRate: 0.6,
+  minUses: 0,
+  minPassRate: 0,
   recentWindow: 5,
-  minRecentPassRate: 0.6,
+  minRecentPassRate: 0,
 };
 
 const RECENT_CAP = 50;
@@ -125,16 +166,19 @@ function recentPassRate(recent: AttemptOutcome[], window: number): number {
 export class ActionLibrary {
   private readonly actions = new Map<string, ActionRecord>();
   private readonly builtins = new Set<string>();
+  private readonly guards = new Map<string, GuardRecord>();
+  private readonly builtinGuards = new Set<string>();
   private readonly thresholds: ActivationThresholds;
   private readonly path?: string;
 
-  constructor(opts: { thresholds?: Partial<ActivationThresholds>; actions?: ActionRecord[]; path?: string } = {}) {
+  constructor(opts: { thresholds?: Partial<ActivationThresholds>; actions?: ActionRecord[]; guards?: GuardRecord[]; path?: string } = {}) {
     this.thresholds = { ...DEFAULT_THRESHOLDS, ...(opts.thresholds ?? {}) };
     for (const rec of opts.actions ?? []) this.actions.set(rec.name, rec);
+    for (const rec of opts.guards ?? []) this.guards.set(rec.name, rec);
     this.path = opts.path;
   }
 
-  define(input: ActionDefinitionInput): ActionVersion {
+  define(input: ActionDefinitionInput, opts?: { draft?: boolean }): ActionVersion {
     const existing = this.actions.get(input.name);
     const version = existing ? Math.max(...existing.versions.map((v) => v.version)) + 1 : 1;
     const program: FlowProgram = {
@@ -154,11 +198,16 @@ export class ActionLibrary {
       history: [],
     };
     if (input.description) rec.description = input.description;
-    rec.versions.push({ version, status: 'draft', program, stats: emptyStats() });
+    const draftVer: ActionVersion = { version, status: 'draft', program, stats: emptyStats() };
+    rec.versions.push(draftVer);
     rec.history.push({ at: now(), action: 'define', version });
     this.actions.set(input.name, rec);
+    if (opts?.draft !== true && this.thresholds.minUses === 0) {
+      this.activate(input.name, version);
+      return draftVer;
+    }
     this.persist();
-    return rec.versions[rec.versions.length - 1]!;
+    return draftVer;
   }
 
   /** Built-in stdlib flows are active from process start and do not write user evidence. */
@@ -344,25 +393,195 @@ export class ActionLibrary {
     return true;
   }
 
+  // ---- standalone GuardTemplate lifecycle (lib.guard.* & lib.std.*) ----
+
+  installBuiltinGuard(template: GuardTemplate): GuardVersion {
+    const normalized = normalizeGuardTemplate(template);
+    const name = normalized.name;
+    this.builtinGuards.add(name);
+    const ver: GuardVersion = { version: 1, status: 'active', template: normalized };
+    this.guards.set(name, {
+      name,
+      description: normalized.description ?? '',
+      activeVersion: 1,
+      versions: [ver],
+      history: [{ at: now(), action: 'activate', version: 1, reason: 'built-in stdlib guard' }],
+    });
+    return ver;
+  }
+
+  defineGuard(template: GuardTemplate, opts?: { draft?: boolean }): GuardVersion {
+    const normalized = normalizeGuardTemplate(template);
+    const existing = this.guards.get(normalized.name);
+    const version = existing ? Math.max(...existing.versions.map((v) => v.version)) + 1 : 1;
+    const rec: GuardRecord = existing ?? {
+      name: normalized.name,
+      description: normalized.description ?? '',
+      activeVersion: null,
+      versions: [],
+      history: [],
+    };
+    if (normalized.description) rec.description = normalized.description;
+    const ver: GuardVersion = { version, status: 'draft', template: normalized };
+    rec.versions.push(ver);
+    rec.history.push({ at: now(), action: 'define', version });
+    this.guards.set(normalized.name, rec);
+    if (opts?.draft !== true) {
+      this.activateGuard(normalized.name, version);
+      return ver;
+    }
+    this.persist();
+    return ver;
+  }
+
+  activateGuard(name: string, version?: number): GuardVersion | undefined {
+    const rec = this.guards.get(name);
+    if (!rec) return undefined;
+    const v = version !== undefined
+      ? rec.versions.find((x) => x.version === version)
+      : rec.versions[rec.versions.length - 1];
+    if (!v) return undefined;
+    if (rec.activeVersion !== null && rec.activeVersion !== v.version) {
+      const prev = rec.versions.find((x) => x.version === rec.activeVersion);
+      if (prev) prev.status = 'superseded';
+    }
+    v.status = 'active';
+    rec.activeVersion = v.version;
+    rec.history.push({ at: now(), action: 'activate', version: v.version, reason: 'activated guard' });
+    this.persist();
+    return v;
+  }
+
+  getGuard(name: string): GuardRecord | undefined {
+    return this.guards.get(name);
+  }
+
+  guardVersion(name: string, version?: number): GuardVersion | undefined {
+    const rec = this.guards.get(name);
+    if (!rec) return undefined;
+    if (version !== undefined) return rec.versions.find((v) => v.version === version);
+    return rec.versions[rec.versions.length - 1];
+  }
+
+  activeGuard(name: string): GuardVersion | undefined {
+    const rec = this.guards.get(name);
+    if (!rec || rec.activeVersion === null) return undefined;
+    return rec.versions.find((v) => v.version === rec.activeVersion);
+  }
+
+  listGuards(): GuardRecord[] {
+    return [...this.guards.values()];
+  }
+
+  guardSummary(): GuardSummary[] {
+    return this.listGuards().map((rec) => {
+      const active = rec.activeVersion !== null ? rec.versions.find((v) => v.version === rec.activeVersion) : undefined;
+      return {
+        name: rec.name,
+        description: rec.description,
+        activeVersion: rec.activeVersion,
+        status: active?.status ?? 'draft',
+        versions: rec.versions.length,
+        mode: active?.template.guard.mode ?? 'trip',
+        params: Object.keys(active?.template.params ?? {}),
+      };
+    });
+  }
+
+  rollbackGuard(name: string, reason: string): boolean {
+    if (this.builtinGuards.has(name)) return false;
+    const rec = this.guards.get(name);
+    if (!rec) return false;
+    const current = rec.activeVersion;
+    const prev = [...rec.versions]
+      .filter((v) => v.status === 'superseded' && (current === null || v.version < current))
+      .sort((a, b) => b.version - a.version)[0];
+    if (current !== null) {
+      const cv = rec.versions.find((v) => v.version === current);
+      if (cv) cv.status = 'broken';
+    }
+    rec.activeVersion = prev ? prev.version : null;
+    if (prev) prev.status = 'active';
+    rec.history.push({ at: now(), action: 'rollback', version: current ?? 0, reason });
+    this.persist();
+    return true;
+  }
+
+  retireGuard(name: string, reason: string): boolean {
+    if (this.builtinGuards.has(name)) return false;
+    const rec = this.guards.get(name);
+    if (!rec) return false;
+    const version = rec.activeVersion ?? 0;
+    if (rec.activeVersion !== null) {
+      const v = rec.versions.find((x) => x.version === rec.activeVersion);
+      if (v) v.status = 'retired';
+    }
+    rec.activeVersion = null;
+    rec.history.push({ at: now(), action: 'retire', version, reason });
+    this.persist();
+    return true;
+  }
+
+  /** Resolve one inline GuardSpec or named `{ ref, params }` GuardRef into a normalized GuardSpec. */
+  resolveGuard(input: GuardInput): GuardSpec {
+    if (!input || typeof input !== 'object') {
+      throw new Error('guard input must be an object');
+    }
+    if ('ref' in input) {
+      const ref = input as GuardRef;
+      if (typeof ref.ref !== 'string' || ref.ref.length === 0) {
+        throw new Error('guard ref must be a non-empty string');
+      }
+      const active = this.activeGuard(ref.ref);
+      if (!active) throw new Error(`unknown or inactive guard ${ref.ref}`);
+      const merged: Record<string, unknown> = { ...(ref.params ?? {}) };
+      for (const [key, schema] of Object.entries(active.template.params ?? {})) {
+        if (merged[key] === undefined && schema.default !== undefined) merged[key] = schema.default;
+        else if (merged[key] === undefined && schema.nullable) merged[key] = null;
+      }
+      const err = validateFlowParams(active.template.params, merged);
+      if (err) throw new Error(`invalid params for guard ${ref.ref}: ${err}`);
+      const boundWhen = bindExprVars(active.template.guard.when, (path) => lookupParamPath(merged, path));
+      return normalizeGuardSpec({
+        id: ref.id ?? active.template.guard.id ?? active.template.name,
+        when: boundWhen,
+        mode: ref.mode ?? active.template.guard.mode,
+        onUnknown: ref.onUnknown ?? active.template.guard.onUnknown,
+      });
+    }
+    return normalizeGuardSpec(input);
+  }
+
+  resolveGuards(inputs: readonly GuardInput[]): GuardSpec[] {
+    const seen = new Map<string, number>();
+    return inputs.map((input) => {
+      const spec = this.resolveGuard(input);
+      const count = seen.get(spec.id) ?? 0;
+      seen.set(spec.id, count + 1);
+      return count === 0 ? spec : { ...spec, id: `${spec.id}#${count}` };
+    });
+  }
+
   history(name: string): ActionHistoryEntry[] {
-    return this.actions.get(name)?.history ?? [];
+    return this.actions.get(name)?.history ?? this.guards.get(name)?.history ?? [];
   }
 
   toJSON(): ActionLibraryJSON {
     return {
       thresholds: this.thresholds,
       actions: this.list().filter((r) => !this.builtins.has(r.name)),
+      guards: this.listGuards().filter((r) => !this.builtinGuards.has(r.name)),
     };
   }
 
   static fromJSON(data: ActionLibraryJSON): ActionLibrary {
-    return new ActionLibrary({ thresholds: data.thresholds, actions: data.actions });
+    return new ActionLibrary({ thresholds: data.thresholds, actions: data.actions, guards: data.guards });
   }
 
   static load(path: string): ActionLibrary {
     try {
       const data = JSON.parse(readFileSync(path, 'utf8')) as ActionLibraryJSON;
-      return new ActionLibrary({ thresholds: data.thresholds, actions: data.actions, path });
+      return new ActionLibrary({ thresholds: data.thresholds, actions: data.actions, guards: data.guards, path });
     } catch {
       return new ActionLibrary({ path });
     }
@@ -376,4 +595,16 @@ export class ActionLibrary {
   private persist(): void {
     if (this.path) this.save(this.path);
   }
+}
+
+function lookupParamPath(params: Readonly<Record<string, unknown>>, path: string): unknown {
+  const parts = path.split('.');
+  let cur: unknown = params[parts[0]!];
+  for (const part of parts.slice(1)) {
+    if (cur === null || cur === undefined) return undefined;
+    if (Array.isArray(cur)) cur = cur[Number(part)];
+    else if (typeof cur === 'object') cur = (cur as Record<string, unknown>)[part];
+    else return undefined;
+  }
+  return cur;
 }
