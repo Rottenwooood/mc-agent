@@ -352,4 +352,47 @@ describe('MineflayerBodyAdapter', () => {
       expect(r.code).toBe('cancelled');
     }
   });
+
+  it('accepts range=0 walk arrival near target cell center and stops residual motion on miss', async () => {
+    const body = new MineflayerBodyAdapter();
+    let cleared = 0;
+    let pathStopped = 0;
+    const bot: any = {
+      version: '1.20.1',
+      registry: (adapterRequire('minecraft-data') as (v: string) => any)('1.20.1'),
+      entity: { position: new Vec3(25.65, 100, 5.65) },
+      blockAt: () => null,
+      clearControlStates: () => { cleared += 1; },
+      stopDigging: () => {},
+      deactivateItem: () => {},
+      pathfinder: {
+        setMovements: () => {},
+        getPathTo: () => ({ status: 'success', path: [{ x: 25, y: 100, z: 5 }] }),
+        goto: async () => {},
+        stop: () => { pathStopped += 1; },
+      },
+    };
+    attach(body, bot);
+
+    // Distance to corner (25,100,5) is ~0.92 > 0.75, but distance to cell center (25.5,100,5.5) is ~0.21 <= 0.75.
+    const arrived = await body.motion.walk([25, 100, 5], { range: 0 });
+    expect(arrived.accepted).toBe(true);
+    expect(pathStopped).toBe(0);
+
+    bot.entity.position = new Vec3(24.0, 101, 5.5);
+    const missed = await body.motion.walk([25, 100, 5], { range: 0 });
+    expect(missed.accepted).toBe(false);
+    expect(missed.code).toBe('no_path');
+    expect(pathStopped).toBe(1);
+    expect(cleared).toBe(1);
+
+    // Real Mineflayer step-down can resolve goto() on the first falling tick (y=100.92, onGround=false).
+    bot.entity = { position: new Vec3(25.55, 100.92, 5.5), onGround: false };
+    setTimeout(() => {
+      bot.entity.position = new Vec3(25.55, 100, 5.5);
+      bot.entity.onGround = true;
+    }, 30);
+    const landed = await body.motion.walk([25, 100, 5], { range: 0 });
+    expect(landed.accepted).toBe(true);
+  });
 });

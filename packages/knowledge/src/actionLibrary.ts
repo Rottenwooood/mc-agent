@@ -124,6 +124,7 @@ function recentPassRate(recent: AttemptOutcome[], window: number): number {
 
 export class ActionLibrary {
   private readonly actions = new Map<string, ActionRecord>();
+  private readonly builtins = new Set<string>();
   private readonly thresholds: ActivationThresholds;
   private readonly path?: string;
 
@@ -163,23 +164,24 @@ export class ActionLibrary {
   /** Built-in stdlib flows are active from process start and do not write user evidence. */
   installBuiltin(program: FlowProgram): ActionVersion {
     const name = program.name ?? 'lib.std.unnamed';
-    const existing = this.actions.get(name);
-    if (existing?.activeVersion !== null && existing?.activeVersion !== undefined) {
-      return existing.versions.find((v) => v.version === existing.activeVersion)!;
-    }
-    const rec: ActionRecord = existing ?? {
+    const wasBuiltin = this.builtins.has(name);
+    this.builtins.add(name);
+    const prev = wasBuiltin ? this.active(name) : undefined;
+    const version: ActionVersion = {
+      version: 1,
+      status: 'active',
+      program,
+      stats: prev?.stats ?? emptyStats(),
+    };
+    const rec: ActionRecord = {
       name,
       description: program.description ?? '',
-      activeVersion: null,
-      versions: [],
-      history: [],
+      activeVersion: 1,
+      versions: [version],
+      history: [{ at: now(), action: 'activate', version: 1, reason: 'built-in stdlib' }],
     };
-    const version = rec.versions.length === 0 ? 1 : Math.max(...rec.versions.map((v) => v.version)) + 1;
-    rec.versions.push({ version, status: 'active', program, stats: emptyStats() });
-    rec.activeVersion = version;
-    rec.history.push({ at: now(), action: 'activate', version, reason: 'built-in stdlib' });
     this.actions.set(name, rec);
-    return rec.versions[rec.versions.length - 1]!;
+    return version;
   }
 
   get(name: string): ActionRecord | undefined {
@@ -243,6 +245,7 @@ export class ActionLibrary {
     if (attempt.regression) s.regressions += 1;
     s.lastUsedAt = attempt.at ?? now();
 
+    if (this.builtins.has(name)) return;
     const rec = this.actions.get(name)!;
     if (rec.activeVersion === version) {
       const last2 = s.recent.slice(-2);
@@ -308,6 +311,7 @@ export class ActionLibrary {
   }
 
   rollback(name: string, reason: string): boolean {
+    if (this.builtins.has(name)) return false;
     const rec = this.actions.get(name);
     if (!rec) return false;
     const current = rec.activeVersion;
@@ -325,6 +329,7 @@ export class ActionLibrary {
   }
 
   retire(name: string, reason: string): boolean {
+    if (this.builtins.has(name)) return false;
     const rec = this.actions.get(name);
     if (!rec) return false;
     const version = rec.activeVersion ?? 0;
@@ -344,7 +349,10 @@ export class ActionLibrary {
   }
 
   toJSON(): ActionLibraryJSON {
-    return { thresholds: this.thresholds, actions: this.list() };
+    return {
+      thresholds: this.thresholds,
+      actions: this.list().filter((r) => !this.builtins.has(r.name)),
+    };
   }
 
   static fromJSON(data: ActionLibraryJSON): ActionLibrary {

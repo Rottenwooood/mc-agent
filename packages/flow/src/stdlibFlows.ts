@@ -211,7 +211,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
                 { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'floorPos' } } }, block: { object: { id: { var: 'floorBlock' } } }, autoApproach: false }, report: 'compact' },
               ],
             },
-            { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'cell', pos: { var: 'nextFeet' } } }, range: 1 } },
+            { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'cell', pos: { var: 'nextFeet' } } }, range: 0 } },
           ],
         },
         { op: 'call', action: 'act.inv.collect', args: { radius: 6, maxPickups: 16 }, report: 'compact' },

@@ -137,11 +137,22 @@ export class MineflayerBodyAdapter implements BodyPort {
         await raceOp(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
         if (op.signal.aborted) return cancelled();
         // Some mineflayer-pathfinder versions resolve goto with an empty path even when the
-        // final replan failed. The physical position, not the library's status, is the
-        // authority for arrival.
+        // final replan failed, or on the first airborne tick of a step-down. Wait briefly for
+        // gravity to settle before checking physical arrival.
+        for (let i = 0; i < 12 && bot.entity?.onGround === false && !op.signal.aborted; i += 1) {
+          await sleep(50, op.signal);
+        }
+        if (op.signal.aborted) return cancelled();
         const p = bot.entity.position;
-        const reached = Math.hypot(p.x - pos[0], p.y - pos[1], p.z - pos[2]) <= Math.max(0, opts.range) + 0.75;
-        if (!reached) return no('no_path', 'did not reach target');
+        const tol = Math.max(0, opts.range) + 0.75;
+        const cx = Math.floor(pos[0]) + 0.5;
+        const cz = Math.floor(pos[2]) + 0.5;
+        const reached = Math.hypot(p.x - pos[0], p.y - pos[1], p.z - pos[2]) <= tol
+          || Math.hypot(p.x - cx, p.y - pos[1], p.z - cz) <= tol;
+        if (!reached) {
+          this.hardStop();
+          return no('no_path', 'did not reach target');
+        }
         return ok();
       } catch (e) {
         if (op.signal.aborted) return cancelled();

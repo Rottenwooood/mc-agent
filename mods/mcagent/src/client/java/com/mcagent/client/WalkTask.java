@@ -129,8 +129,9 @@ public final class WalkTask extends ControlTask {
         double dz = (next.getZ() + 0.5) - p.getZ();
         double hd = Math.hypot(dx, dz);
         double dy = next.getY() - p.getY();
-        // Advance only when standing near the node: advancing mid-air caused the bouncing.
-        if (hd < 0.7 && Math.abs(dy) < 1.6 && p.onGround()) {
+        // Advance only when standing near the node at its level: advancing while still
+        // overhanging an upper ledge (|dy| >= 1) skips the descent step or causes bouncing.
+        if (hd < 0.7 && Math.abs(dy) < 0.7 && p.onGround()) {
             noteMoved();
             index++;
             nodeTicks = 0;

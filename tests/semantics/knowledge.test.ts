@@ -183,4 +183,37 @@ describe('ActionLibrary: bounded evidence without per-run history', () => {
     expect(restored.version('lib.agent.persist', 1)!.stats.uses).toBe(6);
     expect(restored.history('lib.agent.persist')).toHaveLength(historyBefore);
   });
+
+  it('keeps builtin stdlib flows authoritative over stale persisted JSON without persisting them', () => {
+    const stale = new ActionLibrary();
+    stale.installBuiltin({ name: 'lib.std.staircase_down', steps: [{ op: 'let', name: 'old', value: 1 }] });
+    const persisted = JSON.parse(JSON.stringify(stale.toJSON()));
+    expect(persisted.actions).toEqual([]);
+
+    // Even when a legacy JSON file contains an older lib.std.* entry, installBuiltin overrides it.
+    const legacyJson = {
+      thresholds: DEFAULT_THRESHOLDS,
+      actions: [{
+        name: 'lib.std.staircase_down',
+        description: 'stale',
+        activeVersion: 1,
+        versions: [{
+          version: 1,
+          status: 'active' as const,
+          program: { name: 'lib.std.staircase_down', steps: [{ op: 'let', name: 'stale', value: true }] },
+          stats: { uses: 5, pass: 0, fail: 5, unknown: 0, recent: ['fail' as const, 'fail' as const], repairs: 0, regressions: 0, lastUsedAt: null },
+        }],
+        history: [],
+      }],
+    };
+    const loaded = ActionLibrary.fromJSON(legacyJson);
+    const updatedProgram = { name: 'lib.std.staircase_down', steps: [{ op: 'let', name: 'fresh', value: 2 }] };
+    loaded.installBuiltin(updatedProgram);
+    expect(loaded.active('lib.std.staircase_down')?.program).toEqual(updatedProgram);
+    loaded.record('lib.std.staircase_down', 1, fail);
+    loaded.record('lib.std.staircase_down', 1, fail);
+    expect(loaded.get('lib.std.staircase_down')?.rollbackRequired).toBeUndefined();
+    expect(loaded.retire('lib.std.staircase_down', 'blocked')).toBe(false);
+    expect(loaded.toJSON().actions).toEqual([]);
+  });
 });

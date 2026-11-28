@@ -169,6 +169,11 @@ public final class Nav {
         for (Node n = found; n.parent != null; n = n.parent) {
             path.add(0, n.pos);
         }
+        // If start was unstandable and nearestStandable snapped to s already within goalRange,
+        // return [s] so WalkTask still walks onto s instead of treating empty path as no_path.
+        if (path.isEmpty() && !s.equals(start)) {
+            path.add(s);
+        }
         return path;
     }
 
