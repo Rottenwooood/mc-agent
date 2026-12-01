@@ -110,7 +110,7 @@ mc-agent/
 4. **合法窗口观测（严守非作弊）**：服务端读取 `player.containerMenu`——仅返回玩家**当前已打开窗口**（`containerId == 0` 为玩家背包；`> 0` 为箱子/工作台/熔炉/附魔台/铁砧/村民交易），包含每个槽位的 `menu_slot`、`section`、`inv_index`、光标物品 `carried`，以及窗口可见属性（熔炉 `lit_time`, `lit_duration`, `cooking_progress`, `cooking_total_time`；附魔台 `costs[3], clues[3], levels[3]`；村民 `offers[]`）。未打开的方块容器**绝不提供读取接口**。熔炉那四个原始值在私有 `ContainerData` 里，公开的 `getBurnProgress()` / `getLitProgress()` / `isLit()` 给不出 tick，需一个 `@Accessor("data")` 的只读 mixin 读 `0..3`。
 5. **全量块变更捕获与 Mixin 并发修复**：
 * 删除 `BlockItemPlaceMixin` 中有重入隐患的实例字段 `mcagent$before`，改用 `ThreadLocal<ArrayDeque<BlockState>>` 栈记录玩家放置归因。
-* 新增 `LevelChunkSetBlockMixin`（注入 `LevelChunk#setBlockState`）：凡距离任一在线玩家水平 ≤ 48 格的方块状态变化（含**仅属性变化**如熔炉 `lit: true -> false`、小麦 `age: 6 -> 7`、水流扩散、落沙、爆炸、活塞），先在服务端捕获变化，再经快照/事件共用的 Surface 暴露裁决投影；仅可观测状态进入带规格事件，埋藏状态不得通过 before/after 泄露。暴露邻域失效发 surface_dirty 恢复边界，并由壳维护合并补采。归因表在同 tick 内优先匹配玩家破坏/放置事件以填充 `actor`，其余归为 `actor: "world"`。事件结构体新增 `dimension`（`level.dimension().location()`），同 tick 内同维度同坐标的多次变更合并为一条（保留本 tick **首次** `before` 与**最终** `after`；`before == after` 直接丢弃），防止爆炸/水流冲爆 4096 环形缓冲。
+* `LevelChunkSetBlockMixin` 先捕获在线玩家附近的方块变化（含属性变化），再按与快照共用的玩家连通域判定可观察者。实时事件和回放仅向对应玩家返回，封闭空洞的变化不广播坐标或规格。可观察变化由壳维护合并补采。归因表在同 tick 优先匹配玩家破坏或放置事件，其余为 `actor: "world"`。事件带 `dimension`，同 tick、同维度、同坐标只保留首次 `before` 与最终 `after`；两者相同则丢弃。
 6. **背包与窗口事件的产出**：服务端每 tick 对每个在线玩家的 `Inventory` 与 `player.containerMenu.slots` 做缓存快照对比，槽位或 `carried` 变化即产出 `inventory_changed` / `window_changed` 帧（含 `windowId`、`type`、变化的 `menuSlot` 与前后物品）。这是 `body.window.*` 的权威确认来源，不依赖 S2C 回包。
 7. **权威方块/工具能力**：`/tool_eval` 在服务端主线程对已加载、可观测且与请求期望状态一致的一批坐标，评估玩家实际背包候选及空手。返回基础破坏速度与掉落资格，绑定服务端 epoch、当前状态和同次读取的库存。不得加载区块、泄露埋藏块或自动选择工具；完整接口和有效性条件见 §3.7。
 
@@ -122,7 +122,7 @@ mc-agent/
 | --- | --- | --- |
 | `/health` | `GET` | `{ ok, server_tick, mc, mod_version, event_epoch, event_seq }` |
 | `/tags` | `GET` | 官方 `blocks` / `entities` / `items` 标签表（启动后不变，客户端缓存） |
-| `/snapshot` | `POST` | 单 tick 原子局部快照。`dimension?` 缺省为玩家当前维度；`want` 支持：`self`, `blocks`, `entities`, `inventory`, `window`；`include_props` 默认 `false`，决定 `blocks` 是否附带 `props`。`self` 增加 `vel`, `air`, `max_air`, `feet_cell`, `eye_height`, `max_hp`, `facing`, `block_light`, `sky_light`, `light`, `in_lava`, `in_water`, `day_time`, `weather`, `biome`, `attack_cooldown`, `window_id`, `window_type`, `effects[]`, `main_hand`, `off_hand` |
+| `/snapshot` | `POST` | 单 tick 原子局部快照。`dimension?` 缺省为玩家当前维度；`want` 支持 `self`, `blocks`, `entities`, `inventory`, `window`；`include_props` 决定方块属性是否附带。块观测从玩家眼位起算，只遍历已加载的连通空气与无碰撞流体。空气用 `air_spans: [x,z,yMin,yMax][]` 表达，端点包含；没有证据的格子不等于空气。 |
 | `/events` | `GET` | 游标拉取 `?epoch=E&seq=S&max=N`（断线补齐用）；每条事件带 `dimension` |
 | `/stream` | `GET` | **新增 SSE 长连接** (`text/event-stream`)：`self_tick` 每 tick（20Hz）推送，`block_changed` / `entity_delta` / `inventory_changed` / `window_changed` 有变更即推；变更帧带 `dimension` 与 `(epoch, seq)`（`inventory_changed` / `window_changed` 不含 `dimension`）。独立写线程 + 每连接有界队列，慢连接丢帧并置 `reset_required`，不得占用 `HttpApi` 的请求线程池；支撑 TS 侧实时 `SurfaceShell` 与 `≤150ms`（3 tick）Guard 抢占 |
 | `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；方块命中后把射线终点截到 `BlockHitResult`，再调 `ProjectileUtil.getEntityHitResult(player, from, clippedTo, aabb, filter, distSqr)` 取视线内最近实体（`level.clip` 本身只返回方块）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
@@ -911,7 +911,7 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 2. **`WorldStore`**（唯一内存状态源，挂在 `ResidentRuntime` 实例上）：
 * 持有：`self: Fact<SelfState>`、`inventory: Fact<InvItemStack[]>`、`window: Fact<WindowState>`、`entities: Map<number, EntityFact>`、`tags: TagTable`、`shells: Map<string, SurfaceShell>`（按维度隔离，活跃壳 = `shells.get(self.value.dimension)`）、`discoveries: Map<string, DiscoveryGraph>`、`toolCapabilities: ToolCapabilityCache`。
 * 只读能力出口统一为 `raycast()`、`recipes()`、`scanExtended()`、`toolCapability()` 四条；bootstrap/resync/壳补采属于已有状态维护生命周期，不是供调用方绕行的新 API。四者都封装 `WorldPort`，L2 **不得**直接访问 `WorldPort` 或 HTTP。
-* **`SurfaceShell` 真正投入使用**：每个维度一个壳，维护以玩家为中心 `r=24`（水平）、`h=±16` 的暴露表面壳（`Map<string, ExposedCell>`，含 `BlockSpec` 与暴露面法向 `Face[]`）。由 block_changed 更新已知目标，并合并小窗口暴露补采以更新 3×3×3 邻域；补采沿 WorldStore 的壳维护入口进行，不从未知邻格推断占用。跨区块边界平移补前沿，动作等待相关壳补采确认后才消费新地板等事实。**读取边界固定**：半径 ≤ 24 的 `obs.look` / `TerrainPlanner` / `GuardEngine` 只读内存壳（零 HTTP）；半径 > 24（如显式 `radius: 32`）必须经 `WorldStore.scanExtended()` 发一次 `exposed_only=true` 的 `/snapshot`，并在结果里标 `extended: true`。
+* **`SurfaceShell`**：每维度一个壳，保存暴露格与列压缩空气证据。服务端常规连通域水平半径 24，眼位上下各裁 17 格，并与请求窗口及建造高度相交。块事件可能改变远端连通性，合并补采期间撤销旧壳证据；刷新失败时相关事实为 Unknown，不得以历史块事件恢复占用事实。动作等待相关壳补采后再消费新地板等事实。半径 ≤ 24 的观测和规划只读内存；显式扩展扫描才经 `WorldStore.scanExtended()` 发一次请求并标 `extended: true`。
 
 3. **`HazardRegistry`**（全系统唯一危险判定与危险源登记）：
 * 基于服务端官方 Tag（`minecraft:fire`, `minecraft:campfires`, 伤害源相关标签等）+ 明确流体/伤害块集合（`lava`, `flowing_lava`, `magma_block`, `cactus`, `powder_snow`, `sweet_berry_bush`），统一提供 `isHazard(spec)`、`isFluid(spec)`、`fluidFlowDir(shell, pos)` 与 `sourcesAt(shell, pos)`。`fluidFlowDir` 只按服务端 `fluid.amount` 的梯度算，不读 `props.level`。

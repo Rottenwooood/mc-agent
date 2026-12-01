@@ -23,7 +23,6 @@ try {
   assert.equal((await runtime.bodyPort.session.state()).connected, true);
   await command('fill -12 179 -12 12 179 12 minecraft:stone');
   await command('tp @s 0.5 180 0.5 0 0');
-  await command('difficulty peaceful');
   await command('fill 2 180 -1 10 182 1 minecraft:stone');
   await command('fill 3 181 0 9 181 0 minecraft:air');
   await runtime.start();

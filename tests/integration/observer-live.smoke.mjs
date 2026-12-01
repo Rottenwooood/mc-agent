@@ -264,10 +264,8 @@ async function main() {
   if (dirtLeak.length > 0) fail('stream leaked another player\'s inventory_changed', dirtLeak[0]);
   ok('stream: player routing isolates self_tick and inventory_changed');
 
-  // Structural surface invalidation: a sealed 1-cell cavity changes the exposure of six
-  // neighbours without changing any of them. The server must signal it without leaking
-  // the buried cell's spec, and a fresh snapshot must converge the shell.
-  const [qx, qy, qz] = [p.x + 26, p.y + 6, p.z + 10];
+  // A cavity is private until a passage connects it to the player's air domain.
+  const [qx, qy, qz] = [p.x + 16, p.y + 6, p.z + 8];
   bot.chat(`/fill ${qx - 1} ${qy - 1} ${qz - 1} ${qx + 5} ${qy + 5} ${qz + 5} minecraft:air`);
   await sleep(400);
   bot.chat(`/fill ${qx} ${qy} ${qz} ${qx + 4} ${qy + 4} ${qz + 4} minecraft:stone`);
@@ -289,19 +287,25 @@ async function main() {
   const markDig = frames.length;
   bot.chat(`/setblock ${cavity[0]} ${cavity[1]} ${cavity[2]} minecraft:air`);
   await sleep(700);
-  const dirtyDig = frames.slice(markDig).find((f) => f.event === 'stream_reset' && JSON.parse(f.data).reason === 'surface_dirty');
-  if (!dirtyDig) fail('digging a sealed cavity emitted no surface_dirty signal', frames.slice(markDig).map((f) => f.event));
+  const cavityEvent = (f) => f.event === 'block_changed' && JSON.parse(f.data).pos.join(',') === cavity.join(',');
+  if (frames.slice(markDig).some(cavityEvent)) fail('digging a sealed cavity leaked a block event');
+  const inAir = (snap) => (snap.air_spans ?? []).some(([x, z, low, high]) =>
+    x === cavity[0] && z === cavity[2] && low <= cavity[1] && high >= cavity[1]);
   const afterDig = await cavitySnapshot();
-  const dug = new Set((afterDig.blocks ?? []).map((b) => b.pos.join(',')));
-  for (const n of six) if (!dug.has(n.join(','))) fail('snapshot did not expose a cavity neighbour after digging', { n, count: afterDig.blocks?.length });
-  const markFill = frames.length;
-  bot.chat(`/setblock ${cavity[0]} ${cavity[1]} ${cavity[2]} minecraft:stone`);
+  if (inAir(afterDig) || afterDig.blocks?.length) fail('snapshot leaked sealed cavity');
+  bot.chat(`/fill ${qx} ${cavity[1]} ${cavity[2]} ${cavity[0] - 1} ${cavity[1]} ${cavity[2]} minecraft:air`);
   await sleep(700);
-  const dirtyFill = frames.slice(markFill).find((f) => f.event === 'stream_reset' && JSON.parse(f.data).reason === 'surface_dirty');
-  if (!dirtyFill) fail('filling a sealed cavity emitted no surface_dirty signal', frames.slice(markFill).map((f) => f.event));
+  const opened = await cavitySnapshot();
+  if (!inAir(opened)) fail('connected cavity air absent');
+  const exposed = new Set((opened.blocks ?? []).map((b) => b.pos.join(',')));
+  for (const n of six.filter(([x]) => x >= cavity[0])) {
+    if (!exposed.has(n.join(','))) fail('snapshot did not expose connected cavity face', n);
+  }
+  bot.chat(`/setblock ${qx} ${cavity[1]} ${cavity[2]} minecraft:stone`);
+  await sleep(700);
   const afterFill = await cavitySnapshot();
-  if ((afterFill.blocks ?? []).length !== 0) fail('cavity neighbours still exposed after refilling', afterFill.blocks);
-  ok('stream: sealed cavity dig/fill emits surface_dirty and the shell snapshot converges');
+  if (inAir(afterFill) || afterFill.blocks?.length) fail('sealed cavity evidence was not revoked');
+  ok('snapshot and stream: sealed cavity stays hidden, opens only through a passage, then revokes');
 
   // Submit a furnace that will light and burn out (sapling: 100 ticks).
   bot.chat(`/setblock ${fx} ${fy} ${fz} minecraft:furnace`);

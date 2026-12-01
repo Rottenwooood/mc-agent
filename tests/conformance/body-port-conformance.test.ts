@@ -75,8 +75,8 @@ async function resetArena(backend: Backend): Promise<Vec3> {
   const x = Math.floor(p[0]);
   const y = Math.floor(p[1]);
   const z = Math.floor(p[2]);
-  await command(backend.body, `/fill ${x - 6} ${y - 2} ${z - 6} ${x + 6} ${y + 3} ${z + 6} minecraft:air`);
   await command(backend.body, `/fill ${x - 6} ${y - 1} ${z - 6} ${x + 6} ${y - 1} ${z + 6} minecraft:stone`);
+  await command(backend.body, `/fill ${x - 6} ${y} ${z - 6} ${x + 6} ${y + 3} ${z + 6} minecraft:air`);
   await command(backend.body, `/tp @s ${x + 0.5} ${y} ${z + 0.5}`);
   return [x, y, z];
 }
@@ -154,20 +154,26 @@ describe.skipIf(!ENABLED)('BodyPort conformance C1–C5', () => {
     it(`${backend} C2b_track_stop`, async () => {
       const be = b();
       const [x, y, z] = await resetArena(be);
-      await command(be.body, `/summon minecraft:zombie ${x + 3} ${y} ${z}`);
-      const id = await waitFor(async () => (await entityIds(be.world))[0], 3000);
-      assert(id !== undefined, 'zombie not observed');
-      const tracking = be.body.motion.track(id, 100);
-      await sleep(100);
-      const t0 = Date.now();
-      await be.body.motion.stop();
-      const stopMs = Date.now() - t0;
-      const r = await tracking;
-      await sleep(300);
-      const after = await selfFact(be.world);
-      expect(stopMs).toBeLessThan(1500);
-      expect(r.code).toBe('cancelled');
-      expect(Math.hypot(after.vel[0], after.vel[1], after.vel[2])).toBeLessThan(0.1);
+      const before = new Set(await entityIds(be.world));
+      const tag = `mcagent_conformance_${backend.replace('-', '_')}`;
+      try {
+        await command(be.body, `/summon minecraft:zombie ${x + 3} ${y} ${z} {NoAI:1b,Tags:["${tag}"]}`);
+        const id = await waitFor(async () => (await entityIds(be.world)).find((id) => !before.has(id)), 3000);
+        assert(id !== undefined, 'zombie not observed');
+        const tracking = be.body.motion.track(id, 100);
+        await sleep(100);
+        const t0 = Date.now();
+        await be.body.motion.stop();
+        const stopMs = Date.now() - t0;
+        const r = await tracking;
+        await sleep(300);
+        const after = await selfFact(be.world);
+        expect(stopMs).toBeLessThan(1500);
+        expect(r.code).toBe('cancelled');
+        expect(Math.hypot(after.vel[0], after.vel[1], after.vel[2])).toBeLessThan(0.1);
+      } finally {
+        await command(be.body, `/kill @e[type=minecraft:zombie,tag=${tag}]`);
+      }
     }, 30000);
     it(`${backend} C3_precision_slab`, async () => {
       const be = b();
