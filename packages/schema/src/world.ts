@@ -39,11 +39,14 @@ export interface WorldSnapshot {
   dimension: string;
   self?: SelfState;
   blocks?: Array<{ pos: Vec3; spec: BlockSpec; exposed?: boolean; solid?: boolean }>;
+  airSpans?: AirSpan[];
   entities?: EntityFact[];
   inventory?: InvItemStack[];
   window?: WindowState;
   coverage: Coverage;
 }
+
+export type AirSpan = readonly [x: number, z: number, minY: number, maxY: number];
 
 export interface RaycastResult {
   block?: { pos: Vec3; face: Face; block: BlockSpec; dist: number };
@@ -107,7 +110,31 @@ export interface ToolCapabilityFact {
   caveat: 'base_destroy_speed_only';
 }
 
+export interface SoundEvent {
+  kind: 'sound_event';
+  seq: number;
+  tick: number;
+  dimension: string;
+  soundId: string;
+  category: string;
+  pos: Vec3;
+  dist: number;
+  relDir?: { yaw: number; pitch: number };
+  volume: number;
+}
+
+export interface SystemMessage {
+  kind: 'system_message';
+  seq: number;
+  tick: number;
+  dimension: string;
+  component: unknown;
+  overlay: boolean;
+}
+
 export type StreamFrame =
+  | SoundEvent
+  | SystemMessage
   | { kind: 'self_tick'; tick: number; dimension: string; self: SelfState }
   | { kind: 'block_changed'; seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor: string }
   | { kind: 'inventory_changed'; seq: number; tick: number; slotDiffs: Array<{ invSlot: number; before: ItemStackData | null; after: ItemStackData | null }> }
@@ -121,6 +148,7 @@ export interface SnapshotRequest {
   scope: { kind: 'box'; min: Vec3; max: Vec3 } | { kind: 'egocentric'; radius: number; height?: number };
   want: Array<'self' | 'blocks' | 'entities' | 'inventory' | 'window'>;
   exposedOnly?: boolean;
+  extended?: boolean;
   includeProps?: boolean;
   blockIds?: string[];
   maxItems?: number;

@@ -31,7 +31,8 @@ async function selfPos(world: ObserverWorldPort): Promise<Vec3> {
 async function blockAt(world: ObserverWorldPort, pos: Vec3): Promise<{ id: string; props?: Record<string, string> } | null> {
   const s = await world.snapshot({ scope: { kind: 'box', min: pos, max: pos }, want: ['blocks'], exposedOnly: false, includeProps: true });
   if (isUnknown(s)) throw new Error(s.reason);
-  return s.value.blocks?.[0]?.spec ?? null;
+  return s.value.blocks?.[0]?.spec ?? (s.value.airSpans?.some(([x, z, from, to]) =>
+    x === pos[0] && z === pos[2] && pos[1] >= from && pos[1] <= to) ? { id: 'minecraft:air' } : null);
 }
 
 async function command(body: BodyPort, cmd: string): Promise<void> {

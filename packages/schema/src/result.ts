@@ -1,6 +1,7 @@
 // Frozen result envelope (spec §3.4). Effect and control axes stay independent.
 
 import type { BlockSpec, Direction, ItemStackData, Source, Vec3 } from './core.js';
+import type { SelfState } from './self.js';
 import type { WindowState } from './window.js';
 
 export type EffectStatus = 'pass' | 'fail' | 'no_op' | 'ambiguous' | 'unobservable';
@@ -49,6 +50,9 @@ export interface WatchAlert {
 }
 
 export interface AmbientHud {
+  freeSlots?: number;
+  stuckHint?: SelfState['collision'];
+  sounds?: Array<{ soundId: string; dist: number; relDir?: { yaw: number; pitch: number } }>;
   tick: number;
   observationVersion: ObservationVersion;
   timeOfDay: string;
@@ -76,6 +80,7 @@ export interface AmbientHud {
 }
 
 export interface WorldDelta {
+  systemMessages?: import('./world.js').SystemMessage[];
   span: { fromTick: number; toTick: number; elapsedMs: number };
   blocks: {
     changes: Array<{ pos: Vec3; before: BlockSpec; after: BlockSpec; actor?: string }>;
@@ -163,6 +168,7 @@ export function compactDelta(delta: WorldDelta): WorldDelta {
       : undefined);
   return {
     span: delta.span,
+    ...(delta.systemMessages?.length ? { systemMessages: delta.systemMessages } : {}),
     blocks: { changes: [], ...(truncated ? { truncated } : {}) },
     inventory: { slotDiffs: [], netCounts: delta.inventory.netCounts },
     ...(delta.window

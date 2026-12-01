@@ -106,6 +106,10 @@ export class StateDiffEngine {
       entities,
       self: this._selfDiff(cp.self, self),
     };
+    if (!epochChanged && cp.self?.dimension === self?.dimension) {
+      const messages = this.store.messagesSince(cp.eventSeq, cp.tick);
+      if (messages.length) out.systemMessages = messages;
+    }
     if (epochChanged || out.blocks.truncated) out.incomplete = 'evidence_gap';
     return out;
   }

@@ -3,6 +3,7 @@
 
 import type {
   AmbientHud,
+  AirSpan,
   BlockSpec,
   Box,
   CardinalDir,
@@ -32,12 +33,13 @@ export interface ShellSnapshot {
   tick: number;
   /** Cells inside the requested window (a one-block skirt may have been used for faces). */
   cells: ExposedCell[];
+  airSpans?: AirSpan[];
   truncated: boolean;
 }
 
 /** The shell's only read dependency: an authoritative exposed-only block scan. */
 export interface ShellSource {
-  snapshotBox(dimension: string, box: Box, opts?: { includeProps?: boolean }): Promise<MaybeFact<ShellSnapshot>>;
+  snapshotBox(dimension: string, box: Box, opts?: { includeProps?: boolean; extended?: boolean }): Promise<MaybeFact<ShellSnapshot>>;
 }
 
 export interface BlockChangeRecord {

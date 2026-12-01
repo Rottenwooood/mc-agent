@@ -24,7 +24,7 @@ public final class EntityDiffTracker {
     private static final double RADIUS = 48.0;
 
     private record Snap(int id, String type, double x, double y, double z,
-                        double hp, boolean onGround, int itemCount) {}
+                        double hp, boolean onGround, int itemCount, JsonObject activity) {}
 
     private final Map<UUID, Map<Integer, Snap>> snapshots = new HashMap<>();
 
@@ -79,7 +79,9 @@ public final class EntityDiffTracker {
         double hp = e instanceof LivingEntity living ? living.getHealth() : -1.0;
         // Two item stacks merging in place keeps position and health; only the count changes.
         int itemCount = e instanceof ItemEntity item ? item.getItem().getCount() : -1;
-        return new Snap(e.getId(), entityType(e), e.getX(), e.getY(), e.getZ(), hp, e.onGround(), itemCount);
+        JsonObject activity = new JsonObject();
+        JsonViews.entityActivity(e, activity);
+        return new Snap(e.getId(), entityType(e), e.getX(), e.getY(), e.getZ(), hp, e.onGround(), itemCount, activity);
     }
 
     private static boolean changed(Snap old, Snap now) {
@@ -88,6 +90,7 @@ public final class EntityDiffTracker {
         if (old.hp != now.hp) return true;
         if (old.onGround != now.onGround) return true;
         if (old.itemCount != now.itemCount) return true;
+        if (!old.activity.equals(now.activity)) return true;
         double dx = old.x - now.x;
         double dy = old.y - now.y;
         double dz = old.z - now.z;

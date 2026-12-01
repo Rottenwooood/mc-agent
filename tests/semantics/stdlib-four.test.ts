@@ -70,6 +70,7 @@ class FakeStore {
   blockChangesSince(seq: number) {
     return { changes: this.blockChanges.filter((c) => c.seq > seq) };
   }
+  messagesSince() { return []; }
   recipes(): Promise<MaybeFact<{ recipes: []; fuelTicks: Record<string, number> }>> {
     return Promise.resolve({ value: { recipes: [], fuelTicks: {} }, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
   }

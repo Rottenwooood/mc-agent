@@ -2,7 +2,7 @@
 // authoritative (server exposed-only scans). Faces are best-effort because the frozen
 // observation port never reveals buried occupancy.
 
-import type { BlockSpec, Box, Face, Vec3 } from '@mc-agent/schema';
+import type { AirSpan, BlockSpec, Box, Face, Vec3 } from '@mc-agent/schema';
 import { isUnknown } from '@mc-agent/schema';
 import type { ExposedCell, ShellSnapshot, ShellSource } from './types.js';
 import { FACE_DELTA, FACE_ORDER, bboxOf, boxDiff, expandBox, inBox, isAirSpec, key } from './util.js';
@@ -19,6 +19,10 @@ export class SurfaceShell {
 
   private readonly cells = new Map<string, ExposedCell>();
   private readonly air = new Map<string, BlockSpec>();
+  private readonly columns = new Map<string, AirSpan[]>();
+  private connected = false;
+  private dirty = false;
+  private requestedCenter: Vec3 | null = null;
   private centerPos: Vec3 | null = null;
   /** Region actually filled by the last refresh/recenter (not the desired window). */
   private coverage: Box | null = null;
@@ -56,15 +60,20 @@ export class SurfaceShell {
   }
 
   get ready(): boolean {
-    return this.valid;
+    return this.valid && !this.dirty;
+  }
+
+  get usesConnectedDomain(): boolean {
+    return this.connected;
   }
 
   get(pos: Vec3): ExposedCell | undefined {
     return this.cells.get(key(pos));
   }
 
-  /** Air evidence is authoritative only at the exposed boundary emitted by the observer. */
   airAt(pos: Vec3): BlockSpec | undefined {
+    const spans = this.columns.get(`${pos[0]},${pos[2]}`);
+    if (spans?.some(([, , minY, maxY]) => pos[1] >= minY && pos[1] <= maxY)) return AIR;
     return this.air.get(key(pos));
   }
 
@@ -78,7 +87,7 @@ export class SurfaceShell {
 
   /** Explicit air evidence in the box; absent cells carry no occupancy fact. */
   airIn(box: Box): ExposedCell[] {
-    const out: ExposedCell[] = [];
+    const out = spanCells([...this.columns.values()].flat(), box);
     for (const [k, spec] of this.air) {
       const pos = k.split(',').map(Number) as [number, number, number];
       if (inBox(pos, box)) out.push({ pos, spec, faces: [] });
@@ -106,7 +115,7 @@ export class SurfaceShell {
 
   /** True when the box is inside the region actually filled by the last sync. */
   covers(box: Box): boolean {
-    if (!this.valid || !this.coverage) return false;
+    if (!this.ready || !this.coverage) return false;
     return inBox(box.min, this.coverage) && inBox(box.max, this.coverage);
   }
 
@@ -122,6 +131,12 @@ export class SurfaceShell {
    * reuses memory, while a chunk crossing fills the difference against actual coverage.
    */
   recenter(center: Vec3): Promise<boolean> {
+    if (this.connected && this.requestedCenter) {
+      const [x, y, z] = this.requestedCenter;
+      if (Math.abs(x - center[0]) < 4 && y === center[1] && Math.abs(z - center[2]) < 4 &&
+          this.valid) return Promise.resolve(this.ready);
+    }
+    this.requestedCenter = center;
     const run = this.syncChain.then(() => this.doRecenter(center));
     this.syncChain = run.catch(() => {});
     return run;
@@ -140,19 +155,37 @@ export class SurfaceShell {
     this.flushing = false;
     this.scheduled = false;
     this.pending = [];
-    this.releaseIdle();
     const window = this.coverageBox(center);
-    const res = await this.source.snapshotBox(this.dimension, expandBox(window, 1), { includeProps: true });
+    const generation = this.generation;
+    let res: Awaited<ReturnType<ShellSource['snapshotBox']>>;
+    try {
+      res = await this.source.snapshotBox(this.dimension, expandBox(window, 1), { includeProps: true });
+    } catch (e) {
+      this.valid = false;
+      throw e;
+    } finally {
+      if (!this.scheduled && !this.flushing) this.releaseIdle();
+    }
+    if (generation !== this.generation) return false;
     if (isUnknown(res) || res.value.truncated) {
       this.valid = false;
       this.coverage = null;
       this.cells.clear();
       this.air.clear();
+      this.columns.clear();
       return false;
     }
     this.tick = res.value.tick;
     this.cells.clear();
     this.air.clear();
+    this.columns.clear();
+    this.connected = res.value.airSpans !== undefined;
+    for (const span of res.value.airSpans ?? []) {
+      const column = `${span[0]},${span[1]}`;
+      const spans = this.columns.get(column) ?? [];
+      spans.push(span);
+      this.columns.set(column, spans);
+    }
     const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
     for (const cell of res.value.cells) {
       if (!inBox(cell.pos, window)) continue;
@@ -160,13 +193,16 @@ export class SurfaceShell {
       else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
     }
     this.centerPos = center;
+    this.requestedCenter ??= center;
     this.coverage = window;
     this.valid = true;
+    this.dirty = this.connected && (this.scheduled || this.pending.length > 0);
     return true;
   }
 
   private async doRecenter(center: Vec3): Promise<boolean> {
     if (!this.valid || !this.centerPos || !this.coverage) return this.doRefresh(center);
+    if (this.connected) return this.doRefresh(center);
     const prev = this.centerPos;
     const sameChunk =
       Math.floor(prev[0] / 16) === Math.floor(center[0] / 16) &&
@@ -214,6 +250,7 @@ export class SurfaceShell {
     if (!this.valid || !this.coverage) return;
     if (!inBox(pos, this.coverage)) return;
     this.pending.push(pos);
+    if (this.connected) this.dirty = true;
     if (this.scheduled || this.flushing) return;
     this.scheduled = true;
     queueMicrotask(() => {
@@ -231,6 +268,10 @@ export class SurfaceShell {
     const generation = this.generation;
     if (!this.valid) {
       this.finish(token);
+      return;
+    }
+    if (this.connected && this.centerPos) {
+      await this.refresh(this.requestedCenter ?? this.centerPos).catch(() => false);
       return;
     }
     for (const group of groupPositions(positions)) {
@@ -284,6 +325,19 @@ export class SurfaceShell {
     this.idleWaiters = [];
     for (const resolve of waiters) resolve();
   }
+}
+
+const AIR: BlockSpec = Object.freeze({ id: 'minecraft:air' });
+
+export function spanCells(spans: readonly AirSpan[], box: Box): ExposedCell[] {
+  const out: ExposedCell[] = [];
+  for (const [x, z, minY, maxY] of spans) {
+    if (x < box.min[0] || x > box.max[0] || z < box.min[2] || z > box.max[2]) continue;
+    for (let y = Math.max(minY, box.min[1]); y <= Math.min(maxY, box.max[1]); y++) {
+      out.push({ pos: [x, y, z], spec: AIR, faces: [] });
+    }
+  }
+  return out;
 }
 
 /** Best-effort normals: unknown (buried) neighbours are treated as open; membership is authoritative. */

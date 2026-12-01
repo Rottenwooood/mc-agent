@@ -48,6 +48,8 @@ export interface SelfState {
   mainHand: ItemStackData | null;
   offHand: ItemStackData | null;
   effects: Array<{ id: string; amplifier: number; durationTicks: number }>;
+  vehicle?: { entityId: number; type: string } | null;
+  collision?: { pos: Vec3; block: string };
 }
 
 export interface EntityFact {
@@ -63,6 +65,11 @@ export interface EntityFact {
   hostile: boolean;
   projectile: boolean;
   onGround: boolean;
+  swell?: number;
+  usingItem?: boolean;
+  angry?: boolean;
+  sleeping?: boolean;
+  ridingEntityId?: number;
   itemDrop?: { item: string; count: number };
   extra?: { baby?: boolean; sheared?: boolean; profession?: string };
 }

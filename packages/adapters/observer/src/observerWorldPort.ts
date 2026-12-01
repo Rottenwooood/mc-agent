@@ -133,6 +133,7 @@ export class ObserverWorldPort implements WorldPort {
       want: req.want,
       ...(req.dimension !== undefined ? { dimension: req.dimension } : {}),
       ...(req.exposedOnly !== undefined ? { exposed_only: req.exposedOnly } : {}),
+      ...(req.extended ? { extended: true } : {}),
       ...(req.includeProps !== undefined ? { include_props: req.includeProps } : {}),
       ...(req.blockIds && req.blockIds.length > 0 ? { filters: { block_ids: req.blockIds } } : {}),
       ...(req.maxItems !== undefined ? { max_items: req.maxItems } : {}),

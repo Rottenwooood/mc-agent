@@ -1,56 +1,111 @@
 package com.mcagent.observer;
 
+import com.google.gson.JsonArray;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.state.BlockState;
 
-/**
- * The single read-only exposure predicate (spec §1.1). Snapshot scanning and event
- * recording must agree on what counts as a surface cell; otherwise a shell can keep
- * stale neighbours or the log can leak buried specs.
- *
- * <p>Nothing here forces a chunk load: an unloaded neighbour is simply unknown.
- */
+import java.util.BitSet;
+
+/** The single authority for player-relative exposure. Does not load chunks. */
 final class Surface {
+    static final int RADIUS = 24;
+    static final int HEIGHT = 17;
+    private static final Direction[] DIRECTIONS = Direction.values();
 
-    /** The change itself is on the surface and its before/after specs are observable. */
-    static final int VISIBLE = 1;
-    /**
-     * The cell is buried, but its open/closed state flipped: the six neighbours gained or
-     * lost their exposed face. The event carries no specs; consumers must re-read the shell.
-     */
-    static final int STRUCTURAL = 2;
-    static final int HIDDEN = 0;
+    private final int minX, minY, minZ, width, height, volume;
+    private final BitSet open;
 
-    private Surface() {}
-
-    static boolean isOpen(BlockState state) {
-        return state.isAir() || !state.getFluidState().isEmpty();
+    private Surface(ServerLevel level, BlockPos eye, int radius) {
+        minX = eye.getX() - radius;
+        minY = Math.max(level.getMinBuildHeight(), eye.getY() - HEIGHT);
+        minZ = eye.getZ() - radius;
+        width = radius * 2 + 1;
+        height = Math.max(0, Math.min(level.getMaxBuildHeight() - 1, eye.getY() + HEIGHT) - minY + 1);
+        volume = width * width * height;
+        open = new BitSet(volume);
+        int root = index(eye);
+        if (root < 0) return;
+        BitSet scanned = new BitSet(volume);
+        int[] queue = new int[volume];
+        scanned.set(root);
+        queue[0] = root;
+        int tail = 1;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int head = 0; head < tail; head++) {
+            int cell = queue[head];
+            int x = cell / height % width;
+            int z = cell / height / width;
+            int y = cell % height;
+            pos.set(x + minX, y + minY, z + minZ);
+            if (!level.isLoaded(pos)) continue;
+            BlockState state = level.getBlockState(pos);
+            if (!state.isAir() && (state.getFluidState().isEmpty() || !state.getCollisionShape(level, pos).isEmpty())) continue;
+            open.set(cell);
+            for (Direction dir : DIRECTIONS) {
+                int next = index(x + dir.getStepX(), y + dir.getStepY(), z + dir.getStepZ());
+                if (next < 0 || scanned.get(next)) continue;
+                scanned.set(next);
+                queue[tail++] = next;
+            }
+        }
     }
 
-    /** True when the cell touches air or a fluid on any face. Never loads a chunk. */
-    static boolean isExposed(ServerLevel level, BlockPos pos) {
-        for (Direction d : Direction.values()) {
-            BlockPos neighbour = pos.relative(d);
-            if (!level.isLoaded(neighbour)) {
-                continue;
-            }
-            if (isOpen(level.getBlockState(neighbour))) {
-                return true;
-            }
+    static Surface of(ServerPlayer player, int radius) {
+        return new Surface(player.serverLevel(), BlockPos.containing(player.getEyePosition()), radius);
+    }
+
+    boolean isExposed(BlockPos pos) {
+        if (contains(pos)) return true;
+        for (Direction dir : DIRECTIONS) {
+            if (contains(pos.relative(dir))) return true;
         }
         return false;
     }
 
-    /** Classifies a committed change by what it reveals about the surface. */
-    static int classify(ServerLevel level, BlockPos pos, BlockState before, BlockState after) {
-        if (isExposed(level, pos)) {
-            return VISIBLE;
+    JsonArray airSpans(ServerLevel level, int[] min, int[] max) {
+        JsonArray spans = new JsonArray();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int z = Math.max(min[2], minZ); z <= Math.min(max[2], minZ + width - 1); z++) {
+            for (int x = Math.max(min[0], minX); x <= Math.min(max[0], minX + width - 1); x++) {
+                int start = -1;
+                for (int y = Math.max(min[1], minY); y <= Math.min(max[1], minY + height - 1); y++) {
+                    pos.set(x, y, z);
+                    if (contains(pos) && level.getBlockState(pos).isAir()) {
+                        if (start < 0) start = y - minY;
+                    } else if (start >= 0) {
+                        addSpan(spans, x, z, start + minY, y - 1);
+                        start = -1;
+                    }
+                }
+                if (start >= 0) addSpan(spans, x, z, start + minY, Math.min(max[1], minY + height - 1));
+            }
         }
-        if (isOpen(before) != isOpen(after)) {
-            return STRUCTURAL;
-        }
-        return HIDDEN;
+        return spans;
+    }
+
+    private static void addSpan(JsonArray spans, int x, int z, int minY, int maxY) {
+        JsonArray span = new JsonArray(4);
+        span.add(x);
+        span.add(z);
+        span.add(minY);
+        span.add(maxY);
+        spans.add(span);
+    }
+
+    private boolean contains(BlockPos pos) {
+        int n = index(pos);
+        return n >= 0 && open.get(n);
+    }
+
+    private int index(BlockPos pos) {
+        return index(pos.getX() - minX, pos.getY() - minY, pos.getZ() - minZ);
+    }
+
+    private int index(int x, int y, int z) {
+        if (x < 0 || x >= width || y < 0 || y >= height || z < 0 || z >= width) return -1;
+        return (z * width + x) * height + y;
     }
 }

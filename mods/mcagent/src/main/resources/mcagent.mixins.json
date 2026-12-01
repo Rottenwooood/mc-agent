@@ -6,7 +6,8 @@
     "BlockItemPlaceMixin",
     "LevelChunkSetBlockMixin",
     "AbstractFurnaceMenuAccessor",
-    "ServerPlayerGameModeUseMixin"
+    "ServerPlayerGameModeUseMixin",
+    "ServerPacketObservationMixin"
   ],
   "injectors": {
     "defaultRequire": 1

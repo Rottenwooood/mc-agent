@@ -116,6 +116,8 @@ export function selfState(s: WireSelf): SelfState {
     mainHand: itemStack(s.main_hand),
     offHand: itemStack(s.off_hand),
     effects: s.effects.map((e) => ({ id: e.id, amplifier: e.amplifier, durationTicks: e.duration_ticks })),
+    ...(s.vehicle !== undefined ? { vehicle: s.vehicle && { entityId: s.vehicle.entity_id, type: s.vehicle.type } } : {}),
+    ...(s.collision ? { collision: { pos: vec3(s.collision.pos), block: s.collision.block } } : {}),
   };
 }
 
@@ -135,6 +137,11 @@ export function entityFact(e: WireEntity): EntityFact {
   if (e.max_hp !== undefined) out.maxHp = e.max_hp;
   if (e.item_drop) out.itemDrop = { item: e.item_drop.item, count: e.item_drop.count };
   if (e.extra) out.extra = { ...e.extra };
+  if (e.swell !== undefined) out.swell = e.swell;
+  if (e.using_item !== undefined) out.usingItem = e.using_item;
+  if (e.angry !== undefined) out.angry = e.angry;
+  if (e.sleeping !== undefined) out.sleeping = e.sleeping;
+  if (e.riding_entity_id !== undefined) out.ridingEntityId = e.riding_entity_id;
   return out;
 }
 
@@ -211,6 +218,7 @@ export function snapshot(w: WireSnapshot): WorldSnapshot {
     coverage: coverage(w.coverage),
   };
   if (w.self) out.self = selfState(w.self);
+  if (w.air_spans) out.airSpans = w.air_spans;
   if (w.blocks) {
     out.blocks = w.blocks.map((b) => {
       const cell: { pos: Vec3; spec: BlockSpec; exposed?: boolean; solid?: boolean } = {
@@ -327,6 +335,15 @@ export function toolCapability(w: WireToolEval): ToolCapabilityFact {
 export function streamFrame(event: string, raw: string): StreamFrame | null {
   const data = JSON.parse(raw) as WireFrameData;
   switch (event) {
+    case 'sound_event': {
+      const d = data as Extract<WireFrameData, { sound_id: string }>;
+      return { kind: event, seq: d.seq, tick: d.tick, dimension: d.dimension, soundId: d.sound_id,
+        category: d.category, pos: vec3(d.pos), dist: d.dist, relDir: d.rel_dir, volume: d.volume };
+    }
+    case 'system_message': {
+      const d = data as Extract<WireFrameData, { overlay: boolean }>;
+      return { kind: event, ...d };
+    }
     case 'self_tick': {
       const d = data as Extract<WireFrameData, { self: unknown }>;
       return { kind: 'self_tick', tick: d.tick, dimension: d.dimension, self: selfState(d.self) };

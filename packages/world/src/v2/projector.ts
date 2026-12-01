@@ -52,6 +52,11 @@ export class ObservationProjector {
     if (!self) return emptyHud(tick, alerts, this.version(intervention));
     const threats = this._threats(self).slice(0, 12);
     const dropsNear = this._drops(self).slice(0, 12);
+    const inventory = this.store.inventory?.value;
+    const sounds = this.store.recentSounds()
+      .filter((sound) => ALERT_SOUNDS.has(sound.soundId))
+      .slice(-3)
+      .map(({ soundId, dist, relDir }) => ({ soundId, dist: round(dist), ...(relDir ? { relDir } : {}) }));
     const hud: AmbientHud = {
       tick,
       observationVersion: this.version(intervention),
@@ -72,6 +77,8 @@ export class ObservationProjector {
       threats,
       dropsNear,
       alerts: alerts.map((a) => ({ ...a })),
+      ...(inventory ? { freeSlots: 36 - inventory.filter((stack) => stack.invSlot >= 0 && stack.invSlot < 36).length } : {}),
+      ...(sounds.length ? { sounds } : {}),
     };
     return this._fitHud(hud, this.config.hudMaxChars);
   }
@@ -162,8 +169,11 @@ export class ObservationProjector {
     }
     let omitted = 0;
     while (JSON.stringify(hud).length > maxChars) {
-      if (hud.threats.length > 0) hud.threats.pop();
-      else if (hud.dropsNear.length > 0) hud.dropsNear.pop();
+      if (hud.dropsNear.length > 0) hud.dropsNear.pop();
+      else if (hud.sounds?.length) {
+        hud.sounds.shift();
+        if (!hud.sounds.length) delete hud.sounds;
+      } else if (hud.threats.length > 0) hud.threats.pop();
       else {
         const withData = hud.alerts.find((alert) => alert.data !== undefined);
         if (withData) {
@@ -376,6 +386,12 @@ export class ObservationProjector {
     return (spec) => matchBlockSelector(spec.id, filter, tags) === true;
   }
 }
+
+const ALERT_SOUNDS = new Set([
+  'minecraft:entity.creeper.primed', 'minecraft:block.lava.pop', 'minecraft:block.lava.ambient',
+  'minecraft:entity.ghast.warn', 'minecraft:entity.ghast.shoot', 'minecraft:entity.skeleton.shoot',
+  'minecraft:entity.item.break',
+]);
 
 function emptyHud(tick: number, alerts: WatchAlert[], observationVersion: AmbientHud['observationVersion']): AmbientHud {
   return {

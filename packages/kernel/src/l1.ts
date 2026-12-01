@@ -903,10 +903,13 @@ export class L1Kernel {
           detachUntil?.();
         }
       });
-      await this.settle();
+      await this.settle(tool === 'body.hand.use_block' || tool === 'body.hand.use_entity' ? 2 : 1);
       const delta = this.deps.diff.diff(cp);
       const effect = this.effect(tool, receipt, delta, controlOnly, cp, effectMode, target, abortReason, untilHit);
-      return { ...effect, data: receipt, hud: this.hud() };
+      const hud = this.hud();
+      const collision = this.deps.store.self?.value.collision;
+      if (effect.reason === 'stalled' && collision) hud.stuckHint = collision;
+      return { ...effect, data: receipt, hud };
     } catch (e) {
       if (e instanceof SafetyBlocked) {
         return this.fail(tool, e.check.reason ?? 'guard_tripped', e.check.detail ?? 'safety check failed');
@@ -1110,7 +1113,7 @@ export class L1Kernel {
       }
     });
   }
-  private async settle(): Promise<void> {
+  private async settle(ticks: number): Promise<void> {
     await new Promise<void>((resolve) => {
       let done = false;
       const finish = (): void => {
@@ -1120,9 +1123,10 @@ export class L1Kernel {
         unsub();
         resolve();
       };
-      const timer = setTimeout(finish, this.cfg.settleMs);
-      const unsub = this.deps.store.eventBus.on('self_tick', finish);
-      if (this.deps.store.eventBus.streamCursor === undefined) setTimeout(finish, this.cfg.settleMs);
+      const timer = setTimeout(finish, this.cfg.settleMs + (ticks - 1) * 50);
+      const unsub = this.deps.store.eventBus.on('self_tick', () => {
+        if (--ticks === 0) finish();
+      });
     });
     await this.deps.store.activeShell?.whenIdle?.();
   }

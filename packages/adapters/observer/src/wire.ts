@@ -68,9 +68,16 @@ export interface WireSelf {
   main_hand: WireItem | null;
   off_hand: WireItem | null;
   effects: Array<{ id: string; amplifier: number; duration_ticks: number }>;
+  vehicle?: { entity_id: number; type: string } | null;
+  collision?: { pos: number[]; block: string };
 }
 
 export interface WireEntity {
+  swell?: number;
+  using_item?: boolean;
+  angry?: boolean;
+  sleeping?: boolean;
+  riding_entity_id?: number;
   id: number;
   type: string;
   pos: number[];
@@ -128,6 +135,7 @@ export interface WireSnapshot {
   coverage: WireCoverage;
   self?: WireSelf;
   blocks?: Array<{ pos: number[]; spec: WireBlockSpec; exposed?: boolean }>;
+  air_spans?: import('@mc-agent/schema').AirSpan[];
   entities?: WireEntity[];
   inventory?: WireItem[];
   window?: WireWindow;
@@ -218,6 +226,8 @@ export interface WireHealth {
 
 /** SSE frame payloads, keyed by event name (spec §3.6 StreamFrame). */
 export type WireFrameData =
+  | { seq: number; tick: number; dimension: string; sound_id: string; category: string; pos: number[]; dist: number; rel_dir?: { yaw: number; pitch: number }; volume: number }
+  | { seq: number; tick: number; dimension: string; component: unknown; overlay: boolean }
   | { tick: number; dimension: string; self: WireSelf }
   | { seq: number; tick: number; dimension: string; pos: number[]; before: WireBlockSpec; after: WireBlockSpec; actor: string }
   | { seq: number; tick: number; slot_diffs: Array<{ inv_slot: number; before: WireItem | null; after: WireItem | null }> }

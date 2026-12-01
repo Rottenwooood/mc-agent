@@ -16,7 +16,9 @@ import type {
   RecipesResponse,
   RecipeQuery,
   SelfState,
+  SoundEvent,
   StreamFrame,
+  SystemMessage,
   TagTable,
   ToolCapabilityFact,
   ToolCapabilityTargetResult,
@@ -29,7 +31,7 @@ import { isUnknown, matchBlockSpec, unknown } from '@mc-agent/schema';
 import type { EventBus } from './eventBus.js';
 import { DiscoveryGraph } from './discovery.js';
 import { HazardRegistry } from './hazard.js';
-import { SurfaceShell, computeFaces } from './surfaceShell.js';
+import { SurfaceShell, computeFaces, spanCells } from './surfaceShell.js';
 import { resolveObjectHandle, type ResolvedObject } from './objects.js';
 import { ToolCapabilityCache, stableInventoryKey, stableSpecKey } from './toolCapability.js';
 import type { BlockChangeRecord, ExposedCell, ReadCellsResult, ShellSnapshot, ShellSource } from './types.js';
@@ -80,6 +82,8 @@ export class WorldStore implements ShellSource {
   private readonly entityMap = new Map<number, EntityFact>();
   private readonly removed = new Map<number, RemovedEntity>();
   private readonly inventoryMap = new Map<number, ItemStackData>();
+  private readonly sounds: SoundEvent[] = [];
+  private readonly messages: SystemMessage[] = [];
   private readonly blockLog: BlockChangeRecord[] = [];
   private readonly unsubs: Array<() => void> = [];
   private readonly staleListeners = new Set<(stale: boolean) => void>();
@@ -127,6 +131,8 @@ export class WorldStore implements ShellSource {
     this.unsubs.push(this.bus.on('inventory_changed', (f) => this.onFrame(f)));
     this.unsubs.push(this.bus.on('window_changed', (f) => this.onFrame(f)));
     this.unsubs.push(this.bus.on('entity_delta', (f) => this.onFrame(f)));
+    this.unsubs.push(this.bus.on('sound_event', (f) => this.onFrame(f)));
+    this.unsubs.push(this.bus.on('system_message', (f) => this.onFrame(f)));
     this.unsubs.push(
       this.bus.on('stream_reset', (f) => {
         // Every reset invalidates the in-flight restore. Crossing an epoch also discards its
@@ -139,6 +145,8 @@ export class WorldStore implements ShellSource {
         this.raycastRevision += 1;
         this.invalidateCrosshair();
         this.toolCapabilities.clear();
+        this.sounds.length = 0;
+        this.messages.length = 0;
         if (sameEpoch) this.buffer ??= [];
         else this.buffer = [];
         if (f.reason === 'cursor_expired' || f.reason === 'gap_too_large' || f.reason === 'slow_consumer') {
@@ -327,7 +335,7 @@ export class WorldStore implements ShellSource {
         if (frame.seq > this.lastBlockSeq) this.recordBlock(frame, t !== undefined && t > cutTick);
         continue;
       }
-      if (t !== undefined && t <= cutTick) continue;
+      if (t !== undefined && t <= cutTick && frame.kind !== 'sound_event' && frame.kind !== 'system_message') continue;
       this.applyFrame(frame);
     }
     // Publish freshness only after the snapshot and buffer handoff is complete; while the
@@ -407,6 +415,10 @@ export class WorldStore implements ShellSource {
         }
         if (previous && previous.dimension !== frame.self.dimension) {
           this.toolCapabilities.clear();
+          this.sounds.length = 0;
+          this.messages.length = 0;
+          this.entityMap.clear();
+          this.removed.clear();
         }
         this.tick = Math.max(this.tick, frame.tick);
         this.lastObservationWall = Date.now();
@@ -468,9 +480,30 @@ export class WorldStore implements ShellSource {
         }
         return;
       }
+      case 'sound_event':
+      case 'system_message': {
+        if (frame.dimension !== this.selfFact?.value.dimension) return;
+        this.seq = Math.max(this.seq, frame.seq);
+        if (frame.kind === 'sound_event') {
+          this.sounds.push(frame);
+          if (this.sounds.length > 32) this.sounds.shift();
+        } else {
+          this.messages.push(frame);
+          if (this.messages.length > 32) this.messages.shift();
+        }
+        return;
+      }
       case 'stream_reset':
         return;
     }
+  }
+
+  recentSounds(): SoundEvent[] {
+    return this.isFresh() ? this.sounds.filter((f) => f.tick >= this.tick - 100) : [];
+  }
+
+  messagesSince(seq: number, fromTick: number): SystemMessage[] {
+    return this.isFresh() ? this.messages.filter((f) => f.seq > seq && f.tick >= Math.max(fromTick, this.tick - 100)).slice(-8) : [];
   }
 
   private recordBlock(frame: Extract<StreamFrame, { kind: 'block_changed' }>, patchShell: boolean): void {
@@ -509,10 +542,6 @@ export class WorldStore implements ShellSource {
 
   private touchShell(self: SelfState): void {
     const shell = this.shellFor(self.dimension);
-    if (!shell.ready) {
-      void shell.refresh(self.feetCell).catch((e) => this.opts.onError?.(e));
-      return;
-    }
     void shell.recenter(self.feetCell).catch((e) => this.opts.onError?.(e));
   }
 
@@ -551,12 +580,13 @@ export class WorldStore implements ShellSource {
 
   // ---- read exits (the only three; L2 may not touch WorldPort) ----
 
-  async snapshotBox(dimension: string, box: Box, opts: { includeProps?: boolean } = {}): Promise<MaybeFact<ShellSnapshot>> {
+  async snapshotBox(dimension: string, box: Box, opts: { includeProps?: boolean; extended?: boolean } = {}): Promise<MaybeFact<ShellSnapshot>> {
     const res = await this.port.snapshot({
       dimension,
       scope: { kind: 'box', min: box.min, max: box.max },
       want: ['blocks'],
       exposedOnly: true,
+      ...(opts.extended ? { extended: true } : {}),
       includeProps: opts.includeProps ?? true,
       maxItems: 65536,
     });
@@ -569,7 +599,7 @@ export class WorldStore implements ShellSource {
       ...(b.solid !== undefined ? { solid: b.solid } : {}),
     }));
     return {
-      value: { tick: res.value.serverTick, cells, truncated: res.value.coverage.truncated },
+      value: { tick: res.value.serverTick, cells, airSpans: res.value.airSpans, truncated: res.value.coverage.truncated },
       source: 'authoritative',
       observedTick: res.observedTick,
       coverage: res.coverage,
@@ -609,7 +639,7 @@ export class WorldStore implements ShellSource {
     const dimension = this.selfFact?.value.dimension;
     if (!dimension) return unknown('self not observed');
     const expanded = expandBox(box, 1);
-    const res = await this.snapshotBox(dimension, expanded, { includeProps: true });
+    const res = await this.snapshotBox(dimension, expanded, { includeProps: true, extended: true });
     if (isUnknown(res)) return res;
     if (res.value.truncated) return unknown('extended scan truncated');
     const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
@@ -619,6 +649,7 @@ export class WorldStore implements ShellSource {
     const air: ExposedCell[] = res.value.cells
       .filter((c) => isAirSpec(c.spec) && inBox(c.pos, box))
       .map((c) => ({ ...c, faces: [] }));
+    air.push(...spanCells(res.value.airSpans ?? [], box));
     return {
       value: { tick: res.value.tick, cells, air, extended: true, truncated: res.value.truncated },
       source: res.source,
@@ -840,13 +871,10 @@ export class WorldStore implements ShellSource {
     if (cell) {
       return { value: cell.spec, source: 'observed', observedTick: this.tick, coverage: FACT_COVERAGE };
     }
-    const dimension = this.selfFact?.value.dimension;
-    for (let i = this.blockLog.length - 1; i >= 0; i -= 1) {
-      const entry = this.blockLog[i]!;
-      if (entry.dimension !== dimension) continue;
-      if (entry.pos[0] === pos[0] && entry.pos[1] === pos[1] && entry.pos[2] === pos[2]) {
-        return { value: entry.after, source: 'observed', observedTick: entry.tick, coverage: FACT_COVERAGE };
-      }
+    if (!shell.usesConnectedDomain) {
+      const dimension = this.selfFact?.value.dimension;
+      const event = this.blockLog.findLast((entry) => entry.dimension === dimension && key(entry.pos) === key(pos));
+      if (event) return { value: event.after, source: 'observed', observedTick: event.tick, coverage: FACT_COVERAGE };
     }
     const air = shell.airAt(pos);
     if (air) {

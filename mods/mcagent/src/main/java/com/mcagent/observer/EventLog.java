@@ -7,7 +7,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Predicate;
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Bounded, read-only ring of committed world events, with per-tick coalescing.
@@ -19,7 +20,7 @@ import java.util.function.Predicate;
 public final class EventLog {
 
     public record BlockChange(long seq, long tick, String dimension, int x, int y, int z,
-                              BlockState before, BlockState after, String actor) {}
+                              BlockState before, BlockState after, String actor, Set<String> audience) {}
 
     private record Pending(long tick, String dimension, int x, int y, int z,
                            BlockState before, BlockState after, String actor) {}
@@ -97,24 +98,25 @@ public final class EventLog {
 
     /**
      * Commits every pending change in insertion order, assigning seq numbers only to the
-     * changes {@code keep} accepts. Observability is judged on the final state of the tick,
+     * changes with an audience. Observability is judged on the final state of the tick,
      * so a transiently exposed cell in a multi-block fill never reaches the history.
      */
-    public synchronized List<BlockChange> flush(Predicate<BlockChange> keep) {
+    public synchronized List<BlockChange> flush(Function<BlockChange, Set<String>> observers) {
         if (pending.isEmpty()) {
             return List.of();
         }
         List<BlockChange> out = new ArrayList<>(pending.size());
         for (Pending p : pending.values()) {
             BlockChange candidate = new BlockChange(0L, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
-                    p.before(), p.after(), p.actor());
-            if (!keep.test(candidate)) {
+                    p.before(), p.after(), p.actor(), Set.of());
+            Set<String> audience = observers.apply(candidate);
+            if (audience.isEmpty()) {
                 continue;
             }
             long n = nextSeq();
             latestBlockSeq = n;
             BlockChange e = new BlockChange(n, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
-                    p.before(), p.after(), p.actor());
+                    p.before(), p.after(), p.actor(), Set.copyOf(audience));
             buf.addLast(e);
             while (buf.size() > capacity) {
                 droppedThroughSeq = buf.removeFirst().seq();

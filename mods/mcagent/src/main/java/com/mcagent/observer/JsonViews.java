@@ -13,6 +13,8 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.NeutralMob;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
@@ -169,6 +171,7 @@ public final class JsonViews {
             o.addProperty("hp", living.getHealth());
             o.addProperty("max_hp", living.getMaxHealth());
         }
+        entityActivity(e, o);
         if (e instanceof ItemEntity drop) {
             ItemStack stack = drop.getItem();
             JsonObject d = new JsonObject();
@@ -228,6 +231,18 @@ public final class JsonViews {
         o.addProperty("on_ground", p.onGround());
         o.addProperty("in_lava", p.isInLava());
         o.addProperty("in_water", p.isInWater());
+        Entity vehicle = p.getVehicle();
+        if (vehicle == null) o.add("vehicle", com.google.gson.JsonNull.INSTANCE);
+        else {
+            JsonObject v = new JsonObject();
+            v.addProperty("entity_id", vehicle.getId());
+            v.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(vehicle.getType()).toString());
+            o.add("vehicle", v);
+        }
+        if (p.horizontalCollision || (p.verticalCollision && !p.verticalCollisionBelow)) {
+            JsonObject blocker = collisionAt(p);
+            if (blocker != null) o.add("collision", blocker);
+        }
         o.addProperty("sneaking", p.isShiftKeyDown());
         o.addProperty("game_mode", p.gameMode.getGameModeForPlayer().getName());
         o.addProperty("attack_cooldown", p.getAttackStrengthScale(0.0F));
@@ -246,6 +261,37 @@ public final class JsonViews {
         o.add("main_hand", item(p.getMainHandItem()));
         o.add("off_hand", item(p.getOffhandItem()));
         return o;
+    }
+
+    static void entityActivity(Entity e, JsonObject out) {
+        if (e instanceof Creeper creeper) out.addProperty("swell", creeper.getSwelling(1.0F));
+        if (e instanceof LivingEntity living) {
+            out.addProperty("using_item", living.isUsingItem());
+            out.addProperty("sleeping", living.isSleeping());
+        }
+        if (e instanceof NeutralMob mob) out.addProperty("angry", mob.isAngry());
+        if (e.getVehicle() != null) out.addProperty("riding_entity_id", e.getVehicle().getId());
+    }
+
+    private static JsonObject collisionAt(ServerPlayer p) {
+        var box = p.getBoundingBox().inflate(0.015, p.verticalCollisionBelow ? 0 : 0.015, 0.015);
+        var shape = net.minecraft.world.phys.shapes.Shapes.create(box);
+        ServerLevel level = p.serverLevel();
+        for (BlockPos pos : BlockPos.betweenClosed(BlockPos.containing(box.minX, box.minY, box.minZ),
+                BlockPos.containing(box.maxX, box.maxY, box.maxZ))) {
+            if (!level.isLoaded(pos)) continue;
+            BlockState state = level.getBlockState(pos);
+            var obstacle = state.getCollisionShape(level, pos, net.minecraft.world.phys.shapes.CollisionContext.of(p))
+                    .move(pos.getX(), pos.getY(), pos.getZ());
+            if (net.minecraft.world.phys.shapes.Shapes.joinIsNotEmpty(shape, obstacle,
+                    net.minecraft.world.phys.shapes.BooleanOp.AND)) {
+                JsonObject out = new JsonObject();
+                out.add("pos", vec(pos.getX(), pos.getY(), pos.getZ()));
+                out.addProperty("block", blockId(state));
+                return out;
+            }
+        }
+        return null;
     }
 
     private static int airPct(ServerPlayer p) {

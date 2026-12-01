@@ -298,14 +298,15 @@ public final class HttpApi {
         boolean truncated = false;
         if (loaded && want.contains("blocks")) {
             JsonArray blocks = new JsonArray();
-            List<BlockPos> exposedPositions = new java.util.ArrayList<>();
+            boolean extended = req.has("extended") && req.get("extended").getAsBoolean();
+            Surface surface = player != null && player.serverLevel() == level ? Surface.of(player, extended ? 48 : Surface.RADIUS) : null;
             outer:
             for (BlockPos pos : BlockPos.betweenClosed(min[0], min[1], min[2], max[0], max[1], max[2])) {
                 BlockState st = level.getBlockState(pos);
                 if (st.isAir()) {
                     continue;
                 }
-                if (!Surface.isExposed(level, pos)) {
+                if (surface == null || !surface.isExposed(pos)) {
                     continue;
                 }
                 String id = JsonViews.blockId(st);
@@ -321,35 +322,10 @@ public final class HttpApi {
                 b.add("spec", JsonViews.spec(level, pos, st, includeProps));
                 b.addProperty("exposed", true);
                 blocks.add(b);
-                exposedPositions.add(pos.immutable());
                 emitted += 1;
             }
-            // The shell must distinguish a visible empty cell from a buried unknown cell.
-            // Emit only actual air directly adjacent to an authoritative exposed solid.
-            if (blockFilter.isEmpty() && !truncated) {
-                Set<String> seen = new HashSet<>();
-                for (JsonElement e : blocks) {
-                    JsonArray p = e.getAsJsonObject().getAsJsonArray("pos");
-                    seen.add(p.get(0).getAsInt() + "," + p.get(1).getAsInt() + "," + p.get(2).getAsInt());
-                }
-                for (BlockPos solid : exposedPositions) {
-                    for (Direction dir : Direction.values()) {
-                        BlockPos n = solid.relative(dir);
-                        if (n.getX() < min[0] || n.getX() > max[0] || n.getY() < min[1] || n.getY() > max[1] || n.getZ() < min[2] || n.getZ() > max[2]) continue;
-                        String k = n.getX() + "," + n.getY() + "," + n.getZ();
-                        if (!seen.add(k)) continue;
-                        BlockState st = level.getBlockState(n);
-                        if (!st.isAir()) continue;
-                        if (emitted >= maxItems) { truncated = true; break; }
-                        JsonObject b = new JsonObject();
-                        b.add("pos", JsonViews.vec(n.getX(), n.getY(), n.getZ()));
-                        b.add("spec", JsonViews.spec(level, n, st, includeProps));
-                        b.addProperty("exposed", true);
-                        blocks.add(b);
-                        emitted += 1;
-                    }
-                    if (truncated) break;
-                }
+            if (blockFilter.isEmpty()) {
+                out.add("air_spans", surface == null ? new JsonArray() : surface.airSpans(level, min, max));
             }
             out.add("blocks", blocks);
             out.addProperty("block_count", emitted);
@@ -383,8 +359,13 @@ public final class HttpApi {
         return out;
     }
 
-    private static JsonObject events(HttpExchange ex) {
+    private static JsonObject events(HttpExchange ex) throws Exception {
         Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        String player = onServer(() -> {
+            MinecraftServer server = ObserverMod.server;
+            ServerPlayer p = server == null ? null : resolvePlayer(server, new JsonObject(), q);
+            return p == null ? null : p.getName().getString();
+        });
         long epoch = parseLong(q.get("epoch"), ObserverMod.events.epoch());
         long since = parseLong(q.get("seq"), 0L);
         int max = (int) Math.max(1, Math.min(parseLong(q.get("max"), 256L), 2048L));
@@ -407,7 +388,7 @@ public final class HttpApi {
         List<EventLog.BlockChange> list = ObserverMod.events.since(since, max);
         JsonArray arr = new JsonArray();
         for (EventLog.BlockChange e : list) {
-            arr.add(JsonViews.blockChange(e));
+            if (e.audience().contains(player == null ? "" : player)) arr.add(JsonViews.blockChange(e));
         }
         boolean hasMore = !list.isEmpty() && list.get(list.size() - 1).seq() < ObserverMod.events.latestBlockSeq();
         JsonObject cursor = new JsonObject();
@@ -664,6 +645,7 @@ public final class HttpApi {
         JsonArray inventoryOut = inventoryJson(player);
         JsonArray targetsOut = new JsonArray();
 
+        Surface surface = Surface.of(player, Surface.RADIUS);
         for (JsonElement elem : reqTargets) {
             if (!elem.isJsonObject()) {
                 return error("invalid target entry");
@@ -692,7 +674,7 @@ public final class HttpApi {
                 return error("target chunk not loaded");
             }
             BlockPos bpos = new BlockPos(x, y, z);
-            if (!Surface.isExposed(level, bpos)) {
+            if (!surface.isExposed(bpos)) {
                 return error("target not exposed");
             }
             BlockState state = level.getBlockState(bpos);
@@ -902,7 +884,7 @@ public final class HttpApi {
         // Register (and queue the authoritative boundary) BEFORE the headers reach the client:
         // otherwise a snapshot taken on the boundary could race a private frame published in
         // the window between headers and registration and lose it forever.
-        StreamHub.Client client = h.register(playerName, () -> replayPlan(epoch, since));
+        StreamHub.Client client = h.register(playerName, () -> replayPlan(playerName, epoch, since));
         try {
             if (client.isDead()) {
                 return;
@@ -925,7 +907,7 @@ public final class HttpApi {
      * cursor asks for a full resync; a valid one replays the missed block frames, so
      * changes that happened while the client was away are not silently lost.
      */
-    private static StreamHub.ReplayPlan replayPlan(long requestedEpoch, long sinceSeq) {
+    private static StreamHub.ReplayPlan replayPlan(String player, long requestedEpoch, long sinceSeq) {
         long epoch = ObserverMod.events.epoch();
         long latest = ObserverMod.events.latestSeq();
         String reset = ObserverMod.events.cursorResetReason(requestedEpoch, sinceSeq);
@@ -942,7 +924,9 @@ public final class HttpApi {
         }
         List<String> frames = new java.util.ArrayList<>(missed.size());
         for (EventLog.BlockChange change : missed) {
-            frames.add(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
+            if (change.audience().contains(player)) {
+                frames.add(StreamHub.frame("block_changed", JsonViews.blockChange(change).toString()));
+            }
         }
         // The boundary carries the resumed cursor, so replay frames (> sinceSeq) stay usable.
         return new StreamHub.ReplayPlan(epoch, sinceSeq, "subscribed", frames);
