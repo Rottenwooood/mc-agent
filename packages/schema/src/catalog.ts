@@ -464,6 +464,25 @@ export const OP_CATALOG: readonly OpContract[] = [
 
   // ---- body ----
   {
+    name: 'body.motion.stream', mcpTool: 'body__motion', op: 'stream',
+    summary: 'Tick-aligned hand and movement batches. Reuse streamId to queue one successor.',
+    schema: sObj({
+      streamId: f(sStr(1), true),
+      holdTail: f(sBool),
+      chunks: f(sArr(sObj({
+        ticks: f(sNum({ integer: true, min: 1, max: 40 }), true),
+        keys: f(sObj({
+          forward: f(sBool), back: f(sBool), left: f(sBool), right: f(sBool),
+          jump: f(sBool), sprint: f(sBool), sneak: f(sBool),
+        }), true),
+        yawDelta: f(sNum({ min: -180, max: 180 })),
+        pitchDelta: f(sNum({ min: -180, max: 180 })),
+        hand: f(sEnum(['none', 'attack', 'use'])),
+      }), { minItems: 1, maxItems: 16 }), true),
+    }, { refine: (o) => (o.streamId as string).length > 96 || (o.chunks as Array<{ ticks: number }>)
+      .reduce((sum, chunk) => sum + chunk.ticks, 0) > 80 ? 'streamId <=96 characters, batch <=80 ticks' : null }),
+  },
+  {
     name: 'body.motion.aim', mcpTool: 'body__motion', op: 'aim',
     summary: 'Aim at yaw/pitch, a float Vec3, or a Target.',
     schema: sObj({
@@ -810,8 +829,8 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'body__motion', title: 'body__motion', kind: 'multi', prefix: 'body.motion',
-    ops: ['aim', 'steer', 'walk', 'track', 'stop'],
-    description: 'Low-level body motion: aim, steer, walk, track, stop. Ex: {"op":"stop"}.',
+    ops: ['aim', 'steer', 'walk', 'track', 'stop', 'stream'],
+    description: 'Aim, steer, walk, track, stop, or stream bounded 20Hz hand/motion chunks.',
   },
   {
     name: 'body__hand', title: 'body__hand', kind: 'multi', prefix: 'body.hand',

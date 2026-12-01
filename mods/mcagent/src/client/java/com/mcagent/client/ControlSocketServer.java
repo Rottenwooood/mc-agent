@@ -198,6 +198,7 @@ public final class ControlSocketServer {
                     case "vision.frame" -> FrameRing.query(args).thenAccept(r -> inline(id, r, conn));
                     case "motion.aim" -> inline(id, actions.bodyAim(args), conn);
                     case "motion.steer" -> task(id, actions.steerTask(steerArgs(args)), conn);
+                    case "motion.stream" -> task(id, actions.streamTask(args), conn);
                     case "motion.walk" -> task(id, actions.gotoTask(walkArgs(args)), conn);
                     case "motion.track" -> task(id, actions.bodyTrack(args), conn);
                     case "hand.select" -> inline(id, actions.bodySelect(args), conn);

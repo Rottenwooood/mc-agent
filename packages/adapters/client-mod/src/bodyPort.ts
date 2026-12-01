@@ -81,6 +81,7 @@ export class ClientModBodyAdapter implements BodyPort {
   readonly motion: BodyPort['motion'] = {
     aim: (target) => this.call('motion.aim', { target }),
     steer: (controls, maxTicks, opts) => this.call('motion.steer', { controls, maxTicks }, opts),
+    stream: (request, opts) => this.call('motion.stream', { ...request }, opts),
     walk: (pos, opts) => {
       let profile;
       let search;

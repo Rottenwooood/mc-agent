@@ -19,7 +19,7 @@ import type {
   Vec3,
   WindowOpOpts,
 } from '@mc-agent/schema';
-import { DEFAULT_WALK_PROFILE, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
+import { DEFAULT_WALK_PROFILE, MOTION_STREAM_GRACE_MS, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const { pathfinder, Movements, goals } = pathfinderPkg as any;
@@ -113,6 +113,37 @@ export class MineflayerBodyAdapter implements BodyPort {
         return aborted ? cancelled() : ok();
       } finally {
         this.applyControls({});
+        op.end();
+      }
+    },
+    stream: async (request, opts) => {
+      const op = this.begin(opts.signal);
+      if (this.streamTail) clearTimeout(this.streamTail);
+      this.streamTail = undefined;
+      const bot = this.b();
+      const rad = Math.PI / 180;
+      try {
+        for (const chunk of request.chunks) {
+          if (op.signal.aborted) return cancelled();
+          this.applyControls(chunk.keys);
+          for (let i = 0; i < chunk.ticks; i += 1) {
+            if (chunk.yawDelta || chunk.pitchDelta) {
+              void bot.look(bot.entity.yaw - (chunk.yawDelta ?? 0) * rad / chunk.ticks,
+                Math.max(-Math.PI / 2, Math.min(Math.PI / 2, bot.entity.pitch - (chunk.pitchDelta ?? 0) * rad / chunk.ticks)), true)
+                .catch(() => {});
+            }
+            this.updateStreamHand(chunk.hand ?? 'none');
+            if (!await physicsTick(bot, op.signal)) {
+              return op.signal.aborted ? cancelled() : no('stalled', 'physics tick timed out');
+            }
+          }
+        }
+        if (request.holdTail) this.streamTail = setTimeout(() => this.hardStop(), MOTION_STREAM_GRACE_MS);
+        return ok();
+      } catch (error) {
+        return no('error', msg(error));
+      } finally {
+        if (!this.streamTail) this.hardStop();
         op.end();
       }
     },
@@ -598,6 +629,33 @@ export class MineflayerBodyAdapter implements BodyPort {
     }
   }
 
+  private streamTail?: ReturnType<typeof setTimeout>;
+  private streamHand: 'none' | 'attack' | 'use' = 'none';
+  private streamDig?: string;
+
+  private updateStreamHand(next: 'none' | 'attack' | 'use'): void {
+    const bot = this.b();
+    if (this.streamHand !== next) {
+      if (this.streamHand === 'attack' && this.streamDig) bot.stopDigging();
+      if (this.streamHand === 'use') bot.deactivateItem();
+      if (next === 'use') bot.activateItem();
+      this.streamHand = next;
+      this.streamDig = undefined;
+    }
+    if (next !== 'attack') return;
+    const entity = bot.entityAtCursor(3);
+    const block = entity ? null : bot.blockAtCursor(4.5);
+    const key = block?.position.toString();
+    if (key !== this.streamDig) {
+      if (this.streamDig) bot.stopDigging();
+      this.streamDig = key;
+      if (block && bot.canDigBlock(block)) {
+        void bot.dig(block, false, 'raycast').catch(() => {});
+      }
+    }
+    if (entity) bot.attack(entity);
+  }
+
   private begin(external?: AbortSignal): { signal: AbortSignal; end: () => void } {
     const internal = new AbortController();
     this.active.add(internal);
@@ -612,6 +670,10 @@ export class MineflayerBodyAdapter implements BodyPort {
   }
 
   private hardStop(): void {
+    if (this.streamTail) clearTimeout(this.streamTail);
+    this.streamTail = undefined;
+    this.streamDig = undefined;
+    this.streamHand = 'none';
     const bot = this.bot;
     if (!bot) return;
     try { bot.pathfinder?.stop(); } catch { /* ignore */ }
@@ -619,6 +681,23 @@ export class MineflayerBodyAdapter implements BodyPort {
     try { bot.stopDigging(); } catch { /* ignore */ }
     try { bot.deactivateItem(); } catch { /* ignore */ }
   }
+}
+
+function physicsTick(bot: mineflayer.Bot, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const stop = () => finish(false);
+    const step = () => finish(true);
+    const timer = setTimeout(stop, 250);
+    function finish(ticked: boolean) {
+      clearTimeout(timer);
+      bot.removeListener('physicsTick', step);
+      signal.removeEventListener('abort', stop);
+      resolve(ticked);
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    bot.once('physicsTick', step);
+  });
 }
 
 /** Minecraft yaw/pitch degrees -> Mineflayer's radian yaw/pitch (fromNotchian*). */

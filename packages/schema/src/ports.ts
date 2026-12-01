@@ -18,6 +18,21 @@ export interface ControlFlags {
   sneak?: boolean;
 }
 
+export const MOTION_STREAM_GRACE_MS = 600;
+export interface MotionChunk {
+  ticks: number;
+  keys: ControlFlags;
+  yawDelta?: number;
+  pitchDelta?: number;
+  hand?: 'none' | 'attack' | 'use';
+}
+
+export interface MotionStreamRequest {
+  streamId: string;
+  chunks: MotionChunk[];
+  holdTail?: boolean;
+}
+
 export const RECEIPT_CODES = Object.freeze([
   'ok', 'cancelled', 'blocked_by', 'out_of_reach', 'no_path',
   'stalled', 'invalid_window', 'busy', 'error',
@@ -175,6 +190,7 @@ export interface BodyPort {
   readonly motion: {
     aim(target: { yaw: number; pitch: number } | { pos: Vec3 }): Promise<Receipt>;
     steer(controls: ControlFlags, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
+    stream?(request: MotionStreamRequest, opts: AbortOpts): Promise<Receipt>;
     /** Pure walking: canDig=false, canPlace=false; fails fast with no_path. */
     walk(pos: Vec3, opts: WalkOptions): Promise<Receipt>;
     /** 20Hz closed-loop aim at the entity centre; ends on maxTicks, target loss, signal or stop(). */

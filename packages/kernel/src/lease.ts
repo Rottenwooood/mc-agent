@@ -329,6 +329,11 @@ export class BodyLease {
     await this.beginStop();
   }
 
+  /** Normal completion of an owned step uses the same acknowledged physical barrier. */
+  finishMotion(): Promise<void> {
+    return this.beginStop();
+  }
+
   /** Start or reuse the single in-flight physical stop, and expose its barrier. */
   private beginStop(): Promise<void> {
     if (this.barrier) return this.barrier;

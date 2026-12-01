@@ -15,6 +15,7 @@ import type {
   InspectTarget,
   LookParams,
   MaybeFact,
+  MotionStreamRequest,
   Receipt,
   ResolvedActionBudget,
   ResolvedWalkProfile,
@@ -43,7 +44,8 @@ import { dist } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
 import { evalTri } from './expr.js';
 import type { GuardEngine, GuardTrip, SafetyCheck } from './guards.js';
-import { LeaseBusyError, LeaseStepAbortedError, type BodyLease } from './lease.js';
+import { LeaseBusyError, LeaseStepAbortedError, type BodyLease, type LeaseStep } from './lease.js';
+import { MotionStream } from './motionStream.js';
 import type { IdleReflex, ReflexTicket } from './reflex.js';
 import { ProgressWatchdog, type WatchdogMode } from './watchdog.js';
 import type { WatcherManager } from './watcher.js';
@@ -131,10 +133,32 @@ export class L1Kernel {
   private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number; explicitMaxTicks?: number }>();
   private readonly parentBudgetContext = new AsyncLocalStorage<{ startTick: number; maxTicks: number }>();
   private readonly cfg: L1Config;
+  private readonly streaming: MotionStream;
 
   constructor(private readonly deps: L1Deps, cfg: Partial<L1Config> = {}) {
     this.cfg = { ...DEFAULT_L1_CONFIG, ...cfg };
     this.lastReturnTicket = deps.reflex.ticket();
+    this.streaming = new MotionStream(
+      (run) => this.bodyAction('body.motion.stream', 3, 'stream', true, null,
+        (signal, step) => run(signal, () => { void step.cancel('cancelled', 'stream exited'); })),
+      (req, signal) => deps.body.motion.stream?.(req, { signal }) ??
+        Promise.resolve({ accepted: false, code: 'error', detail: 'backend does not support stream' }),
+      () => deps.lease.finishMotion(),
+      (receipt, streamId) => ({
+        tool: 'body.motion.stream', effectStatus: receipt.accepted ? 'pass' : 'unobservable',
+        controlStatus: receipt.accepted ? 'completed' : 'blocked', controlOnly: true,
+        ...(receipt.accepted ? {} : { reason: 'precondition_failed', reasonDetail: receipt.detail }),
+        hud: this.hud(), data: { streamId, receipt },
+      }),
+    );
+  }
+
+  stream(request: MotionStreamRequest): Promise<ActionResult> {
+    return this.streaming.submit(request);
+  }
+
+  exitStream(): Promise<ActionResult | undefined> {
+    return this.streaming.exit();
   }
 
   get selfName(): string | undefined { return this.cfg.selfName; }
@@ -847,7 +871,7 @@ export class L1Kernel {
     label: string,
     controlOnly: boolean,
     mode: WatchdogMode | null,
-    fn: (signal: AbortSignal) => Promise<Receipt>,
+    fn: (signal: AbortSignal, step: LeaseStep) => Promise<Receipt>,
     target?: Vec3,
     until?: Expr,
     effectMode: EffectMode = 'generic',
@@ -896,7 +920,7 @@ export class L1Kernel {
           : null;
         const detachUntil = until ? this.untilMonitor(step.controller, until, () => { untilHit = true; }, () => { void step.cancel('cancelled', 'until satisfied'); }) : null;
         try {
-          return await fn(signal);
+          return await fn(signal, step);
         } finally {
           abortReason = step.signal.reason;
           detach?.();

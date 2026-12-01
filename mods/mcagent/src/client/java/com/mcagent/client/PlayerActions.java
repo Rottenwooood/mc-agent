@@ -28,6 +28,8 @@ import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -42,6 +44,9 @@ import com.mcagent.client.mixin.PlayerAccessor;
  * expressed as {@link ControlTask}s stepped by {@link ControlDispatcher}.
  */
 public final class PlayerActions {
+    private long streamTailUntil;
+    private String streamHand = "none";
+    private BlockPos streamDig;
 
     private static final int HOTBAR = 9;
     private static final int MAIN = 36;
@@ -194,6 +199,9 @@ private int findInventorySlot(Item item) {
     }
 
     public JsonObject stopMotion() {
+        streamTailUntil = 0;
+        streamHand = "none";
+        streamDig = null;
         input.reset();
         LocalPlayer p = mc.player;
         if (p != null) {
@@ -210,6 +218,96 @@ private int findInventorySlot(Item item) {
             }
         }
         return Wire.accepted("motion stopped");
+    }
+
+    public boolean streamHolding() {
+        if (streamTailUntil == 0) return false;
+        if (mc.player != null && streamScreenAllowed() && System.nanoTime() < streamTailUntil) return true;
+        stopMotion();
+        return false;
+    }
+
+    public ControlTask streamTask(JsonObject args) {
+        JsonArray chunks = args.getAsJsonArray("chunks");
+        if (chunks == null || chunks.isEmpty() || chunks.size() > 16) throw new IllegalArgumentException("invalid motion chunks");
+        int total = 0;
+        for (var raw : chunks) {
+            int n = raw.getAsJsonObject().get("ticks").getAsInt();
+            if (n < 1 || n > 40 || (total += n) > 80) throw new IllegalArgumentException("invalid motion ticks");
+        }
+        boolean hold = args.has("holdTail") && args.get("holdTail").getAsBoolean();
+        return new ControlTask("stream", 2000) {
+            int index;
+            int elapsed;
+
+            @Override
+            public boolean step() {
+                streamTailUntil = 0;
+                LocalPlayer p = mc.player;
+                if (p == null || p.isDeadOrDying() || mc.gameMode == null || !streamScreenAllowed()) {
+                    stopMotion();
+                    complete(Wire.rejected("body not ready for motion stream"));
+                    return true;
+                }
+                if (index == chunks.size()) {
+                    if (hold) streamTailUntil = System.nanoTime() + 600_000_000L;
+                    else stopMotion();
+                    complete(Wire.accepted("stream batch complete"));
+                    return true;
+                }
+                JsonObject chunk = chunks.get(index).getAsJsonObject();
+                JsonObject keys = chunk.getAsJsonObject("keys");
+                int ticks = chunk.get("ticks").getAsInt();
+                input.move((down(keys, "forward") ? 1 : 0) - (down(keys, "back") ? 1 : 0),
+                        (down(keys, "left") ? 1 : 0) - (down(keys, "right") ? 1 : 0));
+                input.jumping = down(keys, "jump");
+                input.shiftKeyDown = down(keys, "sneak");
+                p.setSprinting(down(keys, "sprint"));
+                if (chunk.has("yawDelta")) p.setYRot(p.getYRot() + chunk.get("yawDelta").getAsFloat() / ticks);
+                if (chunk.has("pitchDelta")) p.setXRot(net.minecraft.util.Mth.clamp(
+                        p.getXRot() + chunk.get("pitchDelta").getAsFloat() / ticks, -90, 90));
+                streamHand(p, chunk.has("hand") ? chunk.get("hand").getAsString() : "none");
+                if (++elapsed == ticks) { elapsed = 0; index++; }
+                return false;
+            }
+
+            @Override
+            protected void onCancel() { stopMotion(); }
+        };
+    }
+
+    private boolean streamScreenAllowed() {
+        return mc.screen == null || (!mc.hasSingleplayerServer() && mc.screen instanceof net.minecraft.client.gui.screens.PauseScreen);
+    }
+
+    private static boolean down(JsonObject keys, String name) {
+        return keys.has(name) && keys.get(name).getAsBoolean();
+    }
+
+    private void streamHand(LocalPlayer p, String next) {
+        if (!next.equals(streamHand)) {
+            if ("use".equals(streamHand) && p.isUsingItem()) mc.gameMode.releaseUsingItem(p);
+            if ("attack".equals(streamHand)) mc.gameMode.stopDestroyBlock();
+            streamDig = null;
+            if ("use".equals(next)) mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
+        }
+        if ("attack".equals(next)) {
+            mc.gameRenderer.pick(1.0F);
+            if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
+                if (hit.getBlockPos().equals(streamDig)) mc.gameMode.continueDestroyBlock(streamDig, hit.getDirection());
+                else {
+                    if (streamDig != null) mc.gameMode.stopDestroyBlock();
+                    streamDig = hit.getBlockPos();
+                    mc.gameMode.startDestroyBlock(streamDig, hit.getDirection());
+                }
+            } else {
+                if (streamDig != null) mc.gameMode.stopDestroyBlock();
+                streamDig = null;
+                if (mc.hitResult instanceof EntityHitResult hit) mc.gameMode.attack(p, hit.getEntity());
+            }
+            p.swing(InteractionHand.MAIN_HAND);
+        }
+        streamHand = next;
     }
 
     // ---------------------------------------------------------------- inventory (inline)

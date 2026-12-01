@@ -33,13 +33,13 @@ public class ClientControllerMod implements ClientModInitializer {
                 started = true;
             }
             if (client.player != null) {
-                if (dispatcher.busy()) {
+                if (dispatcher.busy() || actions.streamHolding()) {
                     actions.ensureInput();
                 }
             }
             dispatcher.tick();
             if (client.player != null) {
-                if (dispatcher.busy()) {
+                if (dispatcher.busy() || actions.streamHolding()) {
                     actions.syncJump();
                 } else {
                     actions.releaseInput();

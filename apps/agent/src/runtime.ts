@@ -8,6 +8,7 @@ import type {
   FlowBudget,
   FlowProgram,
   GuardTemplate,
+  MotionStreamRequest,
   ProjectionConfig,
   ReflexExecutor,
   SurvivalRuleConfig,
@@ -63,7 +64,6 @@ export class ResidentRuntime {
   private visualReplayAfter = -1;
   private started = false;
   private stopped = false;
-  private visualReplayAfter = -1;
   private toolSignature = '';
 
   constructor(
@@ -225,12 +225,17 @@ export class ResidentRuntime {
       };
     }
     try {
+      const exit = validated.opName === 'body.motion.stream' ? undefined : await this.kernel.l1.exitStream();
+      if (exit?.reason === 'backend_error') {
+        this.kernel.l1.noteDelivery();
+        return exit;
+      }
       const vision = this.bodyPort instanceof ClientModBodyAdapter ? this.bodyPort : undefined;
       const motion = ['act.nav.goto', 'body.motion.walk', 'body.motion.steer', 'body.motion.track'].includes(validated.opName);
       if (vision && motion) void vision.markFrame().catch(() => {});
       const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report));
       this.kernel.l1.noteDelivery();
-      const receipt = result as Record<string, unknown>;
+      const receipt: Record<string, unknown> = { ...(result as Record<string, unknown>), ...(exit?.delta ? { streamExitDelta: exit.delta } : {}) };
       const silent = /^(act\.(inv|work)\.|body\.window\.|skill\.|flow\.(?!run$))/.test(validated.opName);
       if (vision && !silent && (motion || validated.opName === 'obs.look' || receipt?.controlStatus === 'interrupted')) {
         const frame = asFrame(await vision.readFrame({ capture: true, low: true }).catch(() => undefined));
@@ -297,6 +302,7 @@ export class ResidentRuntime {
   }
 
   private async dispatchOp(opName: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
+    if (opName === 'body.motion.stream') return this.kernel.l1.stream(args as unknown as MotionStreamRequest);
     if (opName === 'obs.inspect_view' || opName === 'obs.pixel_raycast') return this.dispatchVision(opName, args);
     if (opName === 'body.session.state') {
       const state = await this.bodyPort.session.state();
