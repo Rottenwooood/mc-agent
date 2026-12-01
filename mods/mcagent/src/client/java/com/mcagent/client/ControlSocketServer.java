@@ -191,6 +191,11 @@ public final class ControlSocketServer {
         mc.execute(() -> {
             try {
                 switch (op) {
+                    case "vision.mark" -> {
+                        FrameRing.mark(args.has("count") ? args.get("count").getAsInt() : 1);
+                        inline(id, Wire.accepted("capture requested"), conn);
+                    }
+                    case "vision.frame" -> FrameRing.query(args).thenAccept(r -> inline(id, r, conn));
                     case "motion.aim" -> inline(id, actions.bodyAim(args), conn);
                     case "motion.steer" -> task(id, actions.steerTask(steerArgs(args)), conn);
                     case "motion.walk" -> task(id, actions.gotoTask(walkArgs(args)), conn);

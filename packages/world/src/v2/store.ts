@@ -658,8 +658,8 @@ export class WorldStore implements ShellSource {
     };
   }
 
-  async raycast(opts?: { targetPos?: Vec3; face?: string; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
-    const crosshair = opts?.targetPos === undefined && opts?.face === undefined;
+  async raycast(opts?: { targetPos?: Vec3; face?: string; maxDistance?: number; projection?: import('@mc-agent/schema').RaycastRequest['projection'] }): Promise<MaybeFact<RaycastResult>> {
+    const crosshair = opts?.targetPos === undefined && opts?.face === undefined && opts?.projection === undefined;
     const requestView = crosshair ? this.currentView() : undefined;
     const requestRevision = this.raycastRevision;
     const fact = await this.port.raycast(opts as never);

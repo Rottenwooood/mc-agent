@@ -205,6 +205,30 @@ export const OP_CATALOG: readonly OpContract[] = [
     schema: sObj({ maxDistance: f(sNum({ min: 0.0001 })) }),
   },
   {
+    name: 'obs.inspect_view', mcpTool: 'obs__query', op: 'inspect_view',
+    summary: 'Read up to four archived frames or native-pixel crops for a question.',
+    schema: sObj({
+      question: f(sStr(1), true),
+      views: f(sArr(sObj({
+        frameId: f(sStr(1), true),
+        region: f(sObj({
+          x: f(sNum({ integer: true, min: 0 }), true),
+          y: f(sNum({ integer: true, min: 0 }), true),
+          w: f(sNum({ integer: true, min: 1 }), true),
+          h: f(sNum({ integer: true, min: 1 }), true),
+        })),
+      }), { minItems: 1, maxItems: 4 }), true),
+    }, { refine: (o) => (o.question as string).trim() ? null : 'question must be nonblank' }),
+  },
+  {
+    name: 'obs.pixel_raycast', mcpTool: 'obs__query', op: 'pixel_raycast',
+    summary: 'Project normalized [0,1] image coordinates; only an unchanged eye can query live blocks.',
+    schema: sObj({
+      frameId: f(sStr(1), true), u: f(sNum({ min: 0, max: 1 }), true),
+      v: f(sNum({ min: 0, max: 1 }), true), maxDistance: f(sNum({ min: 0.001, max: 24 })),
+    }),
+  },
+  {
     name: 'obs.recipes', mcpTool: 'obs__query', op: 'recipes',
     summary: 'Read recipes and plan for one item.',
     schema: sObj({
@@ -741,8 +765,8 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'obs__query', title: 'obs__query', kind: 'multi', prefix: 'obs',
-    ops: ['inventory', 'inspect', 'raycast', 'recipes', 'memory'],
-    description: 'Authoritative read queries: inventory, inspect, raycast, recipes, memory. Ex: {"op":"inventory","args":{"detail":"slots"}}.',
+    ops: ['inventory', 'inspect', 'raycast', 'recipes', 'memory', 'inspect_view', 'pixel_raycast'],
+    description: 'Read inventory, inspect, raycast, recipes, memory, inspect_view (native crops), pixel_raycast (normalized u/v).',
   },
   {
     name: 'act__nav', title: 'act__nav', kind: 'direct', directOp: 'act.nav.goto',

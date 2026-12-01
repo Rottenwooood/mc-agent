@@ -31,6 +31,7 @@ export interface KernelRuntimeOptions {
   projection?: ProjectionConfig;
   projector?: ObservationProjector;
   onGuardTrip?: (trip: GuardTrip) => void;
+  onReflexTrigger?: () => void;
 }
 
 export class KernelRuntime {
@@ -51,7 +52,7 @@ export class KernelRuntime {
     this.rules = new RuleRuntime(opts.store, this.lease);
     this.guards = new GuardEngine(opts.store, this.lease, { ...DEFAULT_GUARD_CONFIG, ...opts.guard }, opts.onGuardTrip, this.rules);
     this.watchers = new WatcherManager(opts.store, this.lease, this.alerts, this.rules);
-    this.reflex = new IdleReflex(this.lease, this.alerts, opts.reflexHardLimit);
+    this.reflex = new IdleReflex(this.lease, this.alerts, opts.reflexHardLimit, opts.onReflexTrigger);
     this.sessionRules = new SessionRuleEngine(this.rules, this.lease, this.alerts, this.reflex);
     this.projector = opts.projector ?? new ObservationProjector(opts.store, opts.projection);
     this.l1 = new L1Kernel(

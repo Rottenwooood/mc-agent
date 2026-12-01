@@ -213,7 +213,13 @@ export async function startBridge(): Promise<void> {
         isError: true,
       };
     }
-    return { content: [{ type: 'text', text: JSON.stringify({ tool: name, ...(r.result as Record<string, unknown>) }) }], isError: false };
+    const { _images, ...result } = r.result as Record<string, unknown>;
+    const content = [{ type: 'text' as const, text: JSON.stringify({ tool: name, ...result }) }];
+    const images = Array.isArray(_images)
+      ? _images.filter((image): image is string => typeof image === 'string')
+          .map((data) => ({ type: 'image' as const, mimeType: 'image/png', data }))
+      : [];
+    return { content: [...content, ...images], isError: false };
   });
 
   await server.connect(new StdioServerTransport());

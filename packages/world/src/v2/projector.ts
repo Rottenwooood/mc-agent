@@ -131,6 +131,11 @@ export class ObservationProjector {
 
   // ---- HUD ----
 
+  hasThreats(): boolean {
+    const self = this.store.self?.value;
+    return !!self && this._threats(self).length > 0;
+  }
+
   private _threats(self: SelfState): AmbientHud['threats'] {
     const extra = new Set(this.config.hudEntityIds);
     return this.store

@@ -269,11 +269,12 @@ export class ObserverWorldPort implements WorldPort {
     }
   }
 
-  async raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>> {
+  async raycast(opts?: import('@mc-agent/schema').RaycastRequest): Promise<MaybeFact<RaycastResult>> {
     const body = this.withPlayer({
       ...(opts?.targetPos !== undefined ? { target_pos: [...opts.targetPos] } : {}),
       ...(opts?.face !== undefined ? { face: opts.face } : {}),
       ...(opts?.maxDistance !== undefined ? { max_distance: opts.maxDistance } : {}),
+      ...(opts?.projection ? { projection: opts.projection } : {}),
     });
     try {
       const w = await this.post<WireRaycast>('/raycast', body);

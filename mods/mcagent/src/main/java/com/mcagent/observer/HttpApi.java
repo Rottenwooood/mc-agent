@@ -453,7 +453,20 @@ public final class HttpApi {
 
         BlockPos targetBlock = null;
         Vec3 aim;
-        if (req.has("target_pos")) {
+        if (req.has("projection")) {
+            JsonObject projection = req.getAsJsonObject("projection");
+            if (req.has("target_pos") || face != null || !Double.isFinite(maxDistance) || maxDistance <= 0 || maxDistance > 24
+                    || !level.dimension().location().toString().equals(str(projection, "dimension", ""))) {
+                return error("invalid projected ray");
+            }
+            Vec3 eye = readVec3(projection.getAsJsonArray("eye"), null);
+            Vec3 direction = readVec3(projection.getAsJsonArray("direction"), null);
+            if (eye == null || direction == null || !(eye.distanceToSqr(from) <= 0.15 * 0.15)
+                    || !(Math.abs(direction.lengthSqr() - 1) < 0.001)) {
+                return error("frame eye no longer matches current player eye");
+            }
+            aim = from.add(direction.scale(maxDistance));
+        } else if (req.has("target_pos")) {
             targetBlock = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), from));
             aim = aimAt(level, targetBlock, face);
         } else {

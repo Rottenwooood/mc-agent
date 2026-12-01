@@ -55,6 +55,14 @@ export interface RaycastResult {
   clearToTarget?: boolean;
 }
 
+export interface RaycastRequest {
+  targetPos?: Vec3;
+  face?: Face;
+  maxDistance?: number;
+  /** Live projection only: the expected eye and dimension guard against a moved origin. */
+  projection?: { eye: Vec3; dimension: string; direction: Vec3 };
+}
+
 export type RecipeKind = 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
 
 export interface RecipeEntry {
@@ -170,7 +178,7 @@ export interface WorldPort {
   events(cursor?: EventCursor, max?: number): Promise<EventPage>;
   /** 20Hz self_tick plus immediate change frames; the implementation reconnects by (epoch, seq). */
   stream(cursor?: EventCursor, signal?: AbortSignal): AsyncIterable<StreamFrame>;
-  raycast(opts?: { targetPos?: Vec3; face?: Face; maxDistance?: number }): Promise<MaybeFact<RaycastResult>>;
+  raycast(opts?: RaycastRequest): Promise<MaybeFact<RaycastResult>>;
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>>;
   /** Read-only capability oracle on observed targets and real inventory slots; returns Unknown if unconfirmable. */
   toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>>;

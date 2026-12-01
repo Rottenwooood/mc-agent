@@ -69,6 +69,15 @@ export class ClientModBodyAdapter implements BodyPort {
     };
   }
 
+  async markFrame(count = 1): Promise<void> {
+    await this.call('vision.mark', { count });
+  }
+
+  async readFrame(args: Record<string, unknown>): Promise<unknown> {
+    const result = await this.callRaw('vision.frame', args);
+    return result.receipt?.accepted === true ? result.result : undefined;
+  }
+
   readonly motion: BodyPort['motion'] = {
     aim: (target) => this.call('motion.aim', { target }),
     steer: (controls, maxTicks, opts) => this.call('motion.steer', { controls, maxTicks }, opts),

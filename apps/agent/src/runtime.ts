@@ -15,7 +15,7 @@ import type {
   WalkProfile,
   WorldPort,
 } from '@mc-agent/schema';
-import { buildMcpInputSchema, MCP_TOOLS, validateMcpCall } from '@mc-agent/schema';
+import { buildMcpInputSchema, isUnknown, MCP_TOOLS, validateMcpCall } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { DEFAULT_SURVIVAL_RULES, KernelRuntime, LeaseBusyError, LeaseStepAbortedError } from '@mc-agent/kernel';
 import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS, STDLIB_GUARDS } from '@mc-agent/flow';
@@ -24,6 +24,7 @@ import { ToolRegistry } from '@mc-agent/interfaces-mcp';
 import { ObserverWorldPort } from '@mc-agent/adapters-observer';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
 import { MineflayerBodyAdapter } from '@mc-agent/adapters-mineflayer';
+import { asFrame, projectedRay, type FrameView } from './vision.js';
 
 export interface ResidentConfig {
   username: string;
@@ -60,6 +61,7 @@ export class ResidentRuntime {
   readonly skills: SkillLibrary;
   private started = false;
   private stopped = false;
+  private visualReplayAfter = -1;
   private toolSignature = '';
 
   constructor(
@@ -76,11 +78,17 @@ export class ResidentRuntime {
       onError: (e) => console.error('[resident] world error:', String((e as Error)?.message ?? e)),
     });
     this.projector = new ObservationProjector(this.worldStore, config.projection);
+    const guardCapture = () => {
+      this.visualReplayAfter = this.worldStore.serverTick + 20;
+      if (bodyPort instanceof ClientModBodyAdapter) void bodyPort.markFrame(3).catch(() => {});
+    };
     this.kernel = new KernelRuntime({
       store: this.worldStore,
       body: bodyPort,
       selfName: config.username,
       projector: this.projector,
+      onGuardTrip: guardCapture,
+      onReflexTrigger: guardCapture,
       ...(config.reflexHardLimit ? { reflexHardLimit: config.reflexHardLimit } : {}),
       l1: {
         ...(config.walk ? { walk: config.walk } : {}),
@@ -214,9 +222,21 @@ export class ResidentRuntime {
       };
     }
     try {
+      const vision = this.bodyPort instanceof ClientModBodyAdapter ? this.bodyPort : undefined;
+      const motion = ['act.nav.goto', 'body.motion.walk', 'body.motion.steer', 'body.motion.track'].includes(validated.opName);
+      if (vision && motion) void vision.markFrame().catch(() => {});
       const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report));
       this.kernel.l1.noteDelivery();
-      return result;
+      const receipt = result as Record<string, unknown>;
+      const silent = /^(act\.(inv|work)\.|body\.window\.|skill\.|flow\.(?!run$))/.test(validated.opName);
+      if (vision && !silent && (motion || validated.opName === 'obs.look' || receipt?.controlStatus === 'interrupted')) {
+        const frame = asFrame(await vision.readFrame({ capture: true, low: true }).catch(() => undefined));
+        if (frame?.image) {
+          const { image, ...view } = frame;
+          return { ...receipt, view, _images: [image] };
+        }
+      }
+      return receipt;
     } catch (e) {
       this.kernel.l1.noteDelivery();
       if (e instanceof LeaseBusyError) {
@@ -274,6 +294,7 @@ export class ResidentRuntime {
   }
 
   private async dispatchOp(opName: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
+    if (opName === 'obs.inspect_view' || opName === 'obs.pixel_raycast') return this.dispatchVision(opName, args);
     if (opName === 'body.session.state') {
       const state = await this.bodyPort.session.state();
       return { tool: opName, effectStatus: 'pass', controlStatus: 'completed', data: state, hud: this.hud() };
@@ -318,6 +339,40 @@ export class ResidentRuntime {
     if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report);
     if (opName.startsWith('skill.')) return this.dispatchSkill(opName, args);
     return this.bad(opName, `unknown operation ${opName}`);
+  }
+
+  private async dispatchVision(op: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!(this.bodyPort instanceof ClientModBodyAdapter)) return this.bad(op, 'no visual backend');
+    const body = this.bodyPort;
+    if (op === 'obs.inspect_view') {
+      if (!this.worldStore.isFresh() || this.projector.hasThreats() || this.kernel.reflex.current.active ||
+          this.worldStore.serverTick < this.visualReplayAfter) {
+        return this.bad(op, 'visual review deferred until safe');
+      }
+      const views = await Promise.all((args.views as FrameView[]).map(async (view) => {
+        const frame = asFrame(await body.readFrame(view as unknown as Record<string, unknown>));
+        return frame?.image ? frame : undefined;
+      }));
+      if (views.some((frame) => frame === undefined)) return this.bad(op, 'frame unavailable or crop outside frame');
+      const records = views.filter((frame) => frame !== undefined).map(({ image, ...frame }) => ({ image: image!, frame }));
+      return { ...this.ok(op, { question: args.question, views: records.map((r) => r.frame) }), _images: records.map((r) => r.image) };
+    }
+    const latest = asFrame(await body.readFrame({ frameId: 'latest', metadataOnly: true }));
+    const frame = args.frameId === 'latest' || args.frameId === latest?.frameId ? latest
+      : asFrame(await body.readFrame({ frameId: args.frameId, metadataOnly: true }));
+    if (!frame) return this.bad(op, 'frame unavailable');
+    const { eye, dimension, direction, yaw, pitch } = projectedRay(frame, args.u as number, args.v as number);
+    const maxDistance = (args.maxDistance as number | undefined) ?? 24;
+    const self = this.worldStore.self?.value;
+    const currentEye = self && [self.pos[0], self.pos[1] + self.eyeHeight, self.pos[2]];
+    const current = latest?.frameId === frame.frameId && self?.dimension === dimension && currentEye &&
+      Date.now() - frame.capturedAt <= 1000 && Math.hypot(...eye.map((n, i) => n - currentEye[i]!)) <= 0.15;
+    const ray = current ? await this.worldStore.raycast({ projection: { eye, dimension, direction }, maxDistance }) : undefined;
+    const block = ray && !isUnknown(ray) ? ray.value.block : undefined;
+    return this.ok(op, {
+      frameId: frame.frameId, yaw, pitch,
+      ...(block ? { block, source: 'live_authoritative' } : { directionOnly: true }),
+    });
   }
 
   private async dispatchFlowLib(name: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
