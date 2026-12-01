@@ -84,6 +84,12 @@ const sAnyOf = (variants: readonly VSchema[], summary?: string): VSchema => ({
 });
 
 const f = (schema: VSchema, required = false): VField => ({ schema, required });
+const SKILL_NOTE = sObj({
+  name: f(sStr(1), true),
+  description: f(sStr()),
+  tags: f(sArr(sStr(1))),
+  text: f(sStr(), true),
+});
 
 const VEC3: VSchema = sArr(sNum(), { minItems: 3, maxItems: 3 });
 const FACE: VSchema = sEnum(['up', 'down', 'north', 'south', 'east', 'west']);
@@ -737,12 +743,22 @@ export const OP_CATALOG: readonly OpContract[] = [
   {
     name: 'skill.write', mcpTool: 'skill', op: 'write',
     summary: 'Write or replace a user text skill note.',
-    schema: sObj({
-      name: f(sStr(1), true),
-      description: f(sStr()),
-      tags: f(sArr(sStr(1))),
-      text: f(sStr(), true),
-    }),
+    schema: SKILL_NOTE,
+  },
+  {
+    name: 'skill.working_read', mcpTool: 'skill', op: 'working_read',
+    summary: 'Read untrusted working notes; validate coordinates against live facts.',
+    schema: sObj({}),
+  },
+  {
+    name: 'skill.working_write', mcpTool: 'skill', op: 'working_write',
+    summary: 'Replace working notes; mark world clues with dimension and tick.',
+    schema: sObj({ text: f(sStr(), true) }),
+  },
+  {
+    name: 'skill.checkpoint', mcpTool: 'skill', op: 'checkpoint',
+    summary: 'Persist working notes and optionally a durable skill in one recoverable operation.',
+    schema: sObj({ text: f(sStr(), true), skill: f(SKILL_NOTE) }),
   },
   {
     name: 'skill.list', mcpTool: 'skill', op: 'list',
@@ -828,8 +844,8 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'skill', title: 'skill', kind: 'multi', prefix: 'skill',
-    ops: ['write', 'list', 'read'],
-    description: 'Skill notes: write, list, read (includes read-only "flow-ir-spec" IR/Expr/Target reference).',
+    ops: ['write', 'list', 'read', 'working_read', 'working_write', 'checkpoint'],
+    description: 'Skills and working clues: write/list/read, working_read/working_write, checkpoint. Read "flow-ir-spec" for IR.',
   },
 ];
 

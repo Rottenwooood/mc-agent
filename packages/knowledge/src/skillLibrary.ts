@@ -1,8 +1,8 @@
 // Skill library (text layer): methodology / pitfalls / reminders. Skills are not callable;
 // they are guidance retrieved on demand and injected into the prompt. Persisted as JSON.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { atomicWrite } from './workingMemory.js';
 
 export interface SkillNote {
   name: string;
@@ -55,6 +55,10 @@ export class SkillLibrary {
   }
 
   write(input: SkillInput): SkillNote {
+    return this.commitWrite(this.prepareWrite(input));
+  }
+
+  prepareWrite(input: SkillInput): SkillNote {
     if (this.builtins.has(input.name)) {
       throw new Error(`cannot overwrite read-only skill ${input.name}`);
     }
@@ -68,8 +72,20 @@ export class SkillLibrary {
       created: existing?.created ?? at,
       updated: at,
     };
+    return note;
+  }
+
+  commitWrite(note: SkillNote): SkillNote {
+    if (this.builtins.has(note.name)) throw new Error(`cannot overwrite read-only skill ${note.name}`);
+    const previous = this.notes.get(note.name);
     this.notes.set(note.name, note);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      if (previous) this.notes.set(note.name, previous);
+      else this.notes.delete(note.name);
+      throw error;
+    }
     return note;
   }
 
@@ -115,8 +131,7 @@ export class SkillLibrary {
   }
 
   save(path: string): void {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(this.toJSON(), null, 2));
+    atomicWrite(path, JSON.stringify(this.toJSON(), null, 2));
   }
 
   private persist(): void {

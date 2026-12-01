@@ -22,6 +22,9 @@
 - **批量与可复用流程**：需要批量采集/建造/多步流水线前，先用 `flow__lib`（`{"op":"list"}`）查看已激活 `lib.agent.*`、内置 `lib.std.*` 与可引用守卫模板 `lib.guard.*`；`flow__lib` `op:"define"`（传 `program` 或 `guard`）校验通过即刻生效（需要测试后再启用才传 `draft:true`）。编写新 Flow / Guard 时按需 `skill` 读取 `flow-ir-spec`，不要手动循环几十次单步动作或伪造 `lib` 名称。
 - **异步等待与紧凑模式**：等待熔炼/条件触发优先用 `watch`（条件可能一开始已为真时传 `trigger:"level"`）；`act__*` 与 `flow__run` 高频/批处理可传顶层 `report: "compact"` 节省上下文，失败时再结合展开结果或 `obs__query` 排查。
 - **结果以权威观测为准**：动作返回是证据包络；关键状态再用 `obs__query` / `obs__look` 验证。
+- **证据优先级**：`WorldStore` / `WorldDelta` > 实时截图 > `working.md`。用 `skill` 的 `working_read`、`working_write`、`checkpoint` 管理草稿；坐标、箱子、死亡点等只作线索，必须标注 `(dim, tick)`，执行前重新验证。阶段目标完成后归档可复用经验并清理草稿。
+- **先脱险，再回放**：`hud.threats` 非空或刚发生严重抢占时，先进入安全状态、刷新观测，再用 `obs__query` 的 `inspect_view`。旧帧的 `pixel_raycast` 只保证方向，不能替代当前世界证据。
+- **只在试探或恢复时写预期**：先简写预期结果，动作后用 `WorldDelta` 和画面对照；若观测不同就调整下一步，不重复无效动作。成熟批处理 Flow 不重复写预测。
 
 ## 报告
 

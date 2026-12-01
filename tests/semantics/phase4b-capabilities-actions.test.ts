@@ -971,7 +971,10 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(res.reason).toBe('budget_exceeded');
 
       // Runtime 15-tool MCP surface + single-source OP_CATALOG contracts.
-      const rt = new ResidentRuntime(port, body, { username: 'Agent', autoJoin: false });
+      const rt = new ResidentRuntime(port, body, {
+        username: 'Agent', autoJoin: false,
+        actionsPath: '.mc-agent/phase4b-test/actions.json', skillsPath: '.mc-agent/phase4b-test/skills.json',
+      });
       try {
         const tools = new Map(rt.registry.list().map((t) => [t.name, t]));
         expect(tools.size).toBe(15);

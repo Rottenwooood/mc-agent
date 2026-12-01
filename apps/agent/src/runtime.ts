@@ -19,7 +19,7 @@ import { buildMcpInputSchema, isUnknown, MCP_TOOLS, validateMcpCall } from '@mc-
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { DEFAULT_SURVIVAL_RULES, KernelRuntime, LeaseBusyError, LeaseStepAbortedError } from '@mc-agent/kernel';
 import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS, STDLIB_GUARDS } from '@mc-agent/flow';
-import { ActionLibrary, FLOW_IR_SPEC, SkillLibrary } from '@mc-agent/knowledge';
+import { ActionLibrary, FLOW_IR_SPEC, SkillLibrary, WorkingMemory, type SkillInput } from '@mc-agent/knowledge';
 import { ToolRegistry } from '@mc-agent/interfaces-mcp';
 import { ObserverWorldPort } from '@mc-agent/adapters-observer';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
@@ -59,6 +59,8 @@ export class ResidentRuntime {
   readonly config: ResidentConfig;
   readonly library: ActionLibrary;
   readonly skills: SkillLibrary;
+  private readonly working: WorkingMemory;
+  private visualReplayAfter = -1;
   private started = false;
   private stopped = false;
   private visualReplayAfter = -1;
@@ -119,6 +121,7 @@ export class ResidentRuntime {
     });
     this.skills = SkillLibrary.load(config.skillsPath);
     this.skills.installBuiltin(FLOW_IR_SPEC);
+    this.working = new WorkingMemory(this.skills, config.skillsPath);
     this.installStaticTools();
     this.syncDynamicTools();
     const reflexExecutor: ReflexExecutor = async (request) => {
@@ -519,6 +522,20 @@ export class ResidentRuntime {
   }
 
   private dispatchSkill(name: string, args: Record<string, unknown>): Record<string, unknown> {
+    try {
+      this.working.recover();
+      if (name === 'skill.working_read') return this.ok(name, { text: this.working.read() });
+      if (name === 'skill.working_write') {
+        this.working.write(args.text as string);
+        return this.ok(name, { saved: true });
+      }
+      if (name === 'skill.checkpoint') {
+        this.working.checkpoint(args.text as string, args.skill as SkillInput | undefined);
+        return this.ok(name, { saved: true });
+      }
+    } catch (e) {
+      return this.bad(name, String((e as Error)?.message ?? e));
+    }
     if (name === 'skill.write') {
       try {
         const note = this.skills.write({
