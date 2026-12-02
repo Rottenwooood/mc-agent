@@ -573,6 +573,8 @@ public ControlTask steerTask(JsonObject args) {
         if (p.isShiftKeyDown() == sneak) {
             return;
         }
+        // LocalPlayer reads the input flag, not the shared entity flag.
+        p.input.shiftKeyDown = sneak;
         p.setShiftKeyDown(sneak);
         p.connection.send(new ServerboundPlayerCommandPacket(
                 p, sneak ? ServerboundPlayerCommandPacket.Action.PRESS_SHIFT_KEY
@@ -707,6 +709,7 @@ public ControlTask steerTask(JsonObject args) {
             public boolean step() {
                 LocalPlayer p = mc.player;
                 if (p == null) {
+                    releaseUse(null);
                     complete(Wire.rejected("no player"));
                     return true;
                 }
@@ -714,6 +717,8 @@ public ControlTask steerTask(JsonObject args) {
                     mc.gameMode.useItem(p, off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND);
                     started = true;
                 }
+                // Vanilla releases the active item each tick unless use remains held.
+                mc.options.keyUse.setDown(p.isUsingItem());
                 if (++n >= maxTicks) {
                     releaseUse(p);
                     complete(Wire.accepted("held"));
@@ -730,6 +735,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     private void releaseUse(LocalPlayer p) {
+        mc.options.keyUse.setDown(false);
         if (p != null && p.isUsingItem()) {
             mc.gameMode.releaseUsingItem(p);
         }

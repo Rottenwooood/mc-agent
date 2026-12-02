@@ -171,7 +171,7 @@ public final class JsonViews {
             o.addProperty("hp", living.getHealth());
             o.addProperty("max_hp", living.getMaxHealth());
         }
-        entityActivity(e, o);
+        entityMetadata(e, o);
         if (e instanceof ItemEntity drop) {
             ItemStack stack = drop.getItem();
             JsonObject d = new JsonObject();
@@ -179,23 +179,6 @@ public final class JsonViews {
             d.addProperty("item", id == null ? "unknown" : id.toString());
             d.addProperty("count", stack.getCount());
             o.add("item_drop", d);
-        }
-        JsonObject extra = new JsonObject();
-        if (e instanceof AgeableMob ageable) {
-            extra.addProperty("baby", ageable.isBaby());
-        }
-        if (e instanceof Sheep sheep) {
-            extra.addProperty("sheared", sheep.isSheared());
-        }
-        if (e instanceof Villager villager) {
-            ResourceLocation prof = BuiltInRegistries.VILLAGER_PROFESSION
-                    .getKey(villager.getVillagerData().getProfession());
-            if (prof != null) {
-                extra.addProperty("profession", prof.toString());
-            }
-        }
-        if (extra.size() > 0) {
-            o.add("extra", extra);
         }
         return o;
     }
@@ -263,7 +246,7 @@ public final class JsonViews {
         return o;
     }
 
-    static void entityActivity(Entity e, JsonObject out) {
+    static void entityMetadata(Entity e, JsonObject out) {
         if (e instanceof Creeper creeper) out.addProperty("swell", creeper.getSwelling(1.0F));
         if (e instanceof LivingEntity living) {
             out.addProperty("using_item", living.isUsingItem());
@@ -271,6 +254,15 @@ public final class JsonViews {
         }
         if (e instanceof NeutralMob mob) out.addProperty("angry", mob.isAngry());
         if (e.getVehicle() != null) out.addProperty("riding_entity_id", e.getVehicle().getId());
+        JsonObject extra = new JsonObject();
+        if (e instanceof AgeableMob ageable) extra.addProperty("baby", ageable.isBaby());
+        if (e instanceof Sheep sheep) extra.addProperty("sheared", sheep.isSheared());
+        if (e instanceof Villager villager) {
+            ResourceLocation prof = BuiltInRegistries.VILLAGER_PROFESSION
+                    .getKey(villager.getVillagerData().getProfession());
+            if (prof != null) extra.addProperty("profession", prof.toString());
+        }
+        if (extra.size() > 0) out.add("extra", extra);
     }
 
     private static JsonObject collisionAt(ServerPlayer p) {

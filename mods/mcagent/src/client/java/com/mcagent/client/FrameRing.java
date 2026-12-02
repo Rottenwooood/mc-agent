@@ -35,7 +35,7 @@ public final class FrameRing {
     private static final int CAPACITY = 256;
     private static final long BYTE_CAPACITY = 384L * 1024 * 1024;
     private static long bytes;
-    private static CompletableFuture<Frame> capture;
+    private static CompletableFuture<Frame> pendingCapture;
     private static int requested;
     private static boolean inFlight;
     private static Vec3 previousPos;
@@ -47,7 +47,7 @@ public final class FrameRing {
 
     static synchronized void mark(int count) {
         requested = Math.max(requested, Math.max(1, Math.min(count, 3)));
-        if (capture == null || capture.isDone()) capture = new CompletableFuture<>();
+        if (pendingCapture == null) pendingCapture = new CompletableFuture<>();
     }
 
     public static synchronized void rendered(GameRenderer renderer, float tickDelta, double fov) {
@@ -57,8 +57,8 @@ public final class FrameRing {
             FRAMES.clear();
             bytes = 0;
             previousPos = null;
-            if (capture != null) capture.complete(null);
-            capture = null;
+            if (pendingCapture != null) pendingCapture.complete(null);
+            pendingCapture = null;
             requested = 0;
         }
         Camera camera = renderer.getMainCamera();
@@ -69,8 +69,9 @@ public final class FrameRing {
         boolean threshold = previousPos != null && (pos.distanceToSqr(previousPos) > 64
                 || Math.abs(Mth.wrapDegrees(yaw - previousYaw)) > 60 || Math.abs(pitch - previousPitch) > 60);
         if (inFlight || (!threshold && requested == 0)) return;
-        CompletableFuture<Frame> target = capture == null || capture.isDone() ? new CompletableFuture<>() : capture;
-        capture = target;
+        // Only requests registered before this readback may share this frame.
+        CompletableFuture<Frame> target = pendingCapture == null ? new CompletableFuture<>() : pendingCapture;
+        pendingCapture = null;
         if (requested > 0) requested--;
         inFlight = true;
         Object world = level;
@@ -128,7 +129,7 @@ public final class FrameRing {
         synchronized (FrameRing.class) {
             if (args.has("capture") && args.get("capture").getAsBoolean()) {
                 mark(1);
-                source = capture;
+                source = pendingCapture;
             } else if ("latest".equals(id)) {
                 Frame last = null;
                 for (Frame frame : FRAMES.values()) last = frame;

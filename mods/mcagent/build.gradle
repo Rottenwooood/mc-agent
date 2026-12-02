@@ -9,6 +9,15 @@ plugins {
 loom {
 	splitEnvironmentSourceSets()
 
+	def fixtureDir = providers.environmentVariable('MCAGENT_FIXTURE_RUN').orNull
+	if (fixtureDir != null) {
+		runs {
+			server {
+				runDir fixtureDir
+			}
+		}
+	}
+
 	mods {
 		"mcagent" {
 			sourceSet sourceSets.main

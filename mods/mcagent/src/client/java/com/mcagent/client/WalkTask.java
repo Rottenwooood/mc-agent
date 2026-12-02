@@ -151,8 +151,10 @@ public final class WalkTask extends ControlTask {
 
         Aim.look(p, next.getX() + 0.5, next.getY() + 0.5, next.getZ() + 0.5);
         input.move(1.0F, 0.0F);
-        // Jump only when standing right at a one-block step up (never bounce from far away).
-        input.jumping = p.onGround() && dy > 0.5 && hd < 1.6;
+        // Shallow water can lift the player off its solid floor while stepping onto the bank.
+        boolean stepUp = next.getY() == pblock.getY() + 1 && dy > 0.5 && hd < 1.6;
+        input.jumping = stepUp && (p.onGround()
+                || (allowWater && p.isInWater() && Nav.standable(level, pblock, true)));
         input.shiftKeyDown = false;
         boolean inFluid = !level.getBlockState(pblock).getFluidState().isEmpty();
         boolean hasRunway = (path.size() - index) >= 2 || Nav.dist3(pblock, target) >= 2.0;
