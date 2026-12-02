@@ -1,60 +1,73 @@
-# 跑 agent 的三种方式
+# 运行 mc-agent
 
-三种方式的前提一样：**先起 server + agent**。
+运行智能体前先启动服务端与常驻进程（`tools/bench.sh` 会自行管理 server）：
 
 ```sh
-tools/server-up.sh                                   # server（tools/bench.sh 会自己起）
-tools/agent-up.sh --server 127.0.0.1:25565 --user Bot  # agent（身体 owner）
-tools/reset-world.sh 5002                            # 需要干净世界时（可选；之后要重启 agent）
+tools/server-up.sh                                   # Fabric 1.20.1 dev server + 只读观测 Mod (:8765)
+tools/agent-up.sh --server 127.0.0.1:25565 --user Bot  # 常驻身体拥有者（默认 mineflayer 后端）
+tools/reset-world.sh 5002                            # 需要固定种子重置世界时（重置后需重启 agent）
 ```
 
-- **系统 prompt** 在 `prompts/mc-agent-system.md`，通过 OpenCode 的 `mc-agent` agent 注入
-  （`~/.config/opencode/opencode.json` → `agent.mc-agent.prompt`）。
-- **工具** 由 MCP 桥（`apps/agent/dist/main-bridge.js`）从常驻进程暴露给模型。
+- **系统提示**：[`prompts/mc-agent-system.md`](../prompts/mc-agent-system.md)（对齐固定 15 工具 MCP 面、Flow IR 与 guards）。
+- **MCP 桥接**：[`apps/agent/dist/main-bridge.js`](../apps/agent/dist/main-bridge.js) 通过 Unix socket 连接常驻进程，向客户端暴露固定 15 个工具。
+- **真实客户端后端（ClientMod）**：
+
+```sh
+MCAGENT_PROFILE="<launcher>/profiles/1.20.1-Fabric 0.19.5" tools/client-up.sh
+tools/agent-up.sh --backend client-mod --user Agent
+```
 
 ---
 
-## 方式 1 — 脚本 + 你自己的 prompt（单次、headless）
+## 方式 1 — 单次脚本 prompt（headless）
 
 ```sh
-tools/run-prompt.sh prompts/scenarios/mine-wood-to-vein.md      # 用文件
-tools/run-prompt.sh "去挖 5 个原木并捡回来"                       # 或直接给文本
-tools/run-prompt.sh <file> --model opencode-go/deepseek-v4.1-flash#low --agent mc-agent
+tools/run-prompt.sh prompts/scenarios/mine-wood-to-vein.md
+tools/run-prompt.sh "挖 5 个原木并合成木镐"
+tools/run-prompt.sh <file> --model <provider/model> --agent mc-agent
 ```
 
-跑一次就结束，**不判定**（只看模型自己报告）。想跑固定套件用方式 2。
+跑完单次目标即结束，使用 `prompts/mc-agent-system.md` 对应的 OpenCode `mc-agent` 配置，不做离线独立判定。
 
-## 方式 2 — 一键 benchmark（固定任务套件 + 独立验收）
+## 方式 2 — 固定 benchmark（独立验收器）
 
 ```sh
-tools/bench.sh                                                  # 默认 T1,T3 × scenarios/seeds.txt
-tools/bench.sh --tasks T1,T3 --seeds 5001,5002 \
-               --model opencode-go/deepseek-v4.1-flash#low
+tools/bench.sh
+tools/bench.sh --tasks T1,T3 --seeds 5001,5002 --model <provider/model>
 ```
 
-`tools/bench.sh` 会自动起 server，然后跑 `tests/eval/runner.mjs`。每个 case：
-**重置世界 → 起 resident → 装 fixture → `opencode run`（只给目标）→ 独立验收器 → 落盘 episode**。
-runner **不写死步骤、不判定成功**（判定在独立验收器里）。
+[`tests/eval/runner.mjs`](../tests/eval/runner.mjs) 自动按 `重置世界 → 启动 resident → 放置夹具 → headless 执行目标 → 独立验收器直读观测 Mod → 记录 episode` 流程执行：
 
 - 任务定义：`scenarios/tasks/<id>.json`
 - 独立验收器：`tests/eval/verifiers/<id>.mjs`
-- 结果：`/tmp/opencode/bench/`（可用 `--out` 改）
+- 输出目录：默认 `/tmp/opencode/bench/`（可通过 `--out` 指定）
 
-## 方式 3 — 你自己开 session 下任务（交互）
+## 方式 3 — 交互式 MCP 会话
 
-1. 起 server + agent（同上）。
-2. 打开 OpenCode（TUI），把 agent 切成 **`mc-agent`**（它带 mc-agent 的系统 prompt）。
-3. 直接输入自然语言任务，例如：
-   `用 mc-agent 工具挖 5 个原木、做个木镐，然后挖一条煤矿脉`
+1. 先按上文启动 `server-up.sh` 与 `agent-up.sh`（Mineflayer 或 ClientMod）。
+2. 在支持 MCP 的客户端中配置 `node <path-to-repo>/apps/agent/dist/main-bridge.js` 并加载 [`prompts/mc-agent-system.md`](../prompts/mc-agent-system.md)。
+3. 直接下达自然语言目标即可实时观察并驱动游戏角色。
 
-适合边看边调、临时换任务；不需要预先写 prompt 文件。
+## 方式 4 — 双端自动化实机夹具（`tests/live/`）
+
+用于回归验证 `OBS`、`CONF`、`BODY`、`NAV`、`MINE`、`PLACE`、`INV`、`WORK`、`FARM`、`ENT`、`FLOW`、`SAFE`、`MCP` 共 245 项实机动作/协议契约（与日常开发服 `25565` 隔离在 `25567`）：
+
+```sh
+sh tests/live/server.sh
+node tests/live/run.mjs --list
+node tests/live/run.mjs                 # Mineflayer
+node tests/live/run.mjs --backend client-mod
+```
+
+详细前置要求与选项见 [`tests/live/README.md`](../tests/live/README.md)。
 
 ---
 
-## 三者对比
+## 对比一览
 
-| | 谁给 prompt | 判定 | 适合 |
+| 方式 | 驱动方 | 判定方式 | 适用场景 |
 |---|---|---|---|
-| 1 `run-prompt.sh` | 你（文件/文本） | 无（模型自报） | 试自己的任务 |
-| 2 `bench.sh` | 固定任务套件 | **独立验收器** | 复现/度量 |
-| 3 TUI session | 你在对话里打 | 无 | 边看边调 |
+| `tools/run-prompt.sh` | 自然语言 / prompt 文件 | 无独立验收 | 快速验证单条任务 |
+| `tools/bench.sh` | 固定任务套件 | **独立验收器（直读 Mod）** | 端到端评测与对比 |
+| 交互式 MCP 会话 | 对话实时下发 | 人工 + 世界观测 | 联调与开放世界探索 |
+| `tests/live/run.mjs` | 固定夹具场景 | 服务端事实与事件校验 | 双端回归验收 |

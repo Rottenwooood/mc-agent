@@ -2,85 +2,98 @@
 
 **An embodied Minecraft agent whose every action is judged on server-authoritative evidence.**
 
-A real LLM drives a player-legal body over MCP. A server-side read-only Fabric mod supplies
-authoritative world facts. Each action declares its own postcondition and is judged by a program
-(not by the model) against a causal-neighbourhood diff. Actions compose through a bounded,
-declarative vocabulary instead of generated code, and compositions that survive real use are
-promoted to versioned, gated *secondary actions*.
-
-一个 Minecraft 具身智能体：**Mineflayer 协议客户端（或真实客户端里的本地玩家）当身体，自研 Fabric 服务端只读 Mod 当权威感知**。动作预声明后置条件，由程序按服务端证据判定；组合用有界词表而非任意代码；好用的组合沉淀为带版本与在线门禁的二级动作。
-
-> 研究原型，不是生产系统。能力边界与已知缺陷见 [§7](#7-状态与限制)。
+A real LLM drives a player-legal body over a fixed 15-tool MCP surface (`67` operations). A server-side read-only Fabric mod provides authoritative world facts, reachable-cavity snapshots, raycasts, recipes, and server `/tool_eval` mining/drop capabilities. Both a headless **Mineflayer** protocol driver and a real **Fabric ClientMod** local-player driver share the exact same upper layers (`world`, `kernel`, `stdlib`, `flow`, `knowledge`, `mcp`).
 
 ---
 
-## 1. 它解决什么问题
+## 1. 核心设计原则
 
-LLM 在游戏里最常见的失败不是"不会规划"，而是**误报成功**：工具返回了、动作发出去了，世界其实没变。
-本项目把"动作有没有生效"从模型手里拿走，交给一个基于服务端真值的判定层：
-
-| 命题 | 做法 |
+| 机制 | 实现方式 |
 |---|---|
-| 证据优先 | 判定读服务端权威状态；客户端只读只作补充，并标记 `observed` |
-| 三态 + 两级别 | `pass / fail / ambiguous / unobservable`，外加 `no_op`（已满足且没变化，**不算成功**） |
-| `pass ⇒ changed` | 写类动作判 `pass` 时，因果邻域必须真的变了；空真后置会被降级为 `no_op` |
-| 不静默 | 每次工具返回都附带自上次以来的世界变化（`changes`），含事件与背包差 |
-| 可归因 | 事件带 `actor`；判定保留 `attribution` 轴（当前实现仍是时间归因，见 §7） |
+| 服务端权威非作弊 | `mods/mcagent` (`main`) 在服务端主线程提供只读观测；世界快照仅暴露从玩家连通可达的开放空腔表面壳，未打开容器不透视槽位 |
+| 三值逻辑与因果诚实 | Kleene 三值（`true \| false \| undefined`），未知（`undefined`）永不塌缩为 `false`；效果轴（`effectStatus`）与控制轴（`controlStatus`）正交，严格执行 `pass ⇒ changed`（已满足且无变化返回 `no_op`） |
+| 双控制驱动同源上层 | `mineflayer` 与 `client-mod` 均只实现薄 `BodyPort`；L1/L2/L3 逻辑与安全策略全仓唯一，不在驱动层写业务策略 |
+| 不时停与分层抢占 | LLM 思考期间世界继续运行；`L1Kernel` 统一仲裁 `body` lease、物理停机 barrier、20 Hz `body__motion` 流、Session 生存规则、Scoped Guards 与 Watchers |
+| 固定 15 工具 MCP 面 | 对外始终暴露 15 个稳定 MCP 工具与统一参数契约（无动态增删与 `tools/list_changed` 抖动）；复杂组合与可复用二级动作通过 `flow__run` / `flow__lib` 与只读 `skill` 规范驱动 |
 
 ---
 
-## 2. 架构
+## 2. 架构与仓库结构
 
-```
+```text
 [LLM / MCP client]
-   │ stdio (JSON-RPC)
+   │ stdio (JSON-RPC, 固定 15 工具)
    ▼
-[thin bridge]  one per session, reconnects on demand
-   │ Unix socket, newline-delimited JSON
+[apps/agent/dist/main-bridge.js]   薄桥，断线按需重连 resident
+   │ Unix socket (newline-delimited JSON)
    ▼
-[resident]  single body owner: world client + executor + tool registry
-   ├── ControlPort ──► mineflayer bot ──► [Minecraft server]
-   │                └► client-mod HTTP :8766 ──► [real Fabric client, local player]
-   └── WorldPort   ◄── HTTP :8765 ── [read-only observer mod] ◄── reads ── [server]
+[apps/agent/dist/main-resident.js] ResidentRuntime（单一身体拥有者）
+   ├── L3/Knowledge: packages/flow (Flow IR, lib.std.*, lib.guard.*) + packages/knowledge
+   ├── L2/Stdlib:    packages/stdlib (nav, block, inv, work, farm)
+   ├── L1/Kernel:    packages/kernel (lease, 20Hz motionStream, guards, watchers, rules)
+   ├── World/Schema: packages/world (v2 WorldStore) + packages/schema (OP_CATALOG)
+   ├── BodyPort  ──► packages/adapters/mineflayer ──► Minecraft Server (:25565)
+   │             └─► packages/adapters/client-mod  ──► Fabric ClientMod TCP (:8766)
+   └── WorldPort ◄── packages/adapters/observer    ◄── Server Observer HTTP/SSE (:8765)
 ```
 
-| 层 | 包 | 职责 |
-|---|---|---|
-| L0 具身 | `packages/adapters/*`, `packages/world` | 端口实现、世界查询、表面壳、发现图 |
-| L1 反射 | `packages/execution/src/reflex.ts` | 动作前拦截 + 执行期监视（唯一能拦截的一层） |
-| L2 原子 | `packages/execution/src/actions` | 43 个原子动作 |
-| L3 契约 | `packages/execution/src/contract` | 因果邻域签名、diff、对账、判定 |
-| L4 组合/知识 | `packages/tasks`, `packages/knowledge` | `run_method`、二级动作库、skill 文本 |
-| L5 评测 | `tests/eval`, `tools` | 独立验收、指标、消融 |
-
-依赖方向：`contracts ← foundation ← world/execution ← tasks/knowledge ← interfaces/mcp ← apps/agent`。
-`adapters/*` 只实现 `contracts` 的端口；换控制/观测后端时上层零改动。
+| 目录 | 职责 |
+|---|---|
+| `packages/schema` | 契约类型、目标/结果信封、15 工具 / 67 操作 `OP_CATALOG`、Flow IR 与参数规范化 |
+| `packages/foundation` | HTTP、SSE、JSONL、配置与错误工具 |
+| `packages/world` | `WorldStore`（连通空腔表面壳、`air_spans`、实体/背包/区块增量与查询） |
+| `packages/adapters/observer` | 对接服务端只读 Mod 的 `WorldPort`（HTTP + SSE） |
+| `packages/adapters/mineflayer` | 无头 Mineflayer `BodyPort` 驱动（配合 `patches/mineflayer@4.39.0.patch`） |
+| `packages/adapters/client-mod` | 真实 Fabric 客户端 `BodyPort` 驱动（含关键帧投影与相机视线查询） |
+| `packages/kernel` | `L1Kernel`、body lease 停机 barrier、20 Hz `motionStream`、Watchers、Guards、生存规则 |
+| `packages/stdlib` | L2 原子能力（`nav`、`block`、`inv`、`work`、`farm`）与权威 `/tool_eval` 判定 |
+| `packages/flow` | L3 `Flow IR` 静态校验与求值器、内置 `lib.std.*` 与守卫模板 `lib.guard.*` |
+| `packages/knowledge` | `ActionLibrary`（校验即激活，支持 `draft:true` 与回归回退）与 `SkillLibrary` / `working.md` / `checkpoint` |
+| `packages/interfaces/mcp` | 固定 15 路由 MCP 注册、单源参数校验与紧凑/完整返回格式 |
+| `apps/agent` | `ResidentRuntime`、MCP stdio 桥、上下文宿主机压缩（`contextHost`） |
+| `mods/mcagent` | Fabric 1.20.1 Mod（`main` 只读观测 `:8765`，`client` 本地玩家控制 `:8766`） |
+| `prompts/` | 系统提示 [`prompts/mc-agent-system.md`](prompts/mc-agent-system.md) 与示例任务 |
+| `scenarios/` & `tests/eval/` | 种子动作/技能、benchmark 任务（`T1`/`T3`）与独立验收器 |
+| `tests/live/` | 双端（Mineflayer / ClientMod）自动化实机夹具套件 |
+| `tools/` | `server-up.sh` / `agent-up.sh` / `client-up.sh` / `reset-world.sh` / `run-prompt.sh` / `bench.sh` |
 
 ---
 
-## 3. 快速开始
+## 3. MCP 工具面（固定 15 工具）
 
-**要求**：Node.js ≥ 24、pnpm 10、JDK 25（Gradle/Loom 运行需要）、Minecraft 1.20.1 + Fabric。
+运行时向模型暴露 15 个固定工具（详细用法与示例见 [`prompts/mc-agent-system.md`](prompts/mc-agent-system.md)，完整 `Flow IR` 签名可通过 `skill` 读取内建只读文档 `flow-ir-spec`）：
+
+- **观测与查询**：`obs__look`、`obs__query`（`inventory` / `inspect` / `raycast` / `inspect_view` / `pixel_raycast` / `recipes` / `memory`）
+- **高层能力（L2）**：`act__nav`、`act__block`（`mine` / `place`）、`act__inv`（`equip` / `distribute` / `collect` / `transfer`）、`act__work`（`craft` / `smelt_load` / `smelt_take` / `enchant` / `anvil` / `trade` / `strip`）、`act__farm`（`till` / `plant` / `harvest`）
+- **低层身体原语（L0/L1）**：`body__motion`（`stream` / `aim` / `steer` / `walk` / `track` / `stop`）、`body__hand`（`select` / `mine` / `use_block` / `use_entity` / `attack` / `hold`）、`body__window`（`click` / `button` / `rename` / `trade` / `close`）、`body__session`（`state` / `join` / `leave` / `respawn` / `chat` / `command`）
+- **监视、编排与记忆**：`watch`、`flow__run`、`flow__lib`、`skill`
+
+---
+
+## 4. 快速开始
+
+**环境要求**：Node.js ≥ 24、pnpm 10、JDK 25（运行 Gradle/Fabric Loom；Mod 编译目标为 Java 17，见 [`env.sh`](env.sh)）、Minecraft 1.20.1 + Fabric。
+
+### 安装与离线检查
 
 ```sh
 pnpm install
 pnpm build
-pnpm test          # 语义测试；integration 需要真实服务器，默认跳过
+pnpm typecheck
+pnpm test          # 离线语义与协议单测（集成/实机为 opt-in）
 ```
 
-起开发服务器（Fabric dev server + 观测 Mod，HTTP `127.0.0.1:8765`）：
+### 启动服务端与 Agent
 
 ```sh
+# 1. 启动带只读观测 Mod 的 Fabric dev server（127.0.0.1:25565，观测 HTTP :8765）
 tools/server-up.sh
-```
 
-起 agent（常驻进程，Unix socket `/tmp/opencode/mc-agent.sock`）：
-
-```sh
+# 2. 启动常驻进程（默认 Mineflayer 后端）
 tools/agent-up.sh --server 127.0.0.1:25565 --user Bot
 ```
 
-把 MCP 桥接到你的客户端（以 OpenCode 为例）：
+在 MCP 客户端配置 stdio 桥接：
 
 ```json
 {
@@ -93,138 +106,53 @@ tools/agent-up.sh --server 127.0.0.1:25565 --user Bot
 }
 ```
 
-桥连不上 socket 时会自动拉起 resident；多个会话共享同一个身体。
-
-**换真实客户端后端**（需要已安装 Fabric 1.20.1 客户端与对应 launcher profile）：
+### 切换到真实客户端后端（ClientMod）
 
 ```sh
 MCAGENT_PROFILE="<launcher>/profiles/1.20.1-Fabric 0.19.5" tools/client-up.sh
 tools/agent-up.sh --backend client-mod --user Agent
 ```
 
-常用环境变量：`MCAGENT_OBSERVER`、`MCAGENT_CONTROL=mineflayer|client-mod`、`MCAGENT_CONTROL_URL`、
-`MCAGENT_SOCK`、`MCAGENT_ACTIONS`、`MCAGENT_SKILLS`、`MCAGENT_REFLEX=0`。
+> 更多运行方式（单次 headless prompt、OpenCode 交互会话、benchmark）见 [`docs/running-the-agent.md`](docs/running-the-agent.md)。
 
 ---
 
-## 4. 工具面
+## 5. 观测与控制 Mod（`mods/mcagent`）
 
-LLM 实际看到 **53 个静态工具**；种子库再注册 2 个 active 二级动作，运行时共 **55 个**。
+一个 jar 划分两个隔离源集：
 
-- **43 个原子动作**：感知 15、移动 6、方块 2、实体 3、背包 6、容器/生产 7、元 4。
-  核心方块原语是 `set_block`（两状态替换：已是 B 跳过；air→放置；非 air→破坏后放置；B=air→破坏）。
-- **`run_method`**：有界组合执行器。控制步 `sequence / for_each / repeat / branch`；
-  集合 `members / surface / nearest / area / component / region / box_cells / set_difference /
-  inventory / container / entities`；`validate:true` 只做静态校验。
-- **二级动作**：`define_action / list_actions / try_action / activate_action / rollback_action / retire_action`。
-  `draft → active → superseded / broken / retired`；门禁只看真实使用（uses ≥ 3、pass ≥ 0.6、
-  最近 5 次 ≥ 0.6、net regressions ≤ repairs）；回归或连续失败自动标 `rollbackRequired`。
-- **skill 文本**：`write_skill / list_skills / read_skill`，不可调用，按需注入。
-
-地址模型：**对象句柄 + 罗盘方位**为主，坐标是次要逃生口。
-
-```
-obj:<kind>:<label>:<x>,<y>,<z>      # block | interactable | entity | liquid
-ent:<entityId>
-```
-
----
-
-## 5. 观测 Mod
-
-`mods/mcagent` 一个 jar 两个源集：
-
-| 源集 | 作用 | 端口 |
+| 源集 | 作用 | 默认监听 |
 |---|---|---|
-| `main` | 服务端只读观测，**从不写世界** | `127.0.0.1:8765` |
-| `client` | 真实客户端本地玩家控制（原版输入/菜单） | `127.0.0.1:8766` |
-
-服务端接口：
-
-| 端点 | 内容 |
-|---|---|
-| `GET /health` | tick、事件纪元、最新事件号 |
-| `POST /snapshot` | 单 tick 原子快照：self / blocks / entities / inventory + `coverage` |
-| `GET /events` | `(epoch, seq)` 游标、`reset_required`、`before→after`、`actor` |
-| `GET /tags` | 服务端官方方块/实体标签表 |
-
-未加载或截断 → 显式 `unknown`，绝不当作"空"。
+| `main` | 服务端只读观测（**不写世界**）：`/health`、`/snapshot`、`/events`、`/tags`、`/raycast`、`/recipes`、`/tool_eval`、`/stream` (SSE) | `127.0.0.1:8765` |
+| `client` | 真实客户端本地玩家控制（TCP JSON-Lines：移动/瞄准/挖掘/交互/窗口输入与关键帧查询） | `127.0.0.1:8766` |
 
 ---
 
-## 6. 评测
+## 6. 验证状态与已知边界
 
-```sh
-tools/bench.sh                                   # T1,T3 × scenarios/seeds.txt
-tools/bench.sh --tasks T1,T3 --seeds 5001,5002
-```
+### 已验证
+- **离线构建与单测**：`pnpm build`、`pnpm typecheck` 与 `pnpm test` 通过（31 个测试文件通过 / 1 个集成文件默认跳过；362 项测试通过 / 12 项实机 opt-in 跳过）。
+- **双端实机夹具套件**：[`tests/live/run.mjs`](tests/live/run.mjs) 提供 245 项可执行实机用例（238 个计划编号 + 7 项 `FARM` 补充，覆盖 `OBS`、`CONF`、`BODY`、`NAV`、`MINE`、`PLACE`、`INV`、`WORK`、`FARM`、`ENT`、`FLOW`、`SAFE`、`MCP`），`Mineflayer` 与 `ClientMod` 双后端在隔离 Fabric 1.20.1 服务上全量通过（245/245）；用法见 [`tests/live/README.md`](tests/live/README.md)。
+- **Mineflayer 挖掘补丁**：仓库通过 [`patches/mineflayer@4.39.0.patch`](patches/mineflayer@4.39.0.patch) 修复了 `digging.js` 零 tick 边界余量与本地假空气提前 resolve 问题，并在 1.20.1 实机上复跑 `MINE-11` / `MINE-19` 连续 12 轮（24/24）及 `CONF-05` + `MINE` 全组（20/20）通过。
 
-每个 case：**硬种子重置世界 → 起 resident → 假玩家放 fixture → headless LLM（只给自然语言目标）
-→ 独立验收器直读观测 Mod → 落盘 episode**。runner 不写死步骤、不判定成功。
-
-指标：完成率、**误报成功率**、非 pass 三分（`confirmed_fail` / `insufficient_evidence` / `blocked`）、
-二级动作污染率、repair/regression、安全停止延迟、成本。
-
-当前结果：最小 GF（T1+T3 × 5001/5002）= **2/4**；装置完整，T2/T4 与消融链待补。
-另外，S1 实机测试"从零获取钻石"在服务端权威证据下通过（背包 2 钻石 + 4 条 `actor=Bot` 的钻石矿破坏事件）。
+### 已知边界与待完成项
+- **实机夹具覆盖范围**：[`tests/live/run.mjs`](tests/live/run.mjs) 已实现 245 条（含 238 条原规划编号），尚有约 20 条规划编号未纳入可运行夹具。
+- **端到端 LLM 基准**：`tools/bench.sh`（`T1` / `T3`）与 `tests/eval/g3-runner.mjs` 尚未在 Phase 5 定型后重跑全量多轮评测。
+- **Mineflayer 挖掘余量假设**：`1 tick`（50 ms）余量面向正常 20 TPS 服务端；在持续低 TPS 或剧烈网络抖动下不保证零失败，超时与归因仍依赖服务端权威结果兜底。
 
 ---
 
-## 7. 状态与限制
+## 7. 文档索引
 
-**已实现**：43 原子动作、有界组合（含背包/容器/实体域与层级组合）、二级动作库与在线门禁、
-skill 文本、动态工具与 `tools/list_changed`、双控制后端、观测 Mod 四端点、benchmark 装置。
-
-**未实现 / 已知限制**：
-
-- 建造族（`place_line` / `clear_area` / `bridge` / `pillar_up` / `build_blueprint`）只有设计，没有实现。
-- `failurePolicy` / `repairHint` / `retryPolicy` 只是声明，执行器未使用 → **没有局部修复**。
-- `attribution` 目前恒为 `self_temporal`：区分"我造成 / 他人造成 / 未观测"还没落到判定。
-- `no_op` 在二级动作门禁里被记成 `unknown`，幂等技能会被低估。
-- `signature.changed` 包含 HP/饥饿差，极端情况下可被"被怪打了一下"满足 → 空真 pass 的一个入口。
-- `enchant` 仍不稳定（offers 有时不到达）；`run_command` 是控制类，不判定效果。
-- 评测只有 T1/T3 两个任务族，样本量小。
-
-这些是公开的已知问题，不是"待办清单的装饰"；欢迎 issue / PR。
+- [`docs/mc-agent-v2-spec.md`](docs/mc-agent-v2-spec.md) — v2 + Phase 5 架构、分层不变量、协议与验收规范
+- [`docs/running-the-agent.md`](docs/running-the-agent.md) — 运行方式与工具入口指南
+- [`prompts/mc-agent-system.md`](prompts/mc-agent-system.md) — MCP 15 工具使用规范与系统提示词
+- [`tests/live/README.md`](tests/live/README.md) — 双端实机夹具运行说明
 
 ---
 
-## 8. 仓库结构
-
-```
-apps/agent/           装配、resident、薄 MCP 桥、线协议
-packages/contracts/   冻结类型：Fact / Predicate / Target / ActionResult / Contract / Method / Ports
-packages/foundation/  http、errors、config
-packages/world/       World、SurfaceShell、DiscoveryGraph、对象聚合、通用查询
-packages/execution/   ControlToken、ReflexShield、契约引擎、43 个原子动作
-packages/tasks/       run_method、SetExpr、谓词、参数绑定、try_action
-packages/knowledge/   二级动作库、skill 文本库
-packages/interfaces/mcp/  ToolRegistry、buildTools、动态工具
-packages/adapters/    telemetry（WorldPort）、mineflayer / client-mod（ControlPort）
-mods/mcagent/         Fabric Mod：只读观测 + 客户端本地玩家控制
-scenarios/            任务（T1/T3）、动作/技能种子、固定种子
-tests/                语义测试、integration smoke、评测运行器与独立验收器
-tools/                server / agent / client / reset-world / bench / setup-bot / view
-docs/                 设计契约与运行指南
-```
-
----
-
-## 9. 文档
-
-- [`docs/mcp-implementation-framework.md`](docs/mcp-implementation-framework.md) — 铁律、契约、动作库、进程形态
-- [`docs/world-map-and-composition.md`](docs/world-map-and-composition.md) — 感知、地图、地址模型、有界编排
-- [`docs/client-controller.md`](docs/client-controller.md) — 真实客户端控制后端
-- [`docs/running-the-agent.md`](docs/running-the-agent.md) — 三种运行方式
-- [`docs/manual-test-mineflayer.md`](docs/manual-test-mineflayer.md) — 手动测试流程
-
----
-
-## 10. 许可证与第三方
+## 8. 许可证与第三方
 
 代码以 **MIT** 发布，见 [`LICENSE`](LICENSE)。
 
-第三方：Fabric API（Apache-2.0）、Gradle Wrapper（Apache-2.0）、
-Mineflayer / minecraft-data / mineflayer-pathfinder（MIT）。
-仓库**不包含**任何 Minecraft 游戏资源；Minecraft 是 Mojang / Microsoft 的商标，
-本项目的 Mod 仅用于开发与研究。
+第三方依赖包括：Fabric API（Apache-2.0）、Gradle Wrapper（Apache-2.0）、Mineflayer / minecraft-data / mineflayer-pathfinder（MIT）。仓库**不包含**任何 Minecraft 游戏资源；Minecraft 为 Mojang / Microsoft 商标，本项目 Mod 仅用于开发与研究。
