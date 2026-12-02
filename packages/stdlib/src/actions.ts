@@ -9,6 +9,7 @@ import type {
   InvItemStack,
   ItemStackData,
   ResolvedWalkProfile,
+  SelfState,
   TagSelector,
   Target,
   ToolCapabilityCandidate,
@@ -255,7 +256,10 @@ async function clearCursor(ctx: L2Context, preferred: number | undefined, target
   const before = windowState(ctx);
   if (!before) return false;
   if (before.carried === null) return true;
-  const destination = preferred ?? emptySlot(inventory(ctx), targetSlots);
+  const inv = inventory(ctx);
+  const destination = preferred !== undefined && !inv.some((s) => s.invSlot === preferred)
+    ? preferred
+    : emptySlot(inv, targetSlots);
   if (destination === undefined) return await waitCursorEmpty(ctx, before.windowId, 1000);
   let menuSlot: number;
   try {
@@ -400,7 +404,9 @@ export async function distribute(
       failedPhase: 'distribute',
     };
   } finally {
-    if (!(await clearCursor(ctx, heldSource, targetSlots, 0))) {
+    // An interrupted layout is no longer a constraint on where to recover its cursor stack.
+    const recoverySlots = ctx.signal.aborted ? new Set<number>() : targetSlots;
+    if (!(await clearCursor(ctx, heldSource, recoverySlots, 0))) {
       const aborted = abortedFailure(ctx);
       return aborted
         ? { ...fail(tool, hud, aborted.reason, `${aborted.detail}; cursor cleanup failed`), failedPhase: 'distribute' }
@@ -741,6 +747,12 @@ export async function trade(
     const state = windowState(ctx)!;
     const offer = state.merchant?.offers[args.index];
     if (!offer) return fail(tool, hud, 'precondition_failed', `trade offer ${args.index} missing`);
+    if (offer.uses >= offer.maxUses) return fail(tool, hud, 'precondition_failed', `trade offer ${args.index} is sold out`);
+    const original = inventory(ctx);
+    const destination = emptySlot(original, new Set());
+    if (destination === undefined || state.carried !== null) {
+      return fail(tool, hud, 'precondition_failed', 'trade requires an empty inventory slot and cursor');
+    }
     const out = state.slots.find((s) => s.section === 'trade_out')?.menuSlot;
     if (out === undefined) return fail(tool, hud, 'precondition_failed', 'trade output slot missing');
     const in1 = state.slots.find((s) => s.section === 'trade_in1')?.menuSlot;
@@ -753,28 +765,30 @@ export async function trade(
     const outReady = await waitWindow(ctx, (w) => {
       if (!w || w.windowId !== openedWindowId) return false;
       const stack = w.slots.find((s) => s.menuSlot === out)?.stack;
-      if (!stack || normalizeId(stack.item) !== normalizeId(offer.result.item) || stack.count < offer.result.count) return false;
+      if (!stack || !sameStack(stack, offer.result) || stack.count !== offer.result.count) return false;
       const costOk = (slot: number | undefined, cost: { item: string; count: number } | undefined): boolean => {
         if (slot === undefined) return true;
         const now = w.slots.find((s) => s.menuSlot === slot)?.stack;
         if (!cost) return !now;
-        return !!now && normalizeId(now.item) === normalizeId(cost.item) && now.count === cost.count;
+        return !!now && normalizeId(now.item) === normalizeId(cost.item) && now.count >= cost.count;
       };
       return costOk(in1, offer.costA) && costOk(in2, offer.costB);
     }, 1500);
-    const before = inventory(ctx);
     const outputStack = windowState(ctx)?.slots.find((s) => s.menuSlot === out)?.stack;
-    if (!outReady || !outputStack || normalizeId(outputStack.item) !== normalizeId(offer.result.item)) {
+    if (!outReady || !outputStack || !sameStack(outputStack, offer.result) || outputStack.count !== offer.result.count) {
       return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade output not produced', hud };
     }
-    const beforeCount = before.filter((s) => normalizeId(s.item) === normalizeId(outputStack.item)).reduce((n, s) => n + s.count, 0);
-    const clicked = await ctx.kernel.click(out, 'shift_left', undefined, openedWindowId);
-    if (!succeeded(clicked)) return fail(tool, hud, 'effect_not_observed', clicked.reasonDetail ?? 'trade output rejected');
+    // Selecting a vanilla offer can load enough payment for multiple trades.
+    // A normal click takes one result, unlike a shift-click on the output.
+    await clickMenu(ctx, out, 'left', undefined, openedWindowId);
+    if (!(await waitWindow(ctx, (w) => w?.windowId === openedWindowId && !!w.carried &&
+      sameStack(w.carried, outputStack) && w.carried.count === outputStack.count, 1500))) {
+      return fail(tool, hud, 'effect_not_observed', 'trade result was not observed on cursor');
+    }
+    await click(ctx, destination, 'left', undefined, openedWindowId);
     const after = await waitInventory(ctx, (inv) => {
-      const total = inv.filter((s) => normalizeId(s.item) === normalizeId(outputStack.item)).reduce((n, s) => n + s.count, 0);
-      if (total < beforeCount + outputStack.count) return false;
-      const name = outputStack.meta?.customName;
-      return name === undefined || inv.some((s) => normalizeId(s.item) === normalizeId(outputStack.item) && s.meta?.customName === name);
+      const saved = inv.find((s) => s.invSlot === destination);
+      return !!saved && sameStack(saved, outputStack) && saved.count === outputStack.count;
     }, 1500);
     if (!after) return { tool, effectStatus: 'ambiguous', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'trade result not observed', hud };
     completed = ok(tool, hud, { result: outputStack, uses: offer.uses });
@@ -799,6 +813,12 @@ async function bringInvSlotToHotbar0(ctx: L2Context, invSlot: number): Promise<v
   if (invSlot <= 35) {
     await click(ctx, invSlot, 'swap_hotbar', 0);
     return;
+  }
+  if (invSlot < 40) {
+    const inv = inventory(ctx);
+    if (inv.some((s) => s.invSlot === 0) && emptySlot(inv, new Set([0])) === undefined) {
+      throw new Error('inventory full; could not park displaced hotbar item');
+    }
   }
   // Offhand (40) and armor (36..39) sit outside 0..35: swap into hotbar 0 via left clicks
   // rather than swap_hotbar, and park any displaced hotbar-0 stack in an empty main slot.
@@ -990,6 +1010,15 @@ export async function placeBlock(
   if (args.autoApproach !== false) {
     const approached = await approach(ctx, tool, hud, pos);
     if (approached) return approached;
+  } else {
+    const self = ctx.store.self?.value;
+    if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
+    const eye = [self.pos[0], self.pos[1] + self.eyeHeight, self.pos[2]];
+    // Every usable reference face touches this cell; if even its nearest point
+    // is out of reach, no placement click can succeed.
+    if (Math.hypot(...pos.map((v, i) => Math.max(0, v - eye[i]!, eye[i]! - (v + 1)))) > 4.5) {
+      return fail(tool, hud, 'out_of_reach', 'placement cell is out of reach');
+    }
   }
   // Approach may move the shell or another actor may change the target; re-read the same
   // explicit cell before mining or placing.
@@ -1004,24 +1033,33 @@ export async function placeBlock(
     if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
   }
   const selfOverlap = args.selfOverlap ?? 'retreat';
-  const overlapsSelf = (s: NonNullable<typeof self>): boolean =>
-    s.feetCell[0] === pos[0] && s.feetCell[2] === pos[2] && (s.feetCell[1] === pos[1] || s.feetCell[1] + 1 === pos[1]);
-  let self = ctx.store.self?.value;
+  // Standing dimensions are a conservative clearance check for smaller poses.
+  const overlapsSelf = ({ pos: [x, y, z] }: SelfState): boolean =>
+    x + 0.3 > pos[0] && x - 0.3 < pos[0] + 1
+    && y + 1.8 > pos[1] && y < pos[1] + 1
+    && z + 0.3 > pos[2] && z - 0.3 < pos[2] + 1;
+  const self = ctx.store.self?.value;
   if (self && overlapsSelf(self)) {
     if (selfOverlap === 'abort') {
       return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
     }
     const retreats: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
-    let moved = false;
+    let cleared = false;
     for (const d of retreats) {
       const r = await ctx.kernel.walk({ kind: 'cell', pos: [pos[0] + d[0], pos[1], pos[2] + d[2]] }, 0.45);
-      if (succeeded(r)) { moved = true; break; }
+      if (ctx.signal.aborted) return r;
+      if (!succeeded(r)) continue;
+      // The movement receipt can precede the final few inertia ticks.
+      const deadline = Date.now() + 400;
+      do {
+        const now = ctx.store.self?.value;
+        if (now && !overlapsSelf(now)) { cleared = true; break; }
+        checkActive(ctx);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      if (cleared) break;
     }
-    if (!moved) return fail(tool, hud, 'precondition_failed', 'player occupies target cell and cannot retreat');
-    self = ctx.store.self?.value;
-    if (self && overlapsSelf(self)) {
-      return fail(tool, hud, 'precondition_failed', 'player still occupies target cell');
-    }
+    if (!cleared) return fail(tool, hud, 'precondition_failed', 'player occupies target cell and cannot retreat');
   }
 
   if (blockSpec.props?.facing) {
@@ -1072,6 +1110,8 @@ export async function placeBlock(
   if (!ref) return fail(tool, hud, 'blocked_by_obstacle', 'no reference face');
   const uv: [number, number] = half === 'top' ? [0.5, 0.8] : half === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
   const sneak = args.sneak ?? true;
+  const placementSelf = ctx.store.self?.value;
+  if (placementSelf && overlapsSelf(placementSelf)) return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
   const placed = await ctx.kernel.useBlock(ref.pos, ref.face, { hitUv: uv, sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
   const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, blockSpec), 1500);
@@ -1228,7 +1268,9 @@ export async function goto(
       thinkTimeoutMs: search.thinkTimeoutMs,
       ...(args.budget ? { budget: args.budget } : {}),
     });
-    if (succeeded(walked)) return ok(tool, walked.hud, { resolvedPos: pos, mode: 'pure_walk', profile }, walked.delta);
+    if (succeeded(walked)) {
+      return { ...walked, tool, data: { resolvedPos: pos, mode: 'pure_walk', profile } };
+    }
     const walkHalt = checkHalted('pure_walk', walked.hud ?? hud);
     if (walkHalt) return walkHalt;
     if (walked.reason !== 'no_path') {
@@ -1441,17 +1483,13 @@ export async function goto(
       || feet.status === 'fluid_blocked' || head.status === 'fluid_blocked' || floor.status === 'fluid_blocked') {
       return fail(tool, hud, 'blocked_by_obstacle', 'terrain cell is hazardous or disallowed fluid');
     }
-    if (feet.status === 'solid') {
+    const headPos: Vec3 = [next[0], next[1] + 1, next[2]];
+    // From standing eye height, the head block can occlude the feet block.
+    for (const obstruction of [headPos, next]) {
+      if (cellStatus(obstruction).status !== 'solid') continue;
       if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires mining but allowMine is false');
-      const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: next }, autoApproach: false, breakThrough: false });
+      const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: obstruction }, autoApproach: false, breakThrough: false });
       if (!succeeded(mined)) return checkHalted('terrain_nav', mined.hud ?? hud) ?? mined;
-      feet = cellStatus(next);
-    }
-    if (head.status === 'solid') {
-      if (!allowMine) return fail(tool, hud, 'blocked_by_obstacle', 'terrain head requires mining but allowMine is false');
-      const mined = await mineBlock(ctx, { target: { kind: 'cell', pos: [next[0], next[1] + 1, next[2]] }, autoApproach: false, breakThrough: false });
-      if (!succeeded(mined)) return checkHalted('terrain_nav', mined.hud ?? hud) ?? mined;
-      head = cellStatus([next[0], next[1] + 1, next[2]]);
     }
     if (floor.status === 'open') {
       if (!allowBridge) return fail(tool, hud, 'blocked_by_obstacle', 'terrain requires bridging but allowBridge is false');
@@ -1691,32 +1729,20 @@ export async function smeltLoad(
     const existingFuel = state.slots.find((s) => s.menuSlot === fuelSlot)?.stack?.count ?? 0;
     const targetInput = mode === 'add' ? existingInput + (args.input?.count ?? 0) : (args.input?.count ?? 1);
     const targetFuel = mode === 'add' ? existingFuel + (args.fuel?.count ?? 0) : (args.fuel?.count ?? 1);
-    const fuelInventoryBefore = args.fuel ? itemCount(inventory(ctx), args.fuel.item) : 0;
-    let fuelConsumed = 0;
-    const burnBefore = state.furnace?.litTime ?? 0;
     if (args.input) await loadSlot(ctx, inputSlot, args.input.item, args.input.count ?? 1, openedWindowId, mode);
-    if (args.fuel) {
-      await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1, openedWindowId, mode, (beforeSlot, take) => {
-        const now = windowState(ctx);
-        if (!now || now.windowId !== openedWindowId || now.carried !== null) return 0;
-        const nowCount = now.slots.find((s) => s.menuSlot === fuelSlot)?.stack?.count ?? 0;
-        const slotDelta = Math.max(0, nowCount - beforeSlot);
-        const moved = fuelInventoryBefore - itemCount(inventory(ctx), args.fuel!.item);
-        const burned = (now.furnace?.litTime ?? 0) > burnBefore
-          || (now.furnace?.cookProgress ?? 0) > (state.furnace?.cookProgress ?? 0);
-        if (!burned) return 0;
-        const consumed = Math.max(0, Math.min(take, moved - slotDelta));
-        fuelConsumed += consumed;
-        return consumed;
-      });
-    }
+    const fuelConsumed = args.fuel
+      ? await loadSlot(ctx, fuelSlot, args.fuel.item, args.fuel.count ?? 1, openedWindowId, mode, (before, now) =>
+          (now.furnace?.litTime ?? 0) > (before.furnace?.litTime ?? 0)
+          || (now.furnace?.cookProgress ?? 0) > (before.furnace?.cookProgress ?? 0))
+      : 0;
+    const fuelReached = (stack: ItemStackData | null | undefined) => !args.fuel ||
+      (stack == null || sameItem(stack, args.fuel.item)) && (stack?.count ?? 0) + fuelConsumed >= targetFuel;
     const filled = await waitWindow(ctx, (w) => {
       if (!w || w.windowId !== openedWindowId || w.carried !== null) return false;
       const inStack = w.slots.find((s) => s.menuSlot === inputSlot)?.stack;
       const fuelStack = w.slots.find((s) => s.menuSlot === fuelSlot)?.stack;
       const okInput = !args.input || (!!inStack && sameItem(inStack, args.input.item) && inStack.count >= targetInput);
-      const okFuel = !args.fuel || fuelConsumed >= targetFuel || (!!fuelStack && sameItem(fuelStack, args.fuel.item) && fuelStack.count + fuelConsumed >= targetFuel);
-      return okInput && okFuel;
+      return okInput && fuelReached(fuelStack);
     }, 2000);
     if (!filled) return fail(tool, hud, 'effect_not_observed', 'furnace load was not confirmed');
     const after = windowState(ctx);
@@ -1729,7 +1755,7 @@ export async function smeltLoad(
     if (args.input && (!inNow || !sameItem(inNow, args.input.item) || inNow.count < targetInput)) {
       return fail(tool, hud, 'effect_not_observed', 'input slot did not reach requested count');
     }
-    if (args.fuel && targetFuel > 0 && (!fuelNow || !sameItem(fuelNow, args.fuel.item) || fuelNow.count + fuelConsumed < targetFuel)) {
+    if (!fuelReached(fuelNow)) {
       return fail(tool, hud, 'effect_not_observed', 'fuel slot did not reach requested count');
     }
     if (after.carried !== null) return fail(tool, hud, 'effect_not_observed', 'cursor not empty after loading furnace');
@@ -1867,7 +1893,7 @@ async function loadSlot(
   count: number,
   expectedWindowId?: number,
   mode: 'add' | 'ensure_at_least' = 'ensure_at_least',
-  confirmConsumed?: (beforeSlot: number, take: number) => number,
+  consumedDuringLoad?: (before: WindowState, after: WindowState) => boolean,
 ): Promise<number> {
   const first = windowState(ctx);
   const existing = first?.slots.find((s) => s.menuSlot === menuSlot)?.stack ?? null;
@@ -1875,7 +1901,7 @@ async function loadSlot(
   const target = mode === 'add' ? (existing?.count ?? 0) + Math.max(0, count) : Math.max(0, count);
   let missing = Math.max(0, target - (existing?.count ?? 0));
   if (missing === 0) return 0;
-  let confirmedTotal = 0;
+  let consumedTotal = 0;
   const windowId = expectedWindowId ?? first?.windowId;
   const ensureWindow = (): void => {
     if (ctx.signal.aborted) throw new Error('load cancelled');
@@ -1891,7 +1917,9 @@ async function loadSlot(
         .sort((a, b) => b.count - a.count)[0];
       if (!stack) throw new Error(`missing ${item}`);
       const take = Math.min(missing, stack.count);
-      const before = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
+      const before = windowState(ctx)!;
+      const beforeCount = before.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
+      const stockBefore = consumedDuringLoad ? itemCount(inventory(ctx), item) : 0;
       await click(ctx, stack.invSlot, 'left', undefined, windowId);
       heldSource = stack.invSlot;
       ensureWindow();
@@ -1902,20 +1930,24 @@ async function loadSlot(
       ensureWindow();
       await click(ctx, stack.invSlot, 'left', undefined, windowId);
       heldSource = undefined;
-      const confirmed = await waitWindow(ctx, (w) => {
+      let confirmedCount = 0;
+      let consumed = 0;
+      await waitWindow(ctx, (w) => {
+        confirmedCount = 0;
+        consumed = 0;
         if (!w || w.windowId !== windowId || w.carried !== null) return false;
         const now = w.slots.find((s) => s.menuSlot === menuSlot)?.stack;
-        return !!now && sameItem(now, item) && now.count === before + take;
+        if (now && !sameItem(now, item)) return false;
+        const slotDelta = (now?.count ?? 0) - beforeCount;
+        if (slotDelta < take && consumedDuringLoad?.(before, w)) {
+          const moved = stockBefore - itemCount(inventory(ctx), item);
+          consumed = Math.max(0, Math.min(take, moved) - slotDelta);
+        }
+        confirmedCount = Math.max(0, Math.min(take, slotDelta + consumed));
+        return confirmedCount === take;
       }, 1000);
-      let confirmedCount = take;
-      if (!confirmed) {
-        const nowCount = windowState(ctx)?.slots.find((s) => s.menuSlot === menuSlot)?.stack?.count ?? 0;
-        const slotDelta = Math.max(0, nowCount - before);
-        const consumed = confirmConsumed?.(before, take) ?? 0;
-        confirmedCount = Math.min(take, slotDelta + consumed);
-        if (confirmedCount <= 0) throw new Error(`slot ${menuSlot} did not confirm ${take} ${item}`);
-      }
-      confirmedTotal += confirmedCount;
+      if (confirmedCount <= 0) throw new Error(`slot ${menuSlot} did not confirm ${take} ${item}`);
+      consumedTotal += consumed;
       missing -= confirmedCount;
     }
   } catch (e) {
@@ -1924,7 +1956,7 @@ async function loadSlot(
     }
     throw e;
   }
-  return confirmedTotal;
+  return consumedTotal;
 }
 
 async function waitInventory(ctx: L2Context, pred: (inv: InvItemStack[]) => boolean, ms: number): Promise<boolean> {
@@ -2103,8 +2135,14 @@ export async function farmTill(ctx: L2Context, args: { target: Target }): Promis
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const isFarmland = (spec: BlockSpec) => normalizeId(spec.id) === 'minecraft:farmland';
+  const before = ctx.store.blockAt(pos);
+  if (!isUnknown(before) && isFarmland(before.value)) return noOp(tool, hud, { resolvedPos: pos });
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
+  const current = ctx.store.blockAt(pos);
+  if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
+  if (isFarmland(current.value)) return noOp(tool, hud, { resolvedPos: pos });
   if (itemTagEntries(ctx, 'minecraft:hoes').length === 0) {
     return fail(tool, hud, 'insufficient_evidence', 'minecraft:hoes tag not available');
   }
@@ -2112,7 +2150,7 @@ export async function farmTill(ctx: L2Context, args: { target: Target }): Promis
   if (!succeeded(equipped)) return equipped;
   const used = await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(used)) return fail(tool, hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'till rejected');
-  const tilled = await waitBlock(ctx, pos, (spec) => normalizeId(spec.id).endsWith('farmland'), 1500);
+  const tilled = await waitBlock(ctx, pos, isFarmland, 1500);
   if (!tilled) {
     const after = ctx.store.blockAt(pos);
     if (isUnknown(after)) return fail(tool, hud, 'insufficient_evidence', after.reason);
@@ -2282,11 +2320,28 @@ export async function farmPlant(
   return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'crop not observed after planting', hud, delta: finalDelta };
 }
 
+const harvestAge = new Map<string, string>([
+  ['minecraft:wheat', '7'],
+  ['minecraft:carrots', '7'],
+  ['minecraft:potatoes', '7'],
+  ['minecraft:beetroots', '3'],
+  ['minecraft:nether_wart', '3'],
+  ['minecraft:cocoa', '2'],
+]);
+
 export async function farmHarvest(ctx: L2Context, args: { target: Target }): Promise<RawExecutionResult> {
   const tool = 'act.farm.harvest';
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const current = ctx.store.blockAt(pos);
+  if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
+  const id = normalizeId(current.value.id);
+  if (AIR.has(id)) return noOp(tool, hud, { resolvedPos: pos });
+  const age = harvestAge.get(id);
+  if (age === undefined || current.value.props?.age !== age) {
+    return fail(tool, hud, 'precondition_failed', `${id} is not a supported mature crop`);
+  }
   const mined = await mineBlock(ctx, { target: { kind: 'cell', pos }, breakThrough: false });
   return { ...mined, tool };
 }

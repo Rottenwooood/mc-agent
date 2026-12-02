@@ -101,6 +101,8 @@ describe('ResidentRuntime Phase 4A safety startup', () => {
       const startupHud = runtime.hud();
       expect(startupHud.observationVersion.intervention).toBeGreaterThan(0);
       expect(startupHud.alerts.some((a) => a.watchId === 'sys.low_hp')).toBe(true);
+      expect(await runtime.call('body__motion', { op: 'steer', args: { typo: true } }))
+        .toMatchObject({ reason: 'precondition_failed' });
       const first = await runtime.call('body__motion', { op: 'steer', args: { controls: { forward: true }, ticks: 2 } });
       expect(first).toMatchObject({ reason: 'stale_intent' });
       expect(bodyPort.calls).not.toContain('steer');

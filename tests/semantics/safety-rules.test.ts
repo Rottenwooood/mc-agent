@@ -241,6 +241,29 @@ describe('Phase 4A stale intent and state machine', () => {
     world.store.stop();
   });
 
+  it('does not acknowledge a safety intervention on a nested read', async () => {
+    const world = await worldWithSelf();
+    const body = new FakeBodyPort();
+    const runtime = new KernelRuntime({ store: world.store, body });
+    runtime.start();
+    try {
+      runtime.reflex.bumpIntervention();
+      const run = () => runtime.l1.runExternal(async () => {
+        await runtime.l1.look({ detail: 'brief' });
+        return runtime.l1.steer({ forward: true }, 2, 'generic');
+      });
+      expect(await run()).toMatchObject({ reason: 'stale_intent' });
+      expect(body.calls).not.toContain('steer');
+      runtime.l1.noteDelivery();
+      expect((await run()).reason).not.toBe('stale_intent');
+      expect(body.calls).toContain('steer');
+    } finally {
+      runtime.stop();
+      world.bus.stop();
+      world.store.stop();
+    }
+  });
+
   it('reload preserves an unchanged latch and rebuilds a changed spec', async () => {
     const world = await worldWithSelf(selfState({ hp: 4 }));
     const body = new FakeBodyPort();

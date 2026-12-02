@@ -50,7 +50,7 @@ class FakeStore {
   streamEpoch = 1;
   eventSeq = 1;
   entities = new Map<number, import('@mc-agent/schema').EntityFact>();
-  self = { value: { feetCell: [0, 64, 0] as Vec3, pos: [0.5, 64, 0.5] as Vec3, mainHand: null as ItemStackData | null, offHand: null as ItemStackData | null, gameMode: 'survival' as 'survival' | 'creative' | 'adventure' | 'spectator', dimension: 'minecraft:overworld' } };
+  self = { value: { feetCell: [0, 64, 0] as Vec3, pos: [0.5, 64, 0.5] as Vec3, eyeHeight: 1.62, mainHand: null as ItemStackData | null, offHand: null as ItemStackData | null, gameMode: 'survival' as 'survival' | 'creative' | 'adventure' | 'spectator', dimension: 'minecraft:overworld' } };
   inventory: { value: InvItemStack[] };
   window: { value: WindowState };
   tags = { value: { blocks: {}, entities: {}, items: { planks: ['minecraft:oak_planks'], 'minecraft:hoes': ['minecraft:wooden_hoe', 'minecraft:stone_hoe', 'minecraft:iron_hoe', 'minecraft:diamond_hoe', 'minecraft:netherite_hoe'], 'minecraft:axes': ['minecraft:wooden_axe', 'minecraft:stone_axe', 'minecraft:iron_axe', 'minecraft:diamond_axe', 'minecraft:netherite_axe'] } } };
@@ -671,6 +671,19 @@ describe('S15 execution interruption', () => {
 });
 
 describe('S15 armor slot mapping', () => {
+  it('rejects armor-to-hotbar exchange before clicking when the displaced stack has no destination', async () => {
+    const inv = Array.from({ length: 36 }, (_, invSlot) => ({ invSlot, item: 'minecraft:cobblestone', count: 64 }));
+    inv.push({ invSlot: 38, item: 'minecraft:iron_chestplate', count: 1 });
+    const store = new FakeStore(inv);
+    const kernel = new FakeKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.inv.equip', { invSlot: 38, dest: 'hand' });
+    expect(result.reason).toBe('precondition_failed');
+    expect(result.reasonDetail).toMatch(/no|full/);
+    expect(kernel.calls).toEqual([]);
+    expect(store.window.value.carried).toBeNull();
+  });
+
   it('clicks the player-menu armor slot instead of the inventory fact index', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:iron_helmet', count: 1 }]);
     const kernel = new FakeKernel(store);
@@ -1351,6 +1364,41 @@ describe('S15 L2 interaction and furnace regressions', () => {
     }
   }
 
+  it('returns no-op for known farmland without selecting a hoe or using the block', async () => {
+    const store = new FakeStore([]);
+    const kernel = new ToolKernel(store);
+    store.blocks.set('0,64,1', { id: 'minecraft:farmland' });
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.farm.till', { target: { kind: 'cell', pos: [0, 64, 1] } });
+    expect(result.effectStatus).toBe('no_op');
+    expect(kernel.selected).toEqual([]);
+    expect(store.window.value.windowId).toBe(0);
+  });
+
+  it('only mines supported mature crops using their own maximum age', async () => {
+    const store = new FakeStore([]);
+    const stdlib = new StdlibActions(new ToolKernel(store) as never, store as unknown as WorldStore);
+    const target = { kind: 'cell', pos: [0, 64, 1] } as const;
+    const key = target.pos.join(',');
+    for (const spec of [
+      { id: 'minecraft:wheat', props: { age: '6' } },
+      { id: 'minecraft:beetroots', props: { age: '2' } },
+      { id: 'minecraft:cocoa' },
+      { id: 'minecraft:dirt' },
+    ]) {
+      store.blocks.set(key, spec);
+      expect(await stdlib.invoke('act.farm.harvest', { target })).toMatchObject({
+        effectStatus: 'unobservable', reason: 'precondition_failed',
+      });
+      expect(store.blocks.get(key)).toBe(spec);
+    }
+    for (const [id, age] of [['minecraft:wheat', '7'], ['minecraft:beetroots', '3'], ['minecraft:cocoa', '2']]) {
+      store.blocks.set(key, { id: id!, props: { age: age! } });
+      expect((await stdlib.invoke('act.farm.harvest', { target })).effectStatus).toBe('pass');
+      expect(store.blocks.get(key)?.id).toBe('minecraft:air');
+    }
+  });
+
   it('chooses an axe for a log instead of a pickaxe', async () => {
     const store = new FakeStore([
       { invSlot: 0, item: 'minecraft:iron_pickaxe', count: 1 },
@@ -1463,6 +1511,22 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const result = await stdlib.invoke('act.block.place', { target: { kind: 'cell', pos: [8, 64, 0] }, block: { id: 'minecraft:stone' } });
     expect(result.effectStatus).toBe('no_op');
     expect(kernel.walked).toHaveLength(0);
+  });
+
+  it('rejects out-of-reach placement with autoApproach disabled before clearing or using the block', async () => {
+    const stone = 'minecraft:stone';
+    const store = new FakeStore([{ invSlot: 0, item: stone, count: 1 }]);
+    store.blocks.set('8,64,0', { id: 'minecraft:dirt' });
+    const kernel = new WalkRecordKernel(store);
+    kernel.mine = async () => { throw new Error('must not clear a distant cell'); };
+    kernel.useBlock = async () => { throw new Error('must not use a distant face'); };
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.block.place', {
+      target: { kind: 'cell', pos: [8, 64, 0] }, block: stone, replaceExisting: true, autoApproach: false,
+    });
+    expect(result.reason).toBe('out_of_reach');
+    expect(kernel.walked).toHaveLength(0);
+    expect(store.blocks.get('8,64,0')).toEqual({ id: 'minecraft:dirt' });
   });
 
   class TradeStore extends FakeStore {
@@ -1628,6 +1692,53 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect(result.data).toMatchObject({ expectedTicks: 74, recipeKind: 'blasting' });
   });
 
+  it.each([true, false])('credits an empty fuel slot only with observed burning: %s', async (burned) => {
+    const store = new FakeStore([{ invSlot: 1, item: 'minecraft:coal', count: 1 }]);
+    store.blocks.set('0,64,0', { id: 'minecraft:furnace' });
+    store.window.value = {
+      windowId: 2, type: 'minecraft:furnace', carried: null,
+      slots: [
+        { menuSlot: 0, section: 'input', stack: { item: 'minecraft:raw_iron', count: 4 } },
+        { menuSlot: 1, section: 'fuel', stack: null },
+        { menuSlot: 2, section: 'output', stack: null },
+      ],
+    };
+    class ImmediateFuelKernel extends FakeKernel {
+      override async click(menuSlot: number, mode: string): Promise<ActionResult> {
+        const receipt = await super.click(menuSlot, mode);
+        const current = store.window.value;
+        store.window.value = {
+          ...current,
+          slots: current.slots.map((slot) => slot.invIndex === undefined ? slot : {
+            ...slot, stack: store.inventory.value.find((item) => item.invSlot === slot.invIndex) ?? null,
+          }),
+        };
+        if (menuSlot === 1 && mode === 'right') {
+          const win = store.window.value;
+          store.window.value = {
+            ...win,
+            slots: win.slots.map((slot) => slot.section === 'fuel' ? { ...slot, stack: null } : slot),
+            ...(burned ? { furnace: { litTime: 1600, litDuration: 1600, cookProgress: 1, cookTotal: 200 } } : {}),
+          };
+        }
+        return receipt;
+      }
+    }
+    const kernel = new ImmediateFuelKernel(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.work.smelt_load', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      fuel: { item: 'minecraft:coal', count: 1 },
+    });
+    if (burned) {
+      expect(result.effectStatus, result.reasonDetail).toBe('pass');
+      expect(result.data).toMatchObject({ expectedTicks: 800, watchRegistered: true });
+    } else {
+      expect(result.reason).toBe('effect_not_observed');
+      expect(kernel.watches).toHaveLength(0);
+    }
+  });
+
   class BreakStore extends FakeStore {
     ray = { block: { pos: [1, 64, 0] as Vec3, face: 'west' as const, block: { id: 'minecraft:dirt' } } } as unknown;
     override async raycast(): Promise<MaybeFact<{ block?: unknown }>> {
@@ -1664,6 +1775,24 @@ describe('S15 batch4 path budgets', () => {
     for (let x = 0; x <= 5; x += 1) store.blocks.set(`${x},63,0`, { id: 'minecraft:stone' });
     return store;
   }
+
+  it('preserves a completed pure walk with no observed movement as a no-op', async () => {
+    const store = navStore();
+    const kernel = new (class extends FakeKernel {
+      override async walk(): Promise<ActionResult> {
+        return { ...actionOk('body.motion.walk'), effectStatus: 'no_op' };
+      }
+    })(store);
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const result = await stdlib.invoke('act.nav.goto', {
+      target: { kind: 'cell', pos: [0, 64, 0] },
+      range: 0,
+    });
+    expect(result).toMatchObject({
+      tool: 'act.nav.goto', effectStatus: 'no_op', controlStatus: 'completed',
+      data: { mode: 'pure_walk', resolvedPos: [0, 64, 0] },
+    });
+  });
 
   it('stops inside range instead of entering the target cell', async () => {
     const store = navStore();

@@ -200,12 +200,10 @@ export class ResidentRuntime {
     }
     const tool = this.registry.get(name);
     if (!tool) {
-      this.kernel.l1.noteDelivery();
       return { tool: name, effectStatus: 'unobservable', controlStatus: 'blocked', reason: 'precondition_failed', reasonDetail: `unknown tool ${name}`, hud: this.hud() };
     }
     const validated = validateMcpCall(name, args);
     if (!validated.ok) {
-      this.kernel.l1.noteDelivery();
       const detail = validated.signature ? `${validated.error}\nsignature: ${validated.signature}` : validated.error;
       return this.bad(
         validated.opName ?? name,
@@ -225,19 +223,23 @@ export class ResidentRuntime {
       };
     }
     try {
-      const exit = validated.opName === 'body.motion.stream' ? undefined : await this.kernel.l1.exitStream();
+      const exit = usesDiscreteBody(validated.opName) ? await this.kernel.l1.exitStream() : undefined;
       if (exit?.reason === 'backend_error') {
         this.kernel.l1.noteDelivery();
         return exit;
       }
       const vision = this.bodyPort instanceof ClientModBodyAdapter ? this.bodyPort : undefined;
       const motion = ['act.nav.goto', 'body.motion.walk', 'body.motion.steer', 'body.motion.track'].includes(validated.opName);
+      const stream = validated.opName === 'body.motion.stream';
       if (vision && motion) void vision.markFrame().catch(() => {});
       const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report));
       this.kernel.l1.noteDelivery();
       const receipt: Record<string, unknown> = { ...(result as Record<string, unknown>), ...(exit?.delta ? { streamExitDelta: exit.delta } : {}) };
       const silent = /^(act\.(inv|work)\.|body\.window\.|skill\.|flow\.(?!run$))/.test(validated.opName);
-      if (vision && !silent && (motion || validated.opName === 'obs.look' || receipt?.controlStatus === 'interrupted')) {
+      const streamEnd = stream && receipt.controlStatus === 'completed' &&
+        !(receipt.data as { continues?: boolean } | undefined)?.continues;
+      const motionEnd = motion && receipt.controlStatus !== 'cancelled';
+      if (vision && !silent && (motionEnd || streamEnd || validated.opName === 'obs.look' || receipt.controlStatus === 'interrupted')) {
         const frame = asFrame(await vision.readFrame({ capture: true, low: true }).catch(() => undefined));
         if (frame?.image) {
           const { image, ...view } = frame;
@@ -377,10 +379,16 @@ export class ResidentRuntime {
     const current = latest?.frameId === frame.frameId && self?.dimension === dimension && currentEye &&
       Date.now() - frame.capturedAt <= 1000 && Math.hypot(...eye.map((n, i) => n - currentEye[i]!)) <= 0.15;
     const ray = current ? await this.worldStore.raycast({ projection: { eye, dimension, direction }, maxDistance }) : undefined;
-    const block = ray && !isUnknown(ray) ? ray.value.block : undefined;
     return this.ok(op, {
       frameId: frame.frameId, yaw, pitch,
-      ...(block ? { block, source: 'live_authoritative' } : { directionOnly: true }),
+      ...(!ray ? { directionOnly: true, rayStatus: 'frame_not_current' }
+        : isUnknown(ray) ? { directionOnly: true, rayStatus: 'unavailable', reason: ray.reason }
+        : {
+            source: 'live_authoritative',
+            rayStatus: ray.value.block || ray.value.entity ? 'hit' : 'miss',
+            ...(ray.value.block ? { block: ray.value.block } : {}),
+            ...(ray.value.entity ? { entity: ray.value.entity } : {}),
+          }),
     });
   }
 
@@ -664,6 +672,11 @@ function isBodyOp(opName: string): boolean {
   return opName === 'flow.run'
     || opName === 'flow.test'
     || opName.startsWith('act.');
+}
+
+function usesDiscreteBody(opName: string): boolean {
+  return isBodyOp(opName) || (opName.startsWith('body.') && opName !== 'body.session.state' &&
+    opName !== 'body.motion.stream' && opName !== 'body.motion.stop');
 }
 
 export function createRuntimeFromEnv(): ResidentRuntime {

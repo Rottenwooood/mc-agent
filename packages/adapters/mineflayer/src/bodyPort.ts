@@ -1,6 +1,7 @@
 // Thin Mineflayer BodyPort (spec §4.3). No L1 policy: only player-legal primitives.
 // Strict LOS for mining, pure walking (canDig=false), 7 native click modes, 1-tick stop.
 
+import { once } from 'node:events';
 import mineflayer from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import mcDataFactory from 'minecraft-data';
@@ -162,7 +163,14 @@ export class MineflayerBodyAdapter implements BodyPort {
       try {
         this.strictMovements(bot, profile);
         const goal = new goals.GoalNear(pos[0], pos[1], pos[2], Math.max(0, Math.floor(opts.range)));
-        const pre = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, search.thinkTimeoutMs);
+        const paths = bot.pathfinder.getPathFromTo(bot.pathfinder.movements, bot.entity.position, goal, {
+          timeout: search.thinkTimeoutMs,
+        });
+        let pre = paths.next().value?.result;
+        while (pre?.status === 'partial') {
+          await sleep(0, op.signal);
+          pre = paths.next().value?.result;
+        }
         if (!pre || pre.status !== 'success') return no('no_path', `path status ${pre?.status ?? 'none'}`);
         if (op.signal.aborted) return cancelled();
         await raceOp(bot.pathfinder.goto(goal), op.signal, () => this.hardStop());
@@ -271,6 +279,12 @@ export class MineflayerBodyAdapter implements BodyPort {
         if (los.blocker) {
           return { accepted: false, code: los.blocker.block === 'out_of_reach' ? 'out_of_reach' : 'blocked_by', detail: 'first LOS hit is not the target', blocker: los.blocker };
         }
+        if (bot.digTime(block) === Infinity) {
+          return {
+            accepted: false, code: 'blocked_by', detail: `${block.name} cannot be broken`,
+            blocker: { pos, block: block.name },
+          };
+        }
         await bot.lookAt(los.faceCenter, true);
         await sleep(50, op.signal);
         if (op.signal.aborted) return cancelled();
@@ -352,7 +366,7 @@ export class MineflayerBodyAdapter implements BodyPort {
             location: new (vec3 as any)(0, 0, 0),
           });
         } else {
-          await raceOp(bot.useOn(e), op.signal, () => {}, { timeoutMs: 5000, label: 'use_entity' });
+          bot.useOn(e);
         }
         await sleep(50, op.signal);
         return op.signal.aborted ? cancelled() : ok();
@@ -404,8 +418,8 @@ export class MineflayerBodyAdapter implements BodyPort {
       const button = mode === 'swap_hotbar' ? Math.max(0, Math.min(8, hotbar ?? 0)) : m.button;
       // The inventory plugin waits up to 500 ms after a dig before predicting the
       // click. Do that wait here, with the bound window/signal, so the whole wait is
-      // authorized; then invoke the plugin with its wait disabled. Its prediction and
-      // stateId packet path stays untouched, and no await remains before the packet.
+      // authorized; then invoke the plugin with its wait disabled. No await remains
+      // before dispatching the click.
       const lastDig = bot.lastDigTime;
       if (menuSlot >= (bot.QUICK_BAR_START ?? 36) && lastDig != null) {
         const deadline = lastDig + 500;
@@ -420,7 +434,11 @@ export class MineflayerBodyAdapter implements BodyPort {
       if (final) return final;
       try {
         bot.lastDigTime = null;
-        await raceOp(bot.clickWindow(menuSlot, button, m.mode), opts?.signal, () => {}, {
+        const window = bot.currentWindow;
+        const click = window?.type === 'minecraft:merchant' && bot.supportFeature('stateIdUsed')
+          ? this.clickMerchant(bot, window, menuSlot, button, m.mode, opts?.signal)
+          : bot.clickWindow(menuSlot, button, m.mode);
+        await raceOp(click, opts?.signal, () => {}, {
           timeoutMs: 5000,
           label: 'window.click',
         });
@@ -439,7 +457,7 @@ export class MineflayerBodyAdapter implements BodyPort {
       if (guard) return guard;
       const win = bot.currentWindow;
       if (!win) return no('invalid_window', 'no open window');
-      bot._client.write('click_window_button', { windowId: win.id, buttonId });
+      bot._client.write('enchant_item', { windowId: win.id, enchantment: buttonId });
       await sleep(50);
       return ok();
     },
@@ -559,6 +577,26 @@ export class MineflayerBodyAdapter implements BodyPort {
     return this.bot;
   }
 
+  private async clickMerchant(bot: any, window: any, slot: number, mouseButton: number, mode: number, signal?: AbortSignal): Promise<void> {
+    // Mineflayer's merchant click prediction requires its own high-level trade session.
+    // Request a full server resync with this native click instead of predicting changed slots.
+    const controller = new AbortController();
+    const synced = once(bot, `setWindowItems:${window.id}`, {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4500), ...(signal ? [signal] : [])]),
+    });
+    try {
+      const cursor = window.selectedItem;
+      bot._client.write('window_click', {
+        windowId: window.id, stateId: -1, slot, mouseButton, mode, changedSlots: [],
+        cursorItem: cursor ? cursor.constructor.toNotch(cursor) : { present: false },
+      });
+      await synced;
+    } finally {
+      controller.abort();
+      void synced.catch(() => {});
+    }
+  }
+
   private strictMovements(bot: any, profile: ResolvedWalkProfile): void {
     const mcData = bot.registry ?? mcDataFactory(bot.version);
     const moves = new Movements(bot, mcData);
@@ -567,7 +605,8 @@ export class MineflayerBodyAdapter implements BodyPort {
     moves.allowParkour = false;
     moves.canOpenDoors = false;
     moves.allowSprinting = profile.allowSprint;
-    moves.maxDropDown = profile.maxDrop;
+    // The pathfinder's landing search measures to the supporting block, one below the feet.
+    moves.maxDropDown = profile.maxDrop + 1;
     moves.infiniteLiquidDropdownDistance = false;
     moves.scafoldingBlocks = [];
     const waterIds = new Set<number>();
@@ -602,6 +641,8 @@ export class MineflayerBodyAdapter implements BodyPort {
       moves.getNeighbors = (node: any) => {
         const raw: any[] = origGetNeighbors(node);
         return raw.filter((move) => {
+          // Diagonal descents bypass maxDropDown; enforce the feet-to-feet limit on every edge.
+          if (node.y - move.y > profile.maxDrop) return false;
           const feetPos = typeof move?.offset === 'function' ? move : V([move.x, move.y, move.z]);
           const feet = bot.blockAt?.(feetPos, false);
           const head = bot.blockAt?.(feetPos.offset(0, 1, 0), false);

@@ -534,7 +534,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     await runtime.start();
     try {
       const r = await runtime.invoker.invoke('act.nav.goto', { target: { kind: 'cell', pos: [1, 64, 0] } });
-      expect(r.effectStatus).toBe('pass');
+      expect(r.effectStatus).toBe('no_op');
       expect((seenWalkOpts as { profile?: unknown }).profile).toEqual({ allowSprint: false, maxDrop: 2, allowWater: true });
 
       // Invalid explicit ActionBudget returns precondition_failed cleanly without calling driver.

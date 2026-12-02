@@ -72,7 +72,7 @@ export class BodyLease {
   private lastPreempted: PreemptRecord | null = null;
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
-  private stopAck: { promise: Promise<boolean>; error?: unknown } | null = null;
+  private stopAck: { promise: Promise<boolean>; error?: unknown; settled?: boolean } | null = null;
   private stopFailure: Error | null = null;
   private stopGenerationValue = 0;
   private readonly scopeContext = new AsyncLocalStorage<true>();
@@ -326,6 +326,7 @@ export class BodyLease {
       await this.preempt(0, 'cancelled');
       return;
     }
+    if (this.stopAck?.settled) this.barrier = null;
     await this.beginStop();
   }
 
@@ -337,21 +338,23 @@ export class BodyLease {
   /** Start or reuse the single in-flight physical stop, and expose its barrier. */
   private beginStop(): Promise<void> {
     if (this.barrier) return this.barrier;
-    const ack: { promise: Promise<boolean>; error?: unknown } = { promise: Promise.resolve(false) };
+    const ack: NonNullable<BodyLease['stopAck']> = { promise: Promise.resolve(false) };
     ack.promise = this.body.motion.stop().then(
-      () => {
-        this.stopFailure = null;
-        return true;
-      },
+      () => true,
       (error: unknown) => {
         ack.error = error;
-        this.stopFailure = error instanceof Error ? error : new Error('body stop was not acknowledged');
         return false;
       },
     );
     this.stopAck = ack;
     const barrier = withTimeout(ack.promise, 2000, 'body stop timed out').then((ok) => {
       if (!ok) throw ack.error instanceof Error ? ack.error : new Error('body stop was not acknowledged');
+      this.stopFailure = null;
+    }).catch((error: Error) => {
+      this.stopFailure = error;
+      throw error;
+    }).finally(() => {
+      ack.settled = true;
     });
     this.barrier = barrier;
     return barrier;

@@ -6,6 +6,8 @@ type Batch = {
   resolve: (result: ActionResult) => void;
 };
 
+type BatchOutcome = { receipt: Receipt; report: () => ActionResult };
+
 interface Session {
   id: string;
   pending?: Batch;
@@ -20,7 +22,7 @@ export class MotionStream {
 
   constructor(
     private readonly execute: (run: (signal: AbortSignal, cancel: () => void) => Promise<Receipt>) => Promise<ActionResult>,
-    private readonly drive: (request: MotionStreamRequest, signal: AbortSignal) => Promise<Receipt>,
+    private readonly drive: (request: MotionStreamRequest, signal: AbortSignal) => Promise<BatchOutcome>,
     private readonly clean: () => Promise<void>,
     private readonly report: (receipt: Receipt, streamId: string) => ActionResult,
   ) {}
@@ -42,33 +44,36 @@ export class MotionStream {
       let batch: Batch | undefined = { request, resolve };
       session.done = this.execute(async (signal, cancel) => {
         session.cancel = cancel;
-        while (batch && !signal.aborted && !session.closing) {
-          const receipt = await this.drive({ ...batch.request, holdTail: true }, signal);
-          if (!receipt.accepted || signal.aborted || session.closing) {
-            if (!signal.aborted) await this.clean();
-            return receipt;
-          }
-          if (session.pending || batch.request.holdTail) {
-            batch.resolve(this.report(receipt, session.id));
+        let receipt: Receipt = { accepted: false, code: 'cancelled' };
+        try {
+          while (batch && !signal.aborted && !session.closing) {
+            const outcome = await this.drive(batch.request, signal);
+            receipt = outcome.receipt;
+            if (!receipt.accepted || receipt.code === 'cancelled' || signal.aborted || session.closing) break;
+            if (!session.pending && !batch.request.holdTail) break;
+            batch.resolve(outcome.report());
             batch = undefined;
             if (!session.pending) await this.wait(session, signal);
-            if (!signal.aborted && !session.closing && session.pending) {
-              batch = session.pending;
-              session.pending = undefined;
-              continue;
-            }
+            if (signal.aborted || session.closing || !session.pending) break;
+            batch = session.pending;
+            session.pending = undefined;
           }
-          break;
+          return receipt;
+        } finally {
+          session.closing = true;
+          if (!signal.aborted) await this.clean();
         }
-        session.closing = true;
-        if (!signal.aborted) await this.clean();
-        return { accepted: true, code: 'ok' };
       }).then((result) => {
-        batch?.resolve({ ...result, data: { streamId: session.id, receipt: result.data } });
-        session.pending?.resolve({ ...result, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled' });
-        return result;
-      }).finally(() => {
         if (this.session === session) this.session = undefined;
+        batch?.resolve({
+          ...result,
+          controlOnly: true,
+          data: { streamId: session.id, ...(result.data !== undefined ? { receipt: result.data } : {}) },
+        });
+        session.pending?.resolve(this.report({
+          accepted: false, code: 'cancelled', detail: 'queued batch was not dispatched',
+        }, session.id));
+        return result;
       });
     });
   }

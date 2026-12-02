@@ -24,7 +24,7 @@ export async function runContextEpisode(
   runtime: ResidentRuntime,
   model: ModelTurn,
   opts: { system: string; objective: string; softTokens?: number; maxTurns?: number },
-): Promise<{ resets: number; outcome: 'done' | 'turn_limit' | 'checkpoint_failed' }> {
+): Promise<{ resets: number; outcome: 'done' | 'turn_limit' | 'checkpoint_failed' | 'context_too_large' }> {
   const limit = opts.softTokens ?? 120_000;
   const seed: HostMessage[] = [{ role: 'system', text: opts.system }, { role: 'user', text: opts.objective }];
   let messages = [...seed];
@@ -33,10 +33,16 @@ export async function runContextEpisode(
   let resets = 0;
   let recent: string[] = [];
   const tools = runtime.registry.list();
+  const schemaTokens = Math.ceil(Buffer.byteLength(JSON.stringify(tools, (key, value) => key === 'handler' ? undefined : value)) / 3);
+  const estimate = () => messages.reduce((n, m) =>
+    n + Math.ceil(Buffer.byteLength(m.text) / 3) + (m.images?.length ?? 0) * 300, schemaTokens);
+  let justResumed = false;
   for (let i = 0; i < (opts.maxTurns ?? 1000); i++) {
     const turn = await model(messages, tools);
     if (turn.text) messages.push({ role: 'assistant', text: turn.text });
     if (turn.done && !pending) return { resets, outcome: 'done' };
+    if (justResumed && (turn.contextTokens ?? 0) >= limit) return { resets, outcome: 'context_too_large' };
+    justResumed = false;
     if (turn.tool) {
       const { name, args } = turn.tool;
       const checkpoint = name === 'skill' && args?.op === 'checkpoint';
@@ -61,6 +67,8 @@ export async function runContextEpisode(
           checkpointMisses = 0;
           recent = [];
           resets++;
+          if (estimate() >= limit) return { resets, outcome: 'context_too_large' };
+          justResumed = true;
           continue;
         }
         recent.push(`${String(result.tool ?? name)}: ${String(result.effectStatus ?? 'unknown')}/${String(result.controlStatus ?? 'unknown')}${result.reason ? ` (${String(result.reason)})` : ''}`);
@@ -68,8 +76,7 @@ export async function runContextEpisode(
       }
     }
     if (pending && ++checkpointMisses >= 4) return { resets, outcome: 'checkpoint_failed' };
-    const estimate = messages.reduce((n, m) => n + Math.ceil(Buffer.byteLength(m.text) / 3) + (m.images?.length ?? 0) * 300, 0);
-    if (!pending && Math.max(turn.contextTokens ?? 0, estimate) >= limit) {
+    if (!pending && Math.max(turn.contextTokens ?? 0, estimate()) >= limit) {
       pending = true;
       messages.push({ role: 'system', text: CHECKPOINT });
     }

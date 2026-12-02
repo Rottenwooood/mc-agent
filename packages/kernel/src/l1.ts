@@ -141,13 +141,25 @@ export class L1Kernel {
     this.streaming = new MotionStream(
       (run) => this.bodyAction('body.motion.stream', 3, 'stream', true, null,
         (signal, step) => run(signal, () => { void step.cancel('cancelled', 'stream exited'); })),
-      (req, signal) => deps.body.motion.stream?.(req, { signal }) ??
-        Promise.resolve({ accepted: false, code: 'error', detail: 'backend does not support stream' }),
+      async (req, signal) => {
+        const cp = deps.diff.checkpoint();
+        const receipt = await deps.body.motion.stream?.(req, { signal }) ??
+          { accepted: false, code: 'error', detail: 'backend does not support stream' } as const;
+        return {
+          receipt,
+          report: () => ({
+            ...this.effect('body.motion.stream', receipt, deps.diff.diff(cp), true, cp, 'generic', undefined, undefined, false),
+            controlOnly: true,
+            hud: this.hud(),
+            data: { streamId: req.streamId, receipt, continues: true },
+          }),
+        };
+      },
       () => deps.lease.finishMotion(),
       (receipt, streamId) => ({
         tool: 'body.motion.stream', effectStatus: receipt.accepted ? 'pass' : 'unobservable',
-        controlStatus: receipt.accepted ? 'completed' : 'blocked', controlOnly: true,
-        ...(receipt.accepted ? {} : { reason: 'precondition_failed', reasonDetail: receipt.detail }),
+        controlStatus: receipt.code === 'cancelled' ? 'cancelled' : 'blocked', controlOnly: true,
+        reason: receipt.code === 'cancelled' ? 'cancelled' : 'precondition_failed', reasonDetail: receipt.detail,
         hud: this.hud(), data: { streamId, receipt },
       }),
     );
@@ -410,12 +422,13 @@ export class L1Kernel {
   async stop(): Promise<ActionResult> {
     try {
       this.deps.reflex.revoke();
-      await this.deps.lease.stop();
+      // Start P0 first, then close the stream even if it has not acquired the lease yet.
+      const [, exit] = await Promise.all([this.deps.lease.stop(), this.exitStream()]);
+      const result = this.ok('body.motion.stop', { stopped: true }, true);
+      return exit?.delta ? { ...result, delta: exit.delta } : result;
     } catch (e) {
       return this.fail('body.motion.stop', 'backend_error', String((e as Error)?.message ?? e));
     }
-    this.lastReturnTicket = this.deps.reflex.ticket();
-    return this.ok('body.motion.stop', { stopped: true }, true);
   }
 
   // ---- hand ----
@@ -828,7 +841,8 @@ export class L1Kernel {
   }
 
   private markReturn(): void {
-    this.lastReturnTicket = this.deps.reflex.ticket();
+    // Nested observations and reflex steps do not deliver a HUD to the caller.
+    if (!this.intentContext.getStore()) this.noteDelivery();
   }
 
   private staleCheck(tool: string): ActionResult | null {

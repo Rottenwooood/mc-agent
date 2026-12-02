@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { MineflayerBodyAdapter, mineflayerLookAngles } from '@mc-agent/adapters-mineflayer';
@@ -49,6 +49,7 @@ function fakeBot() {
     activateBlock: async (_block: any, direction: any, cursor: any) => {
       state.activations.push({ direction: [direction.x, direction.y, direction.z], cursor: [cursor.x, cursor.y, cursor.z] });
     },
+    digTime: () => 100,
     dig: async (_block: any, _force: boolean, face: any) => {
       // Mirrors mineflayer@4.39.0 digging.js: digFace vector selects targetDigFace.
       let packetFace = 1;
@@ -73,6 +74,19 @@ function fakeBot() {
 }
 
 describe('MineflayerBodyAdapter', () => {
+  it('sends the 1.20 window button packet with the current window and option', async () => {
+    const body = new MineflayerBodyAdapter();
+    const { bot } = fakeBot();
+    const packets: unknown[][] = [];
+    bot.currentWindow = { id: 4 };
+    bot._client.write = (...args: unknown[]) => { packets.push(args); };
+    attach(body, bot);
+    expect((await body.window.button(2, { expectedWindowId: 4 })).accepted).toBe(true);
+    expect(packets).toEqual([['enchant_item', { windowId: 4, enchantment: 2 }]]);
+    expect((await body.window.button(1, { expectedWindowId: 3 })).accepted).toBe(false);
+    expect(packets).toHaveLength(1);
+  });
+
   it('maps one asymmetric hitUv to the ClientMod block-local cursor on every face and hand', async () => {
     const body = new MineflayerBodyAdapter();
     const { bot, state } = fakeBot();
@@ -167,6 +181,21 @@ describe('MineflayerBodyAdapter', () => {
     expect(state.angleLooks[1]!.pitch).toBeCloseTo(lockedConv.fromNotchianPitch(30), 12);
   });
 
+  it('reports an infinite dig time as an obstacle without dispatching a dig', async () => {
+    const { bot, state, target } = fakeBot();
+    const block = { ...bot.blockAt(target), name: 'bedrock' };
+    bot.blockAt = () => block;
+    bot.digTime = () => Infinity;
+    const body = new MineflayerBodyAdapter();
+    attach(body, bot);
+    expect(await body.hand.mine([1, 64, 2], 'east')).toEqual({
+      accepted: false, code: 'blocked_by', detail: 'bedrock cannot be broken',
+      blocker: { pos: [1, 64, 2], block: 'bedrock' },
+    });
+    expect(state.digs).toHaveLength(0);
+    expect(state.looks).toHaveLength(0);
+  });
+
   it('uses the locked prismarine-world first-hit face before calling dig', async () => {
     const fullCube = [[0, 0, 0, 1, 1, 1]];
     const target = { name: 'minecraft:stone', shapes: fullCube };
@@ -189,6 +218,7 @@ describe('MineflayerBodyAdapter', () => {
       blockAt: (pos: any) => world.getBlock(pos),
       world,
       lookAt: async () => {},
+      digTime: () => 100,
       dig: async (_block: any, _force: boolean, face: any) => { digs.push({ face: [face.x, face.y, face.z] }); },
       stopDigging: () => {},
     };
@@ -256,7 +286,7 @@ describe('MineflayerBodyAdapter', () => {
     expect(getEventListeners(stopped.signal, 'abort')).toHaveLength(0);
   });
 
-  it('allows 2-deep water wading with solid floor under allowWater=true while rejecting unsupported deep water', () => {
+  it.each([0, 1, 3])('honors maxDrop=%i, allows supported wading and rejects swimming', (maxDrop) => {
     const mcDataFactory = adapterRequire('minecraft-data') as (v: string) => any;
     const mcData = mcDataFactory('1.21.1');
     const stoneId = mcData.blocksByName.stone.id;
@@ -284,6 +314,9 @@ describe('MineflayerBodyAdapter', () => {
     set(0, 65, 1, airId, 'empty');
     // Neighbor [0,64,-1]: surface water swimming (feet=air, below=water) -> rejected!
     set(0, 63, -1, waterId, 'empty');
+    // One-block drops in both cardinal and diagonal directions.
+    set(-1, 62, 0, stoneId, 'block');
+    set(-1, 62, -1, stoneId, 'block');
 
     let capturedMoves: any;
     const bot = {
@@ -302,11 +335,48 @@ describe('MineflayerBodyAdapter', () => {
     };
     const body = new MineflayerBodyAdapter();
     attach(body, bot);
-    (body as any).strictMovements(bot, { allowSprint: true, maxDrop: 3, allowWater: true });
+    (body as any).strictMovements(bot, { allowSprint: true, maxDrop, allowWater: true });
     const neighbors = capturedMoves.getNeighbors(new Vec3(0, 64, 0));
     expect(neighbors.some((m: any) => m.x === 1 && m.y === 64 && m.z === 0)).toBe(true);
     expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === 1)).toBe(false);
     expect(neighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === -1)).toBe(false);
+    for (const z of [0, -1]) {
+      expect(neighbors.some((m: any) => m.x === -1 && m.y === 63 && m.z === z)).toBe(maxDrop >= 1);
+    }
+  });
+
+  it('treats the native main-hand entity interaction as a synchronous dispatch', async () => {
+    const body = new MineflayerBodyAdapter();
+    const entity = { id: 7 };
+    const used: unknown[] = [];
+    attach(body, { entities: { 7: entity }, useOn: (target: unknown) => { used.push(target); } });
+    expect((await body.hand.useEntity(7)).accepted).toBe(true);
+    expect(used).toEqual([entity]);
+  });
+
+  it('binds merchant click confirmation to the server resync of the same window', async () => {
+    const body = new MineflayerBodyAdapter();
+    const writes: Array<{ name: string; data: unknown }> = [];
+    const bot = Object.assign(new EventEmitter(), {
+      currentWindow: { id: 8, type: 'minecraft:merchant', selectedItem: null },
+      supportFeature: (feature: string) => feature === 'stateIdUsed',
+      _client: { write: (name: string, data: unknown) => writes.push({ name, data }) },
+    });
+    attach(body, bot);
+    expect((await body.window.click(2, 'left', undefined, { expectedWindowId: 7 })).code).toBe('invalid_window');
+    expect(writes).toHaveLength(0);
+    const pending = body.window.click(2, 'left', undefined, { expectedWindowId: 8 });
+    expect(writes).toEqual([{ name: 'window_click', data: {
+      windowId: 8, stateId: -1, slot: 2, mouseButton: 0, mode: 0, changedSlots: [], cursorItem: { present: false },
+    } }]);
+    expect(bot.emit('setWindowItems:7')).toBe(false);
+    expect(bot.emit('setWindowItems:8')).toBe(true);
+    expect((await pending).accepted).toBe(true);
+    const controller = new AbortController();
+    const cancelled = body.window.click(2, 'left', undefined, { expectedWindowId: 8, signal: controller.signal });
+    controller.abort();
+    expect((await cancelled).code).toBe('cancelled');
+    expect(bot.listenerCount('setWindowItems:8')).toBe(0);
   });
 
   it('hand.select re-syncs held_item_slot when quickBarSlot drifted from server', async () => {
@@ -367,7 +437,10 @@ describe('MineflayerBodyAdapter', () => {
       deactivateItem: () => {},
       pathfinder: {
         setMovements: () => {},
-        getPathTo: () => ({ status: 'success', path: [{ x: 25, y: 100, z: 5 }] }),
+        getPathFromTo: function* () {
+          yield { result: { status: 'partial' } };
+          yield { result: { status: 'success' } };
+        },
         goto: async () => {},
         stop: () => { pathStopped += 1; },
       },
