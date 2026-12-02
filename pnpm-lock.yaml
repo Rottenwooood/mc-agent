@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  mineflayer@4.39.0:
+    hash: ddc3c7991e9aea6f2f848bc739f1300b8909a89523896e458f53106ba5dd0ba8
+    path: patches/mineflayer@4.39.0.patch
+
 importers:
 
   .:
@@ -70,7 +75,7 @@ importers:
         version: 3.117.0
       mineflayer:
         specifier: ^4.33.0
-        version: 4.39.0
+        version: 4.39.0(patch_hash=ddc3c7991e9aea6f2f848bc739f1300b8909a89523896e458f53106ba5dd0ba8)
       mineflayer-pathfinder:
         specifier: ^2.4.5
         version: 2.4.5
@@ -1946,7 +1951,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  mineflayer@4.39.0:
+  mineflayer@4.39.0(patch_hash=ddc3c7991e9aea6f2f848bc739f1300b8909a89523896e458f53106ba5dd0ba8):
     dependencies:
       minecraft-data: 3.117.0
       minecraft-protocol: 1.68.0

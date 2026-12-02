@@ -3,3 +3,6 @@ packages:
   - 'packages/adapters/*'
   - 'packages/interfaces/*'
   - 'apps/*'
+
+patchedDependencies:
+  mineflayer@4.39.0: patches/mineflayer@4.39.0.patch
