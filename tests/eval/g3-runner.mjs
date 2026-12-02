@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // G3 runner (online secondary-action lifecycle). The AGENT authors the actions; the runner only
 // (a) places a deterministic fixture, (b) invokes the agent's tools over the MCP bridge
-// (flow.define / flow.test / flow.promote / flow.rollback), and (c) records the library.
+// (flow.define with draft:true / flow.test / flow.promote / flow.rollback), and (c) records the library.
 // No seeds, no offline split. Verdicts come from the actions' own postconditions + the online gate.
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -101,15 +101,17 @@ async function main() {
   if (existsSync(LIB)) rmSync(LIB);
 
   await withAgent(async () => {
-    log({ phase: 'define-v1', result: await mcpCall('flow__lib', { op: 'define', args: { program: v1 } }) });
-    log({ phase: 'define-v2', result: await mcpCall('flow__lib', { op: 'define', args: { program: v2 } }) });
+    // G3 exercises the explicit draft -> test -> promote path: `draft: true` keeps each
+    // definition inactive until the runner's own evidence and promote step activate it.
+    log({ phase: 'define-v1', result: await mcpCall('flow__lib', { op: 'define', args: { program: v1, draft: true } }) });
+    log({ phase: 'define-v2', result: await mcpCall('flow__lib', { op: 'define', args: { program: v2, draft: true } }) });
 
-    // Gate evidence for v1: 3 real uses on a 1-log fixture.
+    // Evidence for v1: 3 real uses on a 1-log fixture.
     for (let i = 0; i < 3; i++) {
       await fixture(1);
       log({ phase: 'try-v1', i, result: await mcpCall('flow__lib', { op: 'test', args: { name: v1.name, version: 1 } }) });
     }
-    // Gate evidence for v2: 3 real uses on a 2-log fixture (it requires >=2).
+    // Evidence for v2: 3 real uses on a 2-log fixture (it requires >=2).
     for (let i = 0; i < 3; i++) {
       await fixture(2);
       log({ phase: 'try-v2', i, result: await mcpCall('flow__lib', { op: 'test', args: { name: v2.name, version: 2 } }) });

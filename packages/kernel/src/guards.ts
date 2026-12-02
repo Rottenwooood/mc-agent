@@ -130,7 +130,7 @@ export class GuardEngine {
     }
     for (const scope of this.scopes) {
       for (const guard of scope.guards) {
-        if (evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) }) === false) {
+        if (this.guardTri(scope, guard) === false) {
           return { ready: true, safe: false, reason: 'guard_tripped', detail: `${scope.id}/${guard.id}` };
         }
       }
@@ -146,13 +146,18 @@ export class GuardEngine {
           scope.id,
           guard.id,
           guard.mode ?? 'trip',
-          evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) }),
+          this.guardTri(scope, guard),
           guard.onUnknown === 'ignore' ? 'ignore' : 'trip',
           1,
           `${scope.id}/${guard.id}`,
         );
       }
     }
+  }
+
+  /** The one Scoped-guard expression evaluation shared by latching and admission. */
+  private guardTri(scope: GuardScope, guard: GuardSpec): true | false | undefined {
+    return evalTri(guard.when, { store: this.store, ...(scope.vars ? { vars: scope.vars } : {}) });
   }
 
   private observe(
@@ -185,7 +190,9 @@ export class GuardEngine {
   }
 
   private trip(scopeId: string, guardId: string, mode: 'trip' | 'halt', detail: string, priority: LeasePriority): void {
-    // A persistent unsafe scope must stop the active body action immediately.
+    // The physical stop is retried on every batch while the scope stays unsafe: a holder that
+    // claims the body after the first trip must still be preempted. Only the latch and the
+    // callbacks are deduplicated.
     if (mode === 'halt') {
       void this.lease.haltActiveStep('guard_tripped', detail).catch(() => {});
     } else {

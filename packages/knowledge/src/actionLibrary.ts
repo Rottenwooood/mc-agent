@@ -202,7 +202,7 @@ export class ActionLibrary {
     rec.versions.push(draftVer);
     rec.history.push({ at: now(), action: 'define', version });
     this.actions.set(input.name, rec);
-    if (opts?.draft !== true && this.thresholds.minUses === 0) {
+    if (opts?.draft !== true) {
       this.activate(input.name, version);
       return draftVer;
     }

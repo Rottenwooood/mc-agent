@@ -205,12 +205,11 @@ export class WatcherManager {
         if (record.spec.kind === 'any_of') {
           const leaves = flattenLeaves(record.spec);
           const levels = leaves.map((branch) => this.evaluateSpec(branch, record, tick));
-          const rising = levels.some((level, i) => {
-            if (level !== true) return false;
-            const branch = leaves[i];
-            const timed = branch?.kind === 'timer' || branch?.kind === 'at_tick';
-            return (timed || record.trigger === 'level') ? record.lastBranches?.[i] !== true : record.lastBranches?.[i] === false;
-          });
+          // One baseline rule for every branch kind and trigger: a determined `true` fires
+          // unless the branch was already `true` in the last determined sample. An unknown
+          // sample is never stored, so it can neither arm nor mask a rise; a branch whose
+          // first determined value is `true` fires exactly like a plain predicate does.
+          const rising = levels.some((level, i) => level === true && record.lastBranches?.[i] !== true);
           // Keep the last determined level across an Unknown sample. A lit→unknown→dark
           // sequence must still see the previous lit=false predicate level and fire.
           const next = (record.lastBranches ?? []).slice();

@@ -286,9 +286,19 @@ export class FlowEvaluator {
         }
       }
       const outcome = topGuards && topGuards.length > 0
-        ? await this.execGuardScope(`flow:${prog.name ?? 'flow.run'}:top`, topGuards, undefined, prog.steps, vars, prog.name ?? 'flow.run')
+        ? await this.execGuardScope(`flow:${prog.name ?? 'flow.run'}:top`, topGuards, undefined, prog.steps, vars, prog.name ?? 'flow.run', true)
         : await this.execSteps(prog.steps, vars, prog.name ?? 'flow.run');
       if (outcome.result) this.mergeHud(outcome.result);
+      if (outcome.halted && !this.activeSignal.aborted) {
+        // A `mode:'halt'` guard is an expected wind-down (spec §6.1-3): the scope's own
+        // receipt is the result, so postconditions of the interrupted programme must not
+        // turn a clean halt into a failure.
+        const haltResult = outcome.result
+          ?? this.raw(prog.name ?? 'flow.run', this.positive ? 'pass' : 'no_op', 'completed');
+        const delta = checkpoint ? this.finalDelta(checkpoint) : undefined;
+        if (delta) haltResult.delta = delta;
+        return this.finish(prog.name ?? 'flow.run', haltResult, report);
+      }
       if (outcome.failed || this.activeSignal.aborted || (outcome.result && !actionSucceeded(outcome.result))) {
         const result = outcome.result;
         if (isInterruption(outcome, this.activeSignal)) {
@@ -532,6 +542,7 @@ export class FlowEvaluator {
     body: Stmt[],
     vars: Map<string, unknown>,
     tool: string,
+    topLevel = false,
   ): Promise<ExecOutcome> {
     let localTrip: GuardTrip | undefined;
     const unsubTrip = this.opts.guards?.onGuardTrip((trip) => {
@@ -555,6 +566,9 @@ export class FlowEvaluator {
           ? out.result.data as Record<string, unknown>
           : {};
         return {
+          // Only the programme-level guard scope ends the programme; a step-level `guard`
+          // halts its own body and lets the enclosing sequence continue (spec §6.1-3).
+          ...(topLevel ? { halted: true } : {}),
           result: this.raw(tool, this.positive ? 'pass' : 'no_op', 'completed', {
             ...prevData,
             haltedBy: { guardId: trip.guardId, detail: trip.detail },
