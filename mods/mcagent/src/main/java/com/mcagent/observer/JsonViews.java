@@ -18,6 +18,9 @@ import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.monster.piglin.Piglin;
+import net.minecraft.world.entity.monster.piglin.PiglinAi;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -154,7 +157,7 @@ public final class JsonViews {
 
     // ---- entities ----
 
-    public static JsonObject entity(Entity e) {
+    public static JsonObject entity(Entity e, ServerPlayer viewer) {
         JsonObject o = new JsonObject();
         o.addProperty("id", e.getId());
         ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
@@ -164,14 +167,13 @@ public final class JsonViews {
         o.add("vel", vec(vel.x, vel.y, vel.z));
         o.addProperty("yaw", e.getYRot());
         o.addProperty("pitch", e.getXRot());
-        o.addProperty("hostile", e instanceof Enemy);
         o.addProperty("projectile", e instanceof Projectile);
         o.addProperty("on_ground", e.onGround());
         if (e instanceof LivingEntity living) {
             o.addProperty("hp", living.getHealth());
             o.addProperty("max_hp", living.getMaxHealth());
         }
-        entityMetadata(e, o);
+        entityMetadata(e, viewer, o);
         if (e instanceof ItemEntity drop) {
             ItemStack stack = drop.getItem();
             JsonObject d = new JsonObject();
@@ -246,7 +248,8 @@ public final class JsonViews {
         return o;
     }
 
-    static void entityMetadata(Entity e, JsonObject out) {
+    static void entityMetadata(Entity e, ServerPlayer viewer, JsonObject out) {
+        out.addProperty("hostile", hostileTo(e, viewer));
         if (e instanceof Creeper creeper) out.addProperty("swell", creeper.getSwelling(1.0F));
         if (e instanceof LivingEntity living) {
             out.addProperty("using_item", living.isUsingItem());
@@ -263,6 +266,18 @@ public final class JsonViews {
             if (prof != null) extra.addProperty("profession", prof.toString());
         }
         if (extra.size() > 0) out.add("extra", extra);
+    }
+
+    private static boolean hostileTo(Entity e, ServerPlayer viewer) {
+        if (!(e instanceof Enemy)) return false;
+        if (viewer == null || e.level() != viewer.level()) return true;
+        if (e instanceof Piglin piglin) {
+            return piglin.getBrain().getMemory(MemoryModuleType.ATTACK_TARGET).orElse(null) == viewer
+                    || piglin.getBrain().getMemory(MemoryModuleType.ANGRY_AT).filter(viewer.getUUID()::equals).isPresent()
+                    || !piglin.isBaby() && !PiglinAi.isWearingGold(viewer);
+        }
+        if (e instanceof NeutralMob neutral) return neutral.getTarget() == viewer || neutral.isAngryAt(viewer);
+        return true;
     }
 
     private static JsonObject collisionAt(ServerPlayer p) {
@@ -288,7 +303,7 @@ public final class JsonViews {
 
     private static int airPct(ServerPlayer p) {
         int max = Math.max(1, p.getMaxAirSupply());
-        return (int) Math.floor(100.0 * p.getAirSupply() / max);
+        return (int) Math.floor(100.0 * Math.max(0, Math.min(max, p.getAirSupply())) / max);
     }
 
     private static String weather(Level level) {

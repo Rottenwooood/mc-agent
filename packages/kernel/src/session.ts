@@ -28,6 +28,7 @@ interface SessionRecord {
   spec: SessionWatchSpec;
   enabled: boolean;
   latched: boolean;
+  lastTriggerTick?: number;
 }
 
 interface Trigger {
@@ -164,6 +165,10 @@ export class SessionRuleEngine {
 
   private validate(id: string, spec: SessionWatchSpec): void {
     if (!spec || spec.kind !== 'session') throw new Error(`rule ${id} is not a session rule`);
+    if (spec.minRetriggerTicks !== undefined &&
+        (!Number.isSafeInteger(spec.minRetriggerTicks) || spec.minRetriggerTicks < 0)) {
+      throw new Error(`session rule ${id} minRetriggerTicks must be a non-negative integer`);
+    }
     const response = spec.response;
     if (!response || (response.kind !== 'notify' && response.kind !== 'preempt' && response.kind !== 'reflex')) {
       throw new Error(`session rule ${id} has an invalid response`);
@@ -186,7 +191,11 @@ export class SessionRuleEngine {
     const triggered: Trigger[] = [];
     for (const record of [...this.records.values()]) {
       if (!record.enabled) continue;
+      const danger = evalTri(record.spec.when, { store: this.rulesStore() });
       if (record.latched) {
+        if (danger === undefined) continue;
+        const elapsed = batch.tick - (record.lastTriggerTick ?? batch.tick);
+        if (danger === true && elapsed >= 0 && elapsed < (record.spec.minRetriggerTicks ?? 0)) continue;
         // previous/current are meaningful only on a fresh, advanced self tick.
         if (batch.selfAdvanced && evalTri(record.spec.rearm, {
           store: this.rulesStore(),
@@ -200,8 +209,9 @@ export class SessionRuleEngine {
           continue;
         }
       }
-      if (evalTri(record.spec.when, { store: this.rulesStore() }) !== true) continue;
+      if (danger !== true) continue;
       record.latched = true;
+      record.lastTriggerTick = batch.tick;
       const response = record.spec.response;
       const params: Record<string, unknown> = {};
       if (response.kind === 'reflex') {

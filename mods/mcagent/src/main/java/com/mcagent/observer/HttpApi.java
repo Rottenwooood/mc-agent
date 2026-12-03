@@ -341,7 +341,7 @@ public final class HttpApi {
                     truncated = true;
                     break;
                 }
-                ents.add(JsonViews.entity(e));
+                ents.add(JsonViews.entity(e, player));
                 n += 1;
             }
             out.add("entities", ents);

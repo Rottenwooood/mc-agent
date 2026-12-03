@@ -869,7 +869,7 @@ export class L1Kernel {
 
   private preflight(tool: string): ActionResult | null {
     if (isLifecycleExempt(tool)) return null;
-    const check = this.deps.guards.safetyCheck();
+    const check = this.bodySafetyCheck();
     if (!check.ready) {
       return this.fail(tool, check.reason ?? 'insufficient_evidence', check.detail ?? 'observation not ready');
     }
@@ -877,6 +877,14 @@ export class L1Kernel {
       return this.fail(tool, check.reason ?? 'guard_tripped', check.detail ?? 'safety baseline failed');
     }
     return null;
+  }
+
+  private bodySafetyCheck(): SafetyCheck {
+    const check = this.deps.guards.safetyCheck();
+    const self = this.deps.store.self?.value;
+    return check.ready && self && self.hp <= 0
+      ? { ready: true, safe: false, reason: 'precondition_failed', detail: 'player is dead; respawn before controlling the body' }
+      : check;
   }
 
   private async bodyAction(
@@ -921,7 +929,7 @@ export class L1Kernel {
           const detail = abortInfo(step.signal.reason)?.detail;
           return { accepted: false, code: 'cancelled' as const, ...(detail ? { detail } : {}) };
         }
-        const check = this.deps.guards.safetyCheck();
+        const check = this.bodySafetyCheck();
         if (!isLifecycleExempt(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, {

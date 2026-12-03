@@ -5,7 +5,8 @@ import type { Expr, SurvivalRuleConfig } from '@mc-agent/schema';
 
 const q = (field: string): Expr => ({ query: { kind: 'self', field: field as never } });
 
-const lowHpWhen = { op: '<=', args: [q('hp'), 4] } as Expr;
+const whileAlive = (danger: Expr): Expr => ({ op: 'and', args: [{ op: '>', args: [q('hp'), 0] }, danger] });
+const criticalRetriggerTicks = 100;
 const lowHpRearm = {
   op: 'or',
   args: [
@@ -19,8 +20,9 @@ export const DEFAULT_SURVIVAL_RULES: readonly SurvivalRuleConfig[] = Object.free
     id: 'sys.low_hp',
     spec: {
       kind: 'session',
-      when: lowHpWhen,
+      when: whileAlive({ op: '<=', args: [q('hp'), 4] }),
       rearm: lowHpRearm,
+      minRetriggerTicks: criticalRetriggerTicks,
       response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'preempt' },
     },
   },
@@ -37,8 +39,9 @@ export const DEFAULT_SURVIVAL_RULES: readonly SurvivalRuleConfig[] = Object.free
     id: 'sys.low_air',
     spec: {
       kind: 'session',
-      when: { op: '<=', args: [q('air_pct'), 20] },
+      when: whileAlive({ op: '<=', args: [q('air_pct'), 20] }),
       rearm: { op: '>', args: [q('air_pct'), 20] },
+      minRetriggerTicks: criticalRetriggerTicks,
       response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'preempt' },
     },
   },

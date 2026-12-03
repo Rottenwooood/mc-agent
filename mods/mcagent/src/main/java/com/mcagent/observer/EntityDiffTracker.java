@@ -34,7 +34,7 @@ public final class EntityDiffTracker {
                 e -> e != player && e.isAlive());
         Map<Integer, Snap> current = new HashMap<>(nearby.size());
         for (Entity e : nearby) {
-            current.put(e.getId(), snapshot(e));
+            current.put(e.getId(), snapshot(e, player));
         }
         Map<Integer, Snap> previous = snapshots.put(player.getUUID(), current);
         if (previous == null) {
@@ -47,9 +47,9 @@ public final class EntityDiffTracker {
             Snap now = current.get(e.getId());
             Snap old = previous.get(e.getId());
             if (old == null) {
-                spawned.add(JsonViews.entity(e));
+                spawned.add(JsonViews.entity(e, player));
             } else if (changed(old, now)) {
-                updated.add(JsonViews.entity(e));
+                updated.add(JsonViews.entity(e, player));
             }
         }
         JsonArray removed = new JsonArray();
@@ -75,12 +75,12 @@ public final class EntityDiffTracker {
         snapshots.remove(player);
     }
 
-    private static Snap snapshot(Entity e) {
+    private static Snap snapshot(Entity e, ServerPlayer viewer) {
         double hp = e instanceof LivingEntity living ? living.getHealth() : -1.0;
         // Two item stacks merging in place keeps position and health; only the count changes.
         int itemCount = e instanceof ItemEntity item ? item.getItem().getCount() : -1;
         JsonObject metadata = new JsonObject();
-        JsonViews.entityMetadata(e, metadata);
+        JsonViews.entityMetadata(e, viewer, metadata);
         return new Snap(e.getId(), entityType(e), e.getX(), e.getY(), e.getZ(), hp, e.onGround(), itemCount, metadata);
     }
 

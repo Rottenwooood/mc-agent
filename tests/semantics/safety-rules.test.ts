@@ -45,6 +45,74 @@ function lowHpRule(): SurvivalRuleConfig {
 }
 
 describe('Phase 4A safety rules', () => {
+  it('rate-limits ongoing danger without delaying a new episode or replaying an old edge', async () => {
+    const world = await worldWithSelf(selfState({ hp: 4 }));
+    const runtime = new KernelRuntime({ store: world.store, body: new FakeBodyPort() });
+    let calls = 0;
+    const config = lowHpRule();
+    config.spec.minRetriggerTicks = 100;
+    runtime.configureReflex(async () => { calls++; return pass(); }, () => true);
+    runtime.sessionRules.install([config]);
+    runtime.start();
+    const sample = async (tick: number, hp: number) => {
+      world.port.frames.push({ kind: 'self_tick', tick, dimension: 'minecraft:overworld', self: selfState({ hp }) });
+      await sleep();
+      await runtime.sessionRules.flush();
+    };
+    try {
+      await runtime.sessionRules.flush();
+      expect(calls).toBe(1);
+      await sample(120, 3);
+      await sample(200, 3);
+      expect(calls).toBe(1);
+      await sample(201, 2);
+      expect(calls).toBe(2);
+      await sample(202, 8);
+      await sample(203, 4);
+      expect(calls).toBe(3);
+    } finally {
+      runtime.stop();
+      world.bus.stop();
+      world.store.stop();
+    }
+  });
+
+  it('rejects controls on death, but not respawn, and discards cross-dimension zero samples', async () => {
+    const world = await worldWithSelf();
+    const body = new FakeBodyPort();
+    const runtime = new KernelRuntime({ store: world.store, body });
+    runtime.configureReflex(async () => pass(), () => true);
+    runtime.sessionRules.install([lowHpRule()]);
+    runtime.start();
+    const dimension = 'minecraft:the_nether';
+    const sample = async (tick: number, hp: number, pos: [number, number, number]) => {
+      world.port.frames.push({ kind: 'self_tick', tick, dimension, self: selfState({ dimension, hp, pos }) });
+      await sleep();
+    };
+    try {
+      await sample(101, 0, [0, 0, 0]);
+      expect(world.store.self).toBeUndefined();
+      expect((await runtime.l1.select(0)).reason).toBe('insufficient_evidence');
+      expect(runtime.reflex.intervention).toBe(0);
+      await sample(102, 20, [1, 60, 1]);
+      expect(world.store.self?.value.dimension).toBe(dimension);
+      runtime.sessionRules.remove('test.low_hp');
+      await sample(103, 0, [0, 0, 0]);
+      expect(await runtime.l1.select(0)).toMatchObject({ effectStatus: 'unobservable', reason: 'precondition_failed', reasonDetail: expect.stringContaining('dead') });
+      expect((await runtime.l1.hold()).reason).toBe('precondition_failed');
+      expect(body.calls).not.toContain('select');
+      expect(body.calls).not.toContain('hold');
+      await runtime.l1.respawn();
+      expect(body.calls).toContain('respawn');
+      await sample(104, 20, [1, 60, 1]);
+      expect((await runtime.l1.select(0)).effectStatus).toBe('pass');
+    } finally {
+      runtime.stop();
+      world.bus.stop();
+      world.store.stop();
+    }
+  });
+
   it('triggers the first fresh dangerous sample once and never repeats while latched', async () => {
     const world = await worldWithSelf(selfState({ hp: 4 }));
     const body = new FakeBodyPort();

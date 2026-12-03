@@ -984,14 +984,15 @@ Java 侧总代码量压减到 ~600 行，仅保留 5 个类：`ClientControllerM
 
 | ID | 触发 `when` | 重武装 `rearm` | 默认响应 |
 | --- | --- | --- | --- |
-| `sys.low_hp` | `self.hp <= 4` | `self.hp > 4` 或新鲜当前 hp 小于前次 hp | 空闲执行生存微反射，忙碌 P1 中断 |
+| `sys.low_hp` | `0 < self.hp <= 4` | `self.hp > 4` 或新鲜当前 hp 小于前次 hp | 空闲执行生存微反射，忙碌 P1 中断 |
 | `sys.lava` | `self.in_lava` | `!self.in_lava` | 同上；可显式关闭或用效果条件替换 |
-| `sys.low_air` | `self.air_pct <= 20` | `self.air_pct > 20` | 同上 |
+| `sys.low_air` | `self.hp > 0` 且 `self.air_pct <= 20` | `self.air_pct > 20` | 同上 |
 | `sys.creeper` | 已观测苦力怕距离 ≤4.5 | 同一查询不再有命中 | 同上 |
 
 * 上表为可读公式，存档使用既有 Expr AST。`when` 使用当前 WorldStore 查询；`rearm` 额外绑定 `previous/current: RuleSample`，只在新鲜且 tick 推进的 `self_tick` 批次处理一次；其他事件可更新 `when`，不重复消费同一对样本。previous 不跨 epoch、维度和失鲜边界；无 previous 时引用它的条件为 Unknown。角色效果、装备等策略均经现有观测求值，不从动作名推断。
 * **响应契约**：`notify` 仅入邮箱；`preempt` 在忙碌时 P1 中断，空闲时仅通知；`reflex` 引用已激活、有明确步数/tick/墙钟预算的 FlowProgram。规则在空闲时请求有界反射，在忙碌时只执行显式 `whenBusy`，同一危险事件不能先中断旧任务、再在空闲时补执行一次反射。默认 flow 引用 lib.std.reflex_survival；计划参数沿已有 Expr 绑定规则捕获，不在内核手写动作。
 * **边沿锁存**：第一次新鲜 `when=true` 即锁存并响应，不要求先看到 false。锁存后持续危险、忙闲切换不再触发；`rearm=true` 才清锁，若该批次仍危险则视为一个新事件。`false` 不隐式清锁，默认预设必须显式包含脱险重武装；Unknown 不触发、不清锁。持续失鲜由独立停机机制处理。
+* **持续危急期**：Session 可配置 `minRetriggerTicks`（非负整数，缺省不限制）；仅在仍危险时限制再次触发，不延迟脱险重武装，也不补发间隔内的旧事件。低血和低氧预设为 100 tick。L1 发包前检查新鲜的存活状态，死亡时保留急停、重生与必要清理。跨维度零值过渡样本不作为权威自我状态或危险边沿。
 * **管理**：复用 `watch.add/remove/list`，不新增 `watch.rearm` 或另一套启停 API。删除再添加为显式重置；重复 ID 的 add 拒绝。配置重载比较完整 spec（含响应/参数），不变者保留锁存，改变者重新注册；显式禁用不会被后台启动逻辑立即补回。
 * **并发与竞态**：每批多个规则独立锁存，合并通知并只发一次身体响应；忙碌时合并 P1 中断。空闲时按预设顺序选择一个反射，其他命中仍记录；在 lease 内原子确认 idle 后才可取得 P0，若被普通动作抢先占用则执行 `whenBusy`，不得以 P0 抢占新动作来补做“空闲”反射。
 * **不变量保留**：关闭生存策略不关闭急停、停机 barrier、观测新鲜度、取消/窗口身份、LOS/碰撞或非透视。新鲜度使用 WorldStore 既有单次截止通知；无事件时也必须中断在途具身作用域（包括反射）及独立 `watch.await`，恢复后再次失鲜仍有效，不能依赖下一帧才停。
@@ -1239,7 +1240,7 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 ### 8.2 预置模范 L3 动作库（声明式 JSON/YAML，同时作为项目内置标准范例）
 
-以下八条是任务范例。会话预设另外提供 lib.std.reflex_survival 这一可替换微反射 Flow：按 §6.1 只尝试已知安全退路、已有盾或零移动返回，明确绑定反射预算；不另写一种动作计划格式。它与其他内置 Flow 一起在安装 Session 规则前进入 ActionLibrary/FlowEvaluator，引用校验失败则不开放具身请求；不会增加 MCP 工具名。
+以下八条是任务范例。会话预设另外提供 lib.std.reflex_survival 这一可替换微反射 Flow：由会话规则停机并通知，有盾时短时举盾，不移动玩家，明确绑定反射预算；不另写一种动作计划格式。它与其他内置 Flow 一起在安装 Session 规则前进入 ActionLibrary/FlowEvaluator，引用校验失败则不开放具身请求；不会增加 MCP 工具名。
 
 以下全部以 `FlowProgram` 声明式资产存放在 `packages/flow/stdlib-flows/` 中，覆盖要求的所有玩家高阶领域。内置模范库固定占 `lib.std.*`，Agent 自建动作只能落 `lib.agent.*`：
 

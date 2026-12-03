@@ -153,6 +153,7 @@ export interface SessionWatchSpec {
   kind: 'session';
   when: Expr;              // true = dangerous trigger
   rearm: Expr;             // explicit rearm; may read previous/current RuleSample
+  minRetriggerTicks?: number; // while still dangerous; recovery is not delayed
   response: SessionResponse;
 }
 

@@ -49,6 +49,12 @@ function sameView(a: SelfView, b: SelfView): boolean {
     && a.yaw === b.yaw && a.pitch === b.pitch && a.eyeHeight === b.eyeHeight;
 }
 
+function isDimensionPlaceholder(previous: SelfState | undefined, next: SelfState): boolean {
+  // Loading can publish a zeroed self sample before the new level's player state.
+  return previous !== undefined && previous.dimension !== next.dimension &&
+    next.hp === 0 && next.pos.every((value) => value === 0);
+}
+
 export interface WorldStoreOptions {
   shellRadius?: number;
   shellHalfHeight?: number;
@@ -284,11 +290,13 @@ export class WorldStore implements ShellSource {
         maxItems: 2048,
       });
       if (token !== this.taskToken) return;
-      if (!isUnknown(snap) && snap.value.self !== undefined) break;
+      if (!isUnknown(snap) && snap.value.self !== undefined &&
+          !isDimensionPlaceholder(this.selfFact?.value, snap.value.self)) break;
       await sleep(200);
       if (token !== this.taskToken) return;
     }
-    if (!snap || isUnknown(snap) || snap.value.self === undefined) {
+    if (!snap || isUnknown(snap) || snap.value.self === undefined ||
+        isDimensionPlaceholder(this.selfFact?.value, snap.value.self)) {
       // A recovery with a gap must not reopen global readiness. Self ticks may still keep
       // the body position current, but facts stay unreadable until a resync succeeds.
       this.recoveryFailed = true;
@@ -409,6 +417,11 @@ export class WorldStore implements ShellSource {
     switch (frame.kind) {
       case 'self_tick': {
         const previous = this.selfFact?.value;
+        if (isDimensionPlaceholder(previous, frame.self)) {
+          this.lastObservationWall = Number.NEGATIVE_INFINITY;
+          this.notifyStale(true);
+          return;
+        }
         if (previous && !sameView(selfView(previous), selfView(frame.self))) {
           this.raycastRevision += 1;
           this.invalidateCrosshair();

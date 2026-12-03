@@ -223,10 +223,16 @@ function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
       } else {
         throw new ExprNormalizationError(path, `unknown session response kind ${String(response.kind)}`);
       }
+      const minRetriggerTicks = value.minRetriggerTicks;
+      if (minRetriggerTicks !== undefined &&
+          (typeof minRetriggerTicks !== 'number' || !Number.isSafeInteger(minRetriggerTicks) || minRetriggerTicks < 0)) {
+        throw new ExprNormalizationError(`${path}.minRetriggerTicks`, 'expected a non-negative integer');
+      }
       return {
         kind: 'session',
         when: normalizeExpr(value.when, `${path}.when`),
         rearm: normalizeExpr(value.rearm, `${path}.rearm`),
+        ...(minRetriggerTicks === undefined ? {} : { minRetriggerTicks }),
         response: normalizedResponse,
       };
     }
