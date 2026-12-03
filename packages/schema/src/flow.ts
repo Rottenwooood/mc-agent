@@ -6,7 +6,7 @@ export type SelfField =
   | 'window_id' | 'held_item' | 'held_durability_left'
   | 'tick' | 'yaw' | 'pitch' | 'facing'
   | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
-  | 'dimension' | 'weather' | 'time_of_day' | 'effects' | 'sneaking' | 'game_mode';
+  | 'dimension' | 'weather' | 'time_of_day' | 'day_time' | 'effects' | 'sneaking' | 'game_mode';
 
 export type ExprOp =
   | '+' | '-' | '*' | '/' | '%'

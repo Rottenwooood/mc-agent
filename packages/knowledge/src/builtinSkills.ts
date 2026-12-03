@@ -53,7 +53,7 @@ export const FLOW_IR_SPEC: SkillInput = {
     '  - `{ "op": "grid2d_expand", "origin": <Expr>, "facing": <Expr>, "pattern": <Expr>, "order?": "numeric"|"row_major" }`',
     '',
     '## 4. Queries (`{ "query": QuerySpec }`)',
-    '- `{ "kind": "self", "field": "pos"|"feet_cell"|"hp"|"food"|"air_ticks"|"air_pct"|"on_ground"|"attack_cooldown"|"window_id"|"held_item"|"held_durability_left"|"tick"|"yaw"|"pitch"|"facing"|"in_lava"|"in_water"|"block_light"|"sky_light"|"light"|"dimension"|"weather"|"time_of_day"|"effects"|"sneaking"|"game_mode" }`',
+    '- `{ "kind": "self", "field": "pos"|"feet_cell"|"hp"|"food"|"air_ticks"|"air_pct"|"on_ground"|"attack_cooldown"|"window_id"|"held_item"|"held_durability_left"|"tick"|"yaw"|"pitch"|"facing"|"in_lava"|"in_water"|"block_light"|"sky_light"|"light"|"dimension"|"weather"|"time_of_day"|"day_time"|"effects"|"sneaking"|"game_mode" }`. `time_of_day` is `"day"`/`"night"`; `day_time` is the numeric server day time.',
     '- `{ "kind": "block", "pos": <Expr> }` | `{ "kind": "match_block", "pos": <Expr>, "expect": <Expr> }` (`expect`: BlockSpec or TagSelector) | `{ "kind": "block_prop", "pos": <Expr>, "prop": "is_solid"|"is_fluid"|"is_air"|"is_hazard"|"is_ore" }`',
     '- `{ "kind": "crosshair", "maxDist?": <Expr> }` | `{ "kind": "inv_count", "item": <Expr> }` | `{ "kind": "inv_slot", "invSlot": <Expr> }` | `{ "kind": "window_slot", "menuSlot": <Expr> }` | `{ "kind": "cursor" }`',
     '- `{ "kind": "find_slot", "scope": "inv"|"window_container"|"window_player", "item?": <Expr>, "empty?": boolean, "exclude?": <Expr> }`',

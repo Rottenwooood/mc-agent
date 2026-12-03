@@ -464,7 +464,7 @@ export type SelfField =
   | 'window_id' | 'held_item' | 'held_durability_left'
   | 'tick' | 'yaw' | 'pitch' | 'facing'
   | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
-  | 'dimension' | 'weather' | 'time_of_day' | 'effects' | 'sneaking' | 'game_mode';
+  | 'dimension' | 'weather' | 'time_of_day' | 'day_time' | 'effects' | 'sneaking' | 'game_mode';
 
 export type QuerySpec =
   | { kind: 'self'; field: SelfField }
@@ -680,7 +680,7 @@ export interface SelfState {
   facing: CardinalDir;    // 由 yaw 四象限映射，与 basis() 一一对应
   dimension: string;
   biome: string;
-  /** 服务器 day time（0..23999 tick）；time_of_day 与 HUD 由它派生。 */
+  /** 服务器 day time（累计 tick，可能超过 23999）；time_of_day 与 HUD 由它派生。 */
   dayTime: number;
   weather: 'clear' | 'rain' | 'thunder';
   hp: number;
@@ -1299,6 +1299,8 @@ steps:
 8. **`lib.std.combat_melee`**：`guard(hp >= 6)` + `loop(until: !entity_alive)` → `body.motion.walk(range: 2.8)` → 等待 `attack_cooldown >= 0.92` → 可选跳劈（`body.motion.steer(jump)`）→ `body.hand.attack`。
 
 **`lib.std.staircase_down`** 是"不透视表面壳 + 禁穿墙 LOS + Guard 实时抢占"的黄金用例。以下行 1×3 楼梯隧道为例（每步向前 1 格、向下 1 格，留 3 格净高防止磕头），它严格满足不透视与禁穿墙：
+
+默认要求 `air_pct >= 70` 且未入水。`stopOnCave`（默认 `true`）在下一阶的前方或侧方观察到竖直相连的两格空气时安全停机；未知不计为空气。`stopOnOre` 仍默认启用，扫描当前脚格周围的 `3×4×3` 可观测区域。
 
 * 玩家初始脚部在空气格 `origin`，面朝水平单位向量 `fwd`。
 * 第 `k` 步的目标脚部格为 `p_k = origin + k * fwd - k * up`。

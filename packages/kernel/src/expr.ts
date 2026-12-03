@@ -572,6 +572,7 @@ function selfField(store: WorldStore, field: SelfField): unknown {
     case 'dimension': return self.dimension;
     case 'weather': return self.weather;
     case 'time_of_day': return dayPhase(self.dayTime);
+    case 'day_time': return self.dayTime;
     case 'effects': return self.effects;
     case 'sneaking': return self.sneaking;
     case 'game_mode': return self.gameMode;

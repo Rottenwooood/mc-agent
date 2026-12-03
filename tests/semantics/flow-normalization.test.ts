@@ -38,6 +38,28 @@ describe('Flow Expr normalization', () => {
     expect(evalNoWorld({ op: 'range', args: [6, 2] })).toEqual([]);
   });
 
+  it('runs a bare coordinate matrix and rejects a non-array literal at its source path', async () => {
+    const positions: unknown[] = [];
+    const actions: FlowActionInvoker = {
+      names: ['body.motion.walk'],
+      has: () => true,
+      invoke: async (tool, args) => {
+        positions.push(args.target);
+        return { tool, effectStatus: 'pass', controlStatus: 'completed', hud: { alerts: [] } as never };
+      },
+    };
+    const flow = new FlowEvaluator({ store: { serverTick: 1 } as never, actions, hud: { alerts: [] } as never });
+    const steps = [{
+      op: 'for_each', source: [[1, 64, 2], [3, 64, 4]], as: 'p',
+      body: [{ op: 'call', action: 'body.motion.walk', args: { target: { kind: 'cell', pos: { var: 'p' } } } }],
+    }];
+    await flow.run({ steps } as unknown as FlowProgram);
+    expect(positions).toEqual([{ kind: 'cell', pos: [1, 64, 2] }, { kind: 'cell', pos: [3, 64, 4] }]);
+    const validator = new StaticValidator(new Set(actions.names));
+    expect(() => validator.validate({ steps: [{ ...steps[0], source: { x: 1 } }] }))
+      .toThrow(/steps\[0\]\.source.*must evaluate to an array/);
+  });
+
   it('validates flow call depth across definitions and rejects cycles', () => {
     const chain: Record<string, FlowProgram> = {};
     for (let i = 0; i < 10; i += 1) {

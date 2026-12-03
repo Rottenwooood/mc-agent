@@ -131,6 +131,7 @@ describe('QuerySpec observation queries', () => {
     expect(prop([40, 64, 0], 'is_solid')).toBeUndefined();
 
     expect(evalExpr({ query: { kind: 'self', field: 'time_of_day' } }, { store: world.store })).toBe('night');
+    expect(evalExpr({ query: { kind: 'self', field: 'day_time' } }, { store: world.store })).toBe(37000);
     expect(evalExpr({ query: { kind: 'self', field: 'held_durability_left' } }, { store: world.store })).toBe(250);
     expect(heldLabel({ item: 'minecraft:iron_pickaxe', count: 1, meta: { maxDamage: 250 } })).toBe('minecraft:iron_pickaxe(250/250)');
 

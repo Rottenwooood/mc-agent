@@ -174,7 +174,11 @@ export class StaticValidator {
         return;
       case 'for_each': {
         if (stmt.maxRetries !== undefined && (stmt.maxRetries < 0 || stmt.maxRetries > 3)) issues.push({ path, message: 'maxRetries must be 0..3' });
-        this.expr(stmt.source, scope, `${path}.source`, issues);
+        const sourcePath = `${path}.source`;
+        if (stmt.source === null || typeof stmt.source !== 'object' || 'object' in stmt.source) {
+          issues.push({ path: sourcePath, message: 'for_each source must evaluate to an array (e.g. {"array": [...]})' });
+        }
+        this.expr(stmt.source, scope, sourcePath, issues);
         const inner = new Set(scope);
         inner.add(stmt.as);
         if (stmt.indexAs) inner.add(stmt.indexAs);

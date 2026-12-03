@@ -1,4 +1,10 @@
-import type { FlowProgram } from '@mc-agent/schema';
+import type { Expr, FlowProgram, GuardSpec } from '@mc-agent/schema';
+
+const noHostile: GuardSpec = {
+  id: 'no_hostile',
+  when: { op: '>', args: [{ query: { kind: 'nearest_hostile_dist' } }, 6] },
+  onUnknown: 'ignore',
+};
 
 // Declarative built-in flows (spec §8.2). They use the same schema as user-authored IR.
 export const BLUEPRINT3D: FlowProgram = {
@@ -14,7 +20,7 @@ export const BLUEPRINT3D: FlowProgram = {
       op: 'guard',
       invariants: [
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } },
-        { id: 'no_hostile', when: { op: '>', args: [{ query: { kind: 'nearest_hostile_dist' } }, 6] } },
+        noHostile,
         { id: 'no_lava', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] } },
       ],
       extraInvariants: { var: 'extraGuards' },
@@ -119,6 +125,24 @@ export const MINE_CLUSTER: FlowProgram = {
   ],
 };
 
+const nextStairFeet: Expr = {
+  op: 'vec_add', args: [
+    { query: { kind: 'self', field: 'feet_cell' } },
+    { op: 'vec_sub', args: [{ var: 'b.fwd' }, { var: 'b.up' }] },
+  ],
+};
+const stairCave: Expr = {
+  op: 'or',
+  args: ([{ var: 'b.fwd' }, { var: 'b.right' }, { op: 'vec_scale', args: [{ var: 'b.right' }, -1] }] as Expr[]).map((direction) => {
+    const entry: Expr = { op: 'vec_add', args: [nextStairFeet, direction] };
+    const head: Expr = { op: 'vec_add', args: [entry, { var: 'b.up' }] };
+    return {
+      op: 'and',
+      args: [entry, head].map((pos) => ({ query: { kind: 'block_prop', pos, prop: 'is_air' } })),
+    };
+  }),
+};
+
 export const STAIRCASE_DOWN: FlowProgram = {
   name: 'lib.std.staircase_down',
   params: {
@@ -127,6 +151,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
     maxSteps: { kind: 'integer', default: 24 },
     floorBlock: { kind: 'string', default: 'minecraft:cobblestone' },
     stopOnOre: { kind: 'boolean', default: true },
+    stopOnCave: { kind: 'boolean', default: true },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   budget: { maxWallMs: 85000 },
@@ -136,8 +161,11 @@ export const STAIRCASE_DOWN: FlowProgram = {
       op: 'guard',
       invariants: [
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 10] } },
-        { id: 'no_hostile', when: { op: '>', args: [{ query: { kind: 'nearest_hostile_dist' } }, 6] } },
+        { id: 'air_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'air_pct' } }, 70] } },
+        { id: 'not_in_water', when: { op: '==', args: [{ query: { kind: 'self', field: 'in_water' } }, false] } },
+        noHostile,
         { id: 'no_lava_near', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
+        { id: 'open_cavity', when: { op: 'not', args: [{ op: 'and', args: [{ var: 'stopOnCave' }, stairCave] }] }, onUnknown: 'ignore', mode: 'halt' },
       ],
       extraInvariants: { var: 'extraGuards' },
       body: [
@@ -179,8 +207,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
             ],
           },
           body: [
-            { op: 'let', name: 'cur', value: { query: { kind: 'self', field: 'feet_cell' } } },
-            { op: 'let', name: 'nextFeet', value: { op: 'vec_add', args: [{ var: 'cur' }, { op: 'vec_sub', args: [{ var: 'b.fwd' }, { var: 'b.up' }] }] } },
+            { op: 'let', name: 'nextFeet', value: nextStairFeet },
             {
               op: 'for_each',
               source: { array: [2, 1, 0] },
@@ -210,7 +237,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
               op: 'branch',
               cond: { query: { kind: 'block_prop', pos: { var: 'floorPos' }, prop: 'is_solid' } },
               then: [],
-              onUnknown: 'skip',
+              onUnknown: [{ op: 'assert', predicate: false, message: 'staircase floor not observed', onFail: 'abort' }],
               else: [
                 { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'floorPos' } } }, block: { object: { id: { var: 'floorBlock' } } }, autoApproach: false }, report: 'compact' },
               ],

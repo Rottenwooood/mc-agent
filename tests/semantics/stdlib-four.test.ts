@@ -255,6 +255,13 @@ describe('S14 four special acceptance paths', () => {
     });
     expect(sparse.controlStatus).toBe('completed');
     expect(placed).toEqual(['0,64,0', '1,64,0']);
+
+    store.blocks.set('0,64,0', { id: 'minecraft:chest', props: { type: 'left', facing: 'north' } });
+    store.blocks.set('1,64,0', { id: 'minecraft:chest', props: { type: 'right', facing: 'north' } });
+    const chest = { id: 'minecraft:chest', props: { facing: 'north' } };
+    const joined = await flow.run('lib.std.blueprint3d', { origin: [0, 64, 0], grid: [[[chest, chest]]] });
+    expect(joined.effectStatus).toBe('no_op');
+    expect(placed).toHaveLength(2);
   });
 
   it('act.work.smelt_load registers an async timer-or-dark watcher without holding the body', async () => {
