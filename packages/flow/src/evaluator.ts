@@ -40,6 +40,12 @@ interface ExecOutcome {
   reason?: string;
 }
 
+export interface FlowExecution {
+  idleTimeoutMs: number;
+  onProgress?: () => void;
+  signal?: AbortSignal;
+}
+
 export interface FlowEvaluatorOptions {
   store: WorldStore;
   actions: FlowActionInvoker;
@@ -98,6 +104,7 @@ export class FlowEvaluator {
   private activeLease?: BodyLease;
   private budgetOverride?: Partial<FlowBudget>;
   private guardsOverride?: unknown[];
+  private noteProgress?: () => void;
   private readonly haltChecks: Array<() => boolean> = [];
   private runQueue: Promise<void> = Promise.resolve();
 
@@ -161,6 +168,7 @@ export class FlowEvaluator {
     initialHud?: AmbientHud,
     priority: LeasePriority = 3,
     guards?: unknown[],
+    execution?: FlowExecution,
   ): Promise<CompoundActionResult> {
     const prev = this.runQueue;
     let release!: () => void;
@@ -170,7 +178,7 @@ export class FlowEvaluator {
       this.budgetOverride = budget;
       this.guardsOverride = guards;
       if (initialHud) this.hud = initialHud;
-      return await this.runNow(program, params, report, priority);
+      return await this.runNow(program, params, report, priority, execution);
     } finally {
       this.budgetOverride = undefined;
       this.guardsOverride = undefined;
@@ -178,14 +186,20 @@ export class FlowEvaluator {
     }
   }
 
-  private async runNow(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail', priority: LeasePriority = 3): Promise<CompoundActionResult> {
+  private async runNow(program: FlowProgram | string, params: Record<string, unknown>, report: ReportMode, priority: LeasePriority, execution?: FlowExecution): Promise<CompoundActionResult> {
     const lease = this.opts.lease ?? this.opts.actions.lease;
+    const name = typeof program === 'string' ? program : program.name ?? 'flow.run';
+    if (execution?.signal?.aborted) {
+      return formatReport({ tool: name, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', hud: this.hud }, report) as CompoundActionResult;
+    }
     if (lease) {
-      const name = typeof program === 'string' ? program : program.name ?? 'flow.run';
       this.activeLease = lease;
+      let stopping: Promise<void> | undefined;
+      let stopFailure: unknown;
       try {
-        return await lease.runScoped(priority, `flow:${name}`, async (signal) => {
+        const result = await lease.runScoped(priority, `flow:${name}`, async (signal) => {
           this.activeSignal = signal;
+          this.trace.length = 0;
           const budget = this.budgetFor(program);
           const maxWallMs = Math.max(1, budget.maxWallMs);
           const startTick = this.opts.store.serverTick;
@@ -198,20 +212,17 @@ export class FlowEvaluator {
             }
           });
           try {
-            if (this.opts.actions.withParentBudget) {
-              return await this.opts.actions.withParentBudget({ maxTicks: Math.max(1, budget.maxTicks) }, () =>
-                this.runInternal(program, params, report),
-              );
-            }
-            if (this.opts.actions.withBudgetScope) {
-              return await this.opts.actions.withBudgetScope({ maxTicks: Math.max(1, budget.maxTicks) }, () =>
-                this.runInternal(program, params, report),
-              );
-            }
-            return await this.runInternal(program, params, report);
+            return await this.withProgress(execution, signal, (reason, detail) => {
+              stopping = lease.preempt(priority, reason, detail).catch((err: unknown) => { stopFailure = err; });
+            }, () => {
+              const tickBudget = { maxTicks: Math.max(1, budget.maxTicks) };
+              const run = () => this.runInternal(program, params, report);
+              if (this.opts.actions.withParentBudget) return this.opts.actions.withParentBudget(tickBudget, run);
+              if (this.opts.actions.withBudgetScope) return this.opts.actions.withBudgetScope(tickBudget, run);
+              return run();
+            });
           } catch (err) {
             if (err instanceof ActionBudgetExceededError) {
-              this.trace.length = 0;
               return this.finish(
                 name,
                 this.raw(name, 'unobservable', 'interrupted', undefined, 'budget_exceeded'),
@@ -225,12 +236,50 @@ export class FlowEvaluator {
             unsubTicks();
           }
         });
+        await stopping;
+        if (stopFailure && !result.reasonDetail?.includes('stop failed:')) {
+          const detail = stopFailure instanceof Error ? stopFailure.message : String(stopFailure);
+          result.reasonDetail = `${result.reasonDetail ? `${result.reasonDetail}; ` : ''}stop failed: ${detail}`;
+        }
+        return result;
       } finally {
         this.activeLease = undefined;
       }
     }
-    this.activeSignal = new AbortController().signal;
-    return this.runInternal(program, params, report);
+    const controller = new AbortController();
+    this.activeSignal = controller.signal;
+    return this.withProgress(execution, controller.signal, (reason, detail) => controller.abort({ reason, detail }),
+      () => this.runInternal(program, params, report));
+  }
+
+  private async withProgress(
+    execution: FlowExecution | undefined,
+    signal: AbortSignal,
+    stop: (reason: FailureReason, detail: string) => void,
+    run: () => Promise<CompoundActionResult>,
+  ): Promise<CompoundActionResult> {
+    if (!execution) return run();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => { if (!signal.aborted) stop('cancelled', 'flow caller disconnected'); };
+    const progress = () => {
+      if (signal.aborted) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!signal.aborted) stop('stalled', `flow made no progress for ${execution.idleTimeoutMs} ms`);
+      }, execution.idleTimeoutMs);
+      execution.onProgress?.();
+    };
+    this.noteProgress = progress;
+    execution.signal?.addEventListener('abort', abort, { once: true });
+    try {
+      if (execution.signal?.aborted) abort();
+      progress();
+      return await (this.opts.actions.withProgress ? this.opts.actions.withProgress(progress, run) : run());
+    } finally {
+      clearTimeout(timer);
+      this.noteProgress = undefined;
+      execution.signal?.removeEventListener('abort', abort);
+    }
   }
 
   private budgetFor(program: FlowProgram | string): Required<FlowBudget> {
@@ -306,6 +355,9 @@ export class FlowEvaluator {
           const interrupted = result
             ? { ...result, controlStatus: 'interrupted' as const, reason } as FlowActionResult
             : this.raw(prog.name ?? 'flow.run', 'unobservable', 'interrupted', undefined, reason);
+          const detail = (this.activeSignal.reason as { detail?: string } | undefined)?.detail;
+          if (detail && !interrupted.reasonDetail) interrupted.reasonDetail = detail;
+          if (checkpoint) interrupted.delta = this.finalDelta(checkpoint);
           return this.finish(prog.name ?? 'flow.run', interrupted, report, reason);
         }
         return this.finish(prog.name ?? 'flow.run', result, report, outcome.reason);
@@ -320,7 +372,7 @@ export class FlowEvaluator {
           reason: tri === undefined ? 'insufficient_evidence' : 'effect_not_observed',
           reasonDetail: `postcondition ${i} ${tri === undefined ? 'unknown' : 'failed'}`,
           hud: this.hud,
-          trace: this.trace,
+          trace: this.trace.slice(),
         }, report) as CompoundActionResult;
       }
       const delta = checkpoint ? this.finalDelta(checkpoint) : undefined;
@@ -350,6 +402,7 @@ export class FlowEvaluator {
       if (this.opts.store.serverTick - this.startTick > this.budget.maxTicks) return { failed: true, reason: 'budget_exceeded' };
       if (Date.now() - this.startWall > this.budget.maxWallMs) return { failed: true, reason: 'budget_exceeded' };
       const out = await this.execStmt(stmt, vars, tool);
+      this.noteProgress?.();
       const unsuccessful = out.failed || (out.result !== undefined && !actionSucceeded(out.result));
       if (out.result) {
         // Merge on receipt, including failed receipts: a catch/finally may replace the
@@ -666,7 +719,7 @@ export class FlowEvaluator {
         tool,
         hud: this.hud,
         failedPhase: this.trace.at(-1)?.phase,
-        trace: this.trace,
+        trace: this.trace.slice(),
       };
       return formatReport(raw, report) as CompoundActionResult;
     }
@@ -677,14 +730,14 @@ export class FlowEvaluator {
     return {
       tool, effectStatus: effect, controlStatus: control, data,
       ...(reason ? { reason } : {}),
-      hud: this.hud, trace: this.trace, failedPhase: effect === 'pass' ? undefined : this.trace.at(-1)?.phase,
+      hud: this.hud, trace: this.trace.slice(), failedPhase: effect === 'pass' ? undefined : this.trace.at(-1)?.phase,
     };
   }
 
   private failResult(tool: string, reason: ActionResult['reason'] & string, detail: string): CompoundActionResult {
     return formatReport({
       tool, effectStatus: 'unobservable', controlStatus: 'blocked', reason, reasonDetail: detail,
-      hud: this.hud, trace: this.trace, failedPhase: this.trace.at(-1)?.phase,
+      hud: this.hud, trace: this.trace.slice(), failedPhase: this.trace.at(-1)?.phase,
     }) as CompoundActionResult;
   }
 

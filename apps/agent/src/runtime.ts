@@ -16,10 +16,10 @@ import type {
   WalkProfile,
   WorldPort,
 } from '@mc-agent/schema';
-import { buildMcpInputSchema, isUnknown, MCP_TOOLS, validateMcpCall } from '@mc-agent/schema';
+import { buildMcpInputSchema, DEFAULT_FLOW_IDLE_TIMEOUT_MS, isUnknown, MCP_TOOLS, validateMcpCall } from '@mc-agent/schema';
 import { EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { DEFAULT_SURVIVAL_RULES, KernelRuntime, LeaseBusyError, LeaseStepAbortedError } from '@mc-agent/kernel';
-import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS, STDLIB_GUARDS } from '@mc-agent/flow';
+import { KernelActionInvoker, FlowEvaluator, StaticValidator, STDLIB_FLOWS, STDLIB_GUARDS, type FlowExecution } from '@mc-agent/flow';
 import { ActionLibrary, FLOW_IR_SPEC, SkillLibrary, WorkingMemory, type SkillInput } from '@mc-agent/knowledge';
 import { ToolRegistry } from '@mc-agent/interfaces-mcp';
 import { ObserverWorldPort } from '@mc-agent/adapters-observer';
@@ -193,7 +193,7 @@ export class ResidentRuntime {
     return false;
   }
 
-  async call(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  async call(name: string, args: Record<string, unknown> = {}, client?: Omit<FlowExecution, 'idleTimeoutMs'>): Promise<unknown> {
     if (this.stopped) {
       this.kernel.l1.noteDelivery();
       return { tool: name, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', reasonDetail: 'resident stopped', hud: this.hud() };
@@ -232,7 +232,7 @@ export class ResidentRuntime {
       const motion = ['act.nav.goto', 'body.motion.walk', 'body.motion.steer', 'body.motion.track'].includes(validated.opName);
       const stream = validated.opName === 'body.motion.stream';
       if (vision && motion) void vision.markFrame().catch(() => {});
-      const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report));
+      const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report, client));
       this.kernel.l1.noteDelivery();
       const receipt: Record<string, unknown> = { ...(result as Record<string, unknown>), ...(exit?.delta ? { streamExitDelta: exit.delta } : {}) };
       const silent = /^(act\.(inv|work)\.|body\.window\.|skill\.|flow\.(?!run$))/.test(validated.opName);
@@ -303,7 +303,7 @@ export class ResidentRuntime {
     }
   }
 
-  private async dispatchOp(opName: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
+  private async dispatchOp(opName: string, args: Record<string, unknown>, report: 'detail' | 'compact', client?: Omit<FlowExecution, 'idleTimeoutMs'>): Promise<unknown> {
     if (opName === 'body.motion.stream') return this.kernel.l1.stream(args as unknown as MotionStreamRequest);
     if (opName === 'obs.inspect_view' || opName === 'obs.pixel_raycast') return this.dispatchVision(opName, args);
     if (opName === 'body.session.state') {
@@ -332,8 +332,9 @@ export class ResidentRuntime {
       const params = (args.params as Record<string, unknown> | undefined) ?? {};
       const guards = Array.isArray(args.guards) ? args.guards : undefined;
       const budget = this.budgetFrom(args);
+      const execution: FlowExecution = { ...client, idleTimeoutMs: Number(args.idleTimeoutMs ?? DEFAULT_FLOW_IDLE_TIMEOUT_MS) };
       if (args.program && typeof args.program === 'object') {
-        return this.flow.run(args.program as FlowProgram, params, report, budget, this.hud(), 3, guards);
+        return this.flow.run(args.program as FlowProgram, params, report, budget, this.hud(), 3, guards, execution);
       }
       const name = String(args.name);
       const active = this.library.active(name);
@@ -345,7 +346,7 @@ export class ResidentRuntime {
           { activeFlows },
         );
       }
-      return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget, guards);
+      return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget, guards, execution);
     }
     if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report);
     if (opName.startsWith('skill.')) return this.dispatchSkill(opName, args);
@@ -587,8 +588,9 @@ export class ResidentRuntime {
     report: 'detail' | 'compact',
     budget?: Partial<FlowBudget>,
     guards?: unknown[],
+    execution?: FlowExecution,
   ) {
-    const result = await this.flow.run(program, params, report, budget, this.hud(), 3, guards);
+    const result = await this.flow.run(program, params, report, budget, this.hud(), 3, guards, execution);
     const outcome = result.effectStatus === 'pass' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
     this.library.record(name, version, { outcome });
     return result;

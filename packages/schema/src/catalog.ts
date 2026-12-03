@@ -1,6 +1,8 @@
 // Single source of truth for the fixed 15-tool MCP surface, operation catalog,
 // exact runtime/static parameter validation, and per-op signatures (spec §9.1, §9.4).
 
+import { MAX_FLOW_IDLE_TIMEOUT_MS } from './flow.js';
+
 export type McpToolName =
   | 'obs__look'
   | 'obs__query'
@@ -691,6 +693,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       params: f(sRec()),
       guards: f(sArr(GUARD_INPUT)),
       budget: f(FLOW_BUDGET),
+      idleTimeoutMs: f(sNum({ integer: true, min: 1, max: MAX_FLOW_IDLE_TIMEOUT_MS })),
     }, {
       refine: (o) => ((o.name !== undefined) !== (o.program !== undefined))
         ? null
@@ -971,6 +974,7 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
       params: { type: 'object', additionalProperties: true },
       guards: { type: 'array', items: { type: 'object', additionalProperties: true } },
       budget: { type: 'object', additionalProperties: true },
+      idleTimeoutMs: { type: 'integer', minimum: 1, maximum: MAX_FLOW_IDLE_TIMEOUT_MS },
       report,
     },
     additionalProperties: false,

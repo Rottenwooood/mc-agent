@@ -1490,6 +1490,7 @@ steps:
 ### 9.2 Flow 生命周期与执行记账
 
 * `flow__run` 的 `name` 与 `program` 互斥：命名执行只使用存档版本；内联执行只执行本次提交的 IR，不写入版本证据。双方均可附带顶层 `guards?: GuardInput[]` 挂载作用域守卫。
+* 顶层 `idleTimeoutMs`（1..600000，默认 120000）限制无有效进展的连续挂钟时间，与 `FlowBudget` 总预算独立。步骤完成、等待推进和归属于当前 L1 动作的进展刷新该时限；其他请求和无关观测不刷新。Resident 经 `BodyLease` 停机，返回 `stalled`、已有进度及 trace；Bridge 只按请求 ID 接收进展帧并保留传输兜底，不自动重放断线的动作请求。
 * 外部命名 flow__run 与 flow.test 经同一 runRecorded 记账；每次外部执行一次计数，准确落在实际版本上。内部 Flow 调用命名子流不另造公开 lib 工具，也不把同一次执行重复计数。inline Flow 不因带有 name 或引用动作库就污染存档证据。
 * `flow.test` 只接受存档的 `name`/`version`，不混入 inline program；测试结果可作为保留证据。
 * `define` 经 `StaticValidator` 校验后默认直接激活（显式 `draft: true` 可先置为草稿经 `flow.test`/`flow.promote` 激活）；只有 active 进入普通可执行集合（含 `GuardRef` 解析）。生命周期只改变 `flow__lib` 的结果与 `inspect` 内容，不改变 15 个工具名称。

@@ -15,6 +15,7 @@ export interface WatchdogOptions {
   target?: Vec3;
   /** End the attached step; the owner is responsible for the physical stop and its ack. */
   expire: (reason: 'stalled' | 'budget_exceeded', detail: string) => void;
+  onProgress?: () => void;
 }
 
 export class ProgressWatchdog {
@@ -38,6 +39,10 @@ export class ProgressWatchdog {
       this.opts.expire(reason, detail);
     };
 
+    const progress = (serverTick: number): void => {
+      lastProgressTick = serverTick;
+      if (!controller.signal.aborted && this.store.isFresh()) this.opts.onProgress?.();
+    };
     const tick = (serverTick: number): void => {
       if (done) return;
       if (serverTick - startTick > this.opts.maxTicks) {
@@ -58,11 +63,11 @@ export class ProgressWatchdog {
           const pos = f.self.pos;
           if (!anchorPos || dist(pos, anchorPos) >= 0.45) {
             anchorPos = pos;
-            lastProgressTick = f.tick;
+            progress(f.tick);
           }
         } else if (this.opts.mode === 'mine' && this.opts.target && this.store.isFresh()) {
           const block = this.store.blockAt(this.opts.target);
-          if (block && 'value' in block && block.value.id === 'minecraft:air') lastProgressTick = f.tick;
+          if (block && 'value' in block && block.value.id === 'minecraft:air' && lastProgressTick === startTick) progress(f.tick);
         } else if (this.opts.mode === 'generic') {
           lastProgressTick = f.tick;
         }
@@ -75,7 +80,7 @@ export class ProgressWatchdog {
         this.store.eventBus.on('block_changed', (f) => {
           if (done || !this.opts.target) return;
           if (f.pos[0] === this.opts.target[0] && f.pos[1] === this.opts.target[1] && f.pos[2] === this.opts.target[2]) {
-            lastProgressTick = f.tick;
+            progress(f.tick);
           }
           tick(f.tick);
         }),
@@ -87,7 +92,8 @@ export class ProgressWatchdog {
         this.store.eventBus.on('block_changed', (f) => {
           if (done) return;
           if (!this.opts.target || (f.pos[0] === this.opts.target[0] && f.pos[1] === this.opts.target[1] && f.pos[2] === this.opts.target[2])) {
-            lastProgressTick = f.tick;
+            if (this.opts.target) progress(f.tick);
+            else lastProgressTick = f.tick;
           }
           tick(f.tick);
         }),
@@ -100,7 +106,7 @@ export class ProgressWatchdog {
           if (done) return;
           if (!lastWindow || JSON.stringify(f.window) !== JSON.stringify(lastWindow)) {
             lastWindow = f.window;
-            lastProgressTick = f.tick;
+            progress(f.tick);
           }
           tick(f.tick);
         }),
@@ -111,7 +117,7 @@ export class ProgressWatchdog {
           const now = this.store.inventory?.value;
           if (lastInventory === undefined || JSON.stringify(now) !== JSON.stringify(lastInventory)) {
             lastInventory = now;
-            lastProgressTick = f.tick;
+            progress(f.tick);
           }
           tick(f.tick);
         }),

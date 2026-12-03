@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { socketPath, type Req, type Res, type ToolSummary } from './protocol.js';
+import { DEFAULT_FLOW_IDLE_TIMEOUT_MS, MAX_FLOW_IDLE_TIMEOUT_MS } from '@mc-agent/schema';
+import { socketPath, type Req, type Res, type ResidentMsg, type ToolSummary } from './protocol.js';
 
 const log = (...a: unknown[]) => console.error('[bridge]', ...a);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -62,9 +63,10 @@ async function connectResident(sockPath: string): Promise<net.Socket> {
 interface Pending {
   resolve: (m: Res) => void;
   reject: (e: Error) => void;
+  progress?: () => void;
 }
 
-class ResidentClient {
+export class ResidentClient {
   private sock: net.Socket | null = null;
   private buf = '';
   private readonly pending = new Map<number, Pending>();
@@ -81,9 +83,9 @@ class ResidentClient {
     this.sock = sock;
     this.buf = '';
     sock.setEncoding('utf8');
-    sock.on('data', (d) => this.onData(String(d)));
-    sock.on('error', () => this.onClose());
-    sock.on('close', () => this.onClose());
+    sock.on('data', (d) => { if (this.sock === sock) this.onData(String(d)); });
+    sock.on('error', () => this.onClose(sock));
+    sock.on('close', () => this.onClose(sock));
     // Re-attached after a drop/retry: ask the client to re-list (the earlier list may have been
     // empty because the resident was not up yet).
     if (this.attachedOnce) this.onToolsChanged?.();
@@ -100,7 +102,8 @@ class ResidentClient {
     await this.attaching;
   }
 
-  private onClose(): void {
+  private onClose(sock: net.Socket): void {
+    if (this.sock !== sock) return;
     this.sock = null;
     const err = new Error('resident disconnected');
     for (const p of this.pending.values()) p.reject(err);
@@ -114,18 +117,20 @@ class ResidentClient {
       const line = this.buf.slice(0, i).trim();
       this.buf = this.buf.slice(i + 1);
       if (!line) continue;
-      let m: Res;
+      let m: ResidentMsg;
       try {
-        m = JSON.parse(line) as Res;
+        m = JSON.parse(line) as ResidentMsg;
       } catch {
         continue;
       }
-      const cb = this.pending.get(m.id);
-      if (cb) {
+      if (!m || typeof m !== 'object') continue;
+      if ('op' in m) {
+        if (m.op === 'progress') this.pending.get(m.id)?.progress?.();
+        else if (m.op === 'tools_changed') this.onToolsChanged?.();
+      } else if (typeof m.ok === 'boolean') {
+        const cb = this.pending.get(m.id);
         this.pending.delete(m.id);
-        cb.resolve(m);
-      } else if ((m as { op?: string }).op === 'tools_changed') {
-        this.onToolsChanged?.();
+        cb?.resolve(m);
       }
     }
   }
@@ -135,13 +140,22 @@ class ResidentClient {
     if (!sock) return Promise.reject(new Error('resident disconnected'));
     const id = this.id++;
     const msg: Req = op === 'list' ? { id, op: 'list' } : { id, op: 'call', name: name ?? '', args: args ?? {} };
-    sock.write(JSON.stringify(msg) + '\n');
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => {
+      const flow = op === 'call' && name === 'flow__run';
+      const idle = args?.idleTimeoutMs;
+      const idleMs = flow && typeof idle === 'number' && Number.isInteger(idle) && idle > 0 && idle <= MAX_FLOW_IDLE_TIMEOUT_MS
+        ? idle : DEFAULT_FLOW_IDLE_TIMEOUT_MS;
+      let t: ReturnType<typeof setTimeout>;
+      const expire = () => {
         this.pending.delete(id);
-        reject(new Error('resident timeout: ' + op));
-      }, 120000);
+        reject(new Error(`resident ${flow ? 'transport idle ' : ''}timeout: ${op}`));
+      };
+      const renew = () => {
+        clearTimeout(t);
+        t = setTimeout(expire, idleMs + (flow ? 10_000 : 0));
+      };
       this.pending.set(id, {
+        ...(flow ? { progress: renew } : {}),
         resolve: (m) => {
           clearTimeout(t);
           resolve(m);
@@ -151,6 +165,14 @@ class ResidentClient {
           reject(e);
         },
       });
+      renew();
+      try {
+        sock.write(JSON.stringify(msg) + '\n');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(t!);
+        reject(err);
+      }
     });
   }
 
@@ -159,8 +181,8 @@ class ResidentClient {
     try {
       return await this.attempt(op, name, args);
     } catch (e) {
-      // One reconnect+retry when the resident connection dropped (e.g. resident restart).
-      if (!this.sock || String((e as Error).message).includes('disconnected')) {
+      // Only list is replayable after losing a response to a sent request.
+      if (op === 'list' && !this.sock) {
         await this.ensure();
         return await this.attempt(op, name, args);
       }

@@ -130,6 +130,11 @@ class SafetyBlocked extends Error {
 export class L1Kernel {
   private lastReturnTicket: ReflexTicket;
   private readonly intentContext = new AsyncLocalStorage<IntentContext>();
+  private readonly progressContext = new AsyncLocalStorage<() => void>();
+
+  withProgress<T>(progress: () => void, fn: () => Promise<T>): Promise<T> {
+    return this.progressContext.run(progress, fn);
+  }
   private readonly budgetContext = new AsyncLocalStorage<{ startTick: number; stallTicks: number; maxTicks: number; explicitMaxTicks?: number }>();
   private readonly parentBudgetContext = new AsyncLocalStorage<{ startTick: number; maxTicks: number }>();
   private readonly cfg: L1Config;
@@ -763,6 +768,14 @@ export class L1Kernel {
     const unsubTrip = this.deps.guards.onGuardTrip((trip) => {
       waitAbort.abort({ reason: 'guard_tripped', detail: trip.detail });
     });
+    const progress = this.progressContext.getStore();
+    let lastTick = this.deps.store.serverTick;
+    const unsubProgress = progress ? this.deps.store.eventBus.on('self_tick', ({ tick }) => {
+      if (!waitAbort.signal.aborted && this.deps.store.isFresh() && tick > lastTick) {
+        lastTick = tick;
+        progress();
+      }
+    }) : undefined;
     try {
       const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids, {
         signal: waitAbort.signal,
@@ -781,6 +794,7 @@ export class L1Kernel {
       if (!result.matched) return this.fail('watch.await', 'budget_exceeded', `${result.ticks} ticks`);
       return this.ok('watch.await', result, true);
     } finally {
+      unsubProgress?.();
       unsubTrip();
       signal?.removeEventListener('abort', onParentAbort);
       pop?.();
@@ -938,6 +952,7 @@ export class L1Kernel {
               mode,
               ...(target ? { target } : {}),
               expire: (reason, detail) => { void step.cancel(reason, detail); },
+              onProgress: this.progressContext.getStore(),
             }).attach(step.controller)
           : null;
         const detachUntil = until ? this.untilMonitor(step.controller, until, () => { untilHit = true; }, () => { void step.cancel('cancelled', 'until satisfied'); }) : null;

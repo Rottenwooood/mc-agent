@@ -51,6 +51,7 @@ export async function startResident(opts: {
   const server = net.createServer((conn) => {
     connections.add(conn);
     conn.setEncoding('utf8');
+    const client = new AbortController();
     let buf = '';
     conn.on('data', (d) => {
       buf += d;
@@ -61,21 +62,34 @@ export async function startResident(opts: {
         if (!line) continue;
         let msg: Req;
         try { msg = JSON.parse(line) as Req; } catch { continue; }
-        void handle(conn, msg);
+        void handle(conn, msg, client.signal);
       }
     });
     conn.on('error', () => {});
-    conn.on('close', () => connections.delete(conn));
+    conn.on('close', () => {
+      client.abort();
+      connections.delete(conn);
+    });
   });
 
-  async function handle(conn: net.Socket, msg: Req): Promise<void> {
+  async function handle(conn: net.Socket, msg: Req, signal: AbortSignal): Promise<void> {
     try {
       if (msg.op === 'list') {
         writeLine(conn, { id: msg.id, ok: true, tools: tools() });
         return;
       }
       if (msg.op === 'call') {
-        const result = await runtime.call(msg.name, msg.args ?? {});
+        let lastProgress = -Infinity;
+        const result = await runtime.call(msg.name, msg.args ?? {}, {
+          signal,
+          onProgress: () => {
+            const now = performance.now();
+            if (!signal.aborted && now - lastProgress >= 250) {
+              lastProgress = now;
+              writeLine(conn, { id: msg.id, op: 'progress' });
+            }
+          },
+        });
         writeLine(conn, { id: msg.id, ok: true, result });
         sync();
         return;
@@ -101,7 +115,9 @@ export async function startResident(opts: {
     runtime,
     sockPath,
     close: async () => {
-      server.close();
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const conn of connections) conn.destroy();
+      await closed;
       await runtime.stop();
     },
   };

@@ -109,6 +109,9 @@ export interface FlowBudget {
   /** Default 180000. */
   maxWallMs?: number;
 }
+
+export const DEFAULT_FLOW_IDLE_TIMEOUT_MS = 120_000;
+export const MAX_FLOW_IDLE_TIMEOUT_MS = 600_000;
 // Hard limits: 10000 steps / 24000 ticks / 600000 ms (ResidentConfig.flowHardLimit).
 
 /** Closed parameter schema: static validation, runtime arg check, MCP inputSchema. */

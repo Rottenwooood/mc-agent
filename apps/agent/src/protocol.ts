@@ -52,7 +52,7 @@ export interface ToolsChangedMsg {
   op: 'tools_changed';
 }
 
-export type ResidentMsg = Res | ToolsChangedMsg;
+export type ResidentMsg = Res | ToolsChangedMsg | { op: 'progress'; id: number };
 
 export function ensureDirFor(file: string): void {
   // Kept tiny; caller imports fs directly for unlink/listen.

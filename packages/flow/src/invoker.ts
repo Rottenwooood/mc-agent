@@ -13,6 +13,7 @@ export interface FlowActionInvoker {
   invoke(name: string, args: Record<string, unknown>, opts?: { report?: 'detail' | 'compact'; signal?: AbortSignal }): Promise<FlowActionResult>;
   withParentBudget?<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T>;
   withBudgetScope?<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T>;
+  withProgress?<T>(progress: () => void, fn: () => Promise<T>): Promise<T>;
 }
 
 /** The only bridge from Flow to L1/L2; it never reaches BodyPort or WorldPort. */
@@ -29,6 +30,10 @@ export class KernelActionInvoker implements FlowActionInvoker {
 
   withParentBudget<T>(budget: { maxTicks: number }, fn: () => Promise<T>): Promise<T> {
     return this.kernel.withParentBudget(budget, fn);
+  }
+
+  withProgress<T>(progress: () => void, fn: () => Promise<T>): Promise<T> {
+    return this.kernel.withProgress(progress, fn);
   }
 
   withBudgetScope<T>(budget: ActionBudget | undefined, fn: () => Promise<T>): Promise<T> {
