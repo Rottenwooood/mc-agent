@@ -9,6 +9,69 @@ import { ResidentRuntime } from '../../apps/agent/src/runtime.js';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
 import { kernelWorld } from '../helpers/fakeWorld.js';
 import { selfState } from '../helpers/fakePort.js';
+import { FlowEvaluator } from '@mc-agent/flow';
+import { BodyLease } from '@mc-agent/kernel';
+import type { AmbientHud } from '@mc-agent/schema';
+
+const hud: AmbientHud = {
+  tick: 100, timeOfDay: 'day', weather: 'clear',
+  self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
+  threats: [], dropsNear: [], alerts: [],
+};
+
+describe('Flow total budget', () => {
+  it.each(['unlimited', 'wall', 'ticks'] as const)('uses idle progress and only the requested total limits: %s', async (limit) => {
+    const world = kernelWorld({ freshnessMs: 999_999 });
+    await world.store.bootstrap();
+    world.bus.start();
+    const lease = new BodyLease(new FakeBodyPort());
+    const parent = vi.fn();
+    let progress: (() => void) | undefined;
+    let tick = 100;
+    const flow = new FlowEvaluator({
+      store: world.store, hud, lease,
+      actions: {
+        names: ['test.progress'], has: (name) => name === 'test.progress',
+        withParentBudget: async (budget, run) => { parent(budget); return run(); },
+        withProgress: async (note, run) => { progress = note; return run(); },
+        invoke: (_name, _args, opts) => new Promise((resolve) => {
+          const end = () => {
+            clearInterval(timer);
+            opts?.signal?.removeEventListener('abort', end);
+            resolve({ tool: 'test.progress', effectStatus: 'pass', controlStatus: 'completed', hud });
+          };
+          const timer = setInterval(() => {
+            tick += 2000;
+            world.port.frames.push({ kind: 'self_tick', tick, dimension: 'minecraft:overworld', self: selfState() });
+            progress?.();
+            if (tick >= 8100) end();
+          }, 60_000);
+          opts?.signal?.addEventListener('abort', end, { once: true });
+        }),
+      },
+    });
+    try {
+      vi.useFakeTimers();
+      const budget = limit === 'wall' ? { maxWallMs: 150_000 } : limit === 'ticks' ? { maxTicks: 3000 } : undefined;
+      const result = flow.run({ steps: [{ op: 'call', action: 'test.progress' }], ...(budget ? { budget } : {}) });
+      await vi.advanceTimersByTimeAsync(240_000);
+      if (limit === 'unlimited') {
+        expect(tick).toBe(8100);
+        expect(await result).toMatchObject({ controlStatus: 'completed', trace: [{ action: 'test.progress' }] });
+      } else {
+        expect(await result).toMatchObject({ controlStatus: 'interrupted', reason: 'budget_exceeded', reasonDetail: `flow ${limit === 'wall' ? 'wall' : 'tick'} budget` });
+        expect(tick).toBe(4100);
+      }
+      if (limit === 'ticks') expect(parent).toHaveBeenCalledExactlyOnceWith({ maxTicks: 3000 });
+      else expect(parent).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      world.port.frames.end();
+      world.bus.stop();
+      world.store.stop();
+    }
+  });
+});
 
 describe('Flow progress transport', () => {
   it('refreshes only the pending flow ID and does not replay calls after losing the socket', async () => {

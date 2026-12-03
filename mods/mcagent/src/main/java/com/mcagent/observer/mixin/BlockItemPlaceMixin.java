@@ -1,17 +1,21 @@
 package com.mcagent.observer.mixin;
 
 import com.mcagent.observer.ObserverMod;
+import com.mcagent.observer.PlacementReadScope;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.ArrayDeque;
@@ -25,6 +29,11 @@ import java.util.ArrayDeque;
  */
 @Mixin(BlockItem.class)
 public abstract class BlockItemPlaceMixin {
+    @Redirect(method = "canPlace", at = @At(value = "INVOKE", target =
+            "Lnet/minecraft/world/level/Level;isUnobstructed(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Z"))
+    private boolean mcagent$checkPlacementCollision(Level level, BlockState state, BlockPos pos, CollisionContext context) {
+        return PlacementReadScope.unobstructed(level, state, pos, context);
+    }
 
     @Unique
     private static final ThreadLocal<ArrayDeque<BlockState>> mcagent$before =

@@ -12,6 +12,8 @@ import type {
   InvItemStack,
   ItemStackData,
   MaybeFact,
+  PlacementEvaluation,
+  PlacementRequest,
   RaycastResult,
   RecipesResponse,
   RecipeQuery,
@@ -687,6 +689,25 @@ export class WorldStore implements ShellSource {
 
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>> {
     return this.port.recipes(item, opts);
+  }
+
+  async placeCapability(req: Omit<PlacementRequest, 'dimension' | 'current'>): Promise<MaybeFact<PlacementEvaluation>> {
+    const self = this.selfFact?.value;
+    if (!self || !this.isFresh()) return unknown('placement observation is stale');
+    const current = this.blockAt(req.pos);
+    if (isUnknown(current)) return current;
+    const epoch = this.epoch;
+    const res = await this.port.placeEval({ ...req, dimension: self.dimension, current: current.value });
+    if (isUnknown(res)) return res;
+    const now = this.selfFact?.value;
+    const target = this.blockAt(req.pos);
+    if (this.stopped || !this.isFresh() || epoch !== this.epoch || !now
+      || res.value.dimension !== self.dimension || now.dimension !== self.dimension
+      || Math.hypot(...now.pos.map((v, i) => v - self.pos[i]!)) > 0.15
+      || isUnknown(target) || stableSpecKey(current.value) !== stableSpecKey(target.value)) {
+      return unknown('placement observation changed during place_eval');
+    }
+    return res;
   }
 
   /** Cache-only synchronous lookup for Expr, HUD, and object projection (zero HTTP). */

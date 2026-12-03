@@ -92,25 +92,38 @@ async function run(afterMine: (world: ReturnType<typeof kernelWorld>) => void) {
 }
 
 describe('S15 batch3 staircase floor resample', () => {
-  it('only treats an observed connected air pair as a cave and permits opting out', async () => {
+  it.each([
+    [[2, 63, 0], [2, 64, 0]],
+    [[1, 64, 0], [1, 65, 0]],
+    [[0, 64, -1], [0, 65, -1]],
+    [[0, 65, 1], [0, 66, 1]],
+  ] as const)('halts only on a known air pair at %j and %j', async (lower, upper) => {
     const world = kernelWorld();
-    const stance = world.cells.find((cell) => cell.pos.join(',') === '2,63,0');
-    if (stance) world.cells.splice(world.cells.indexOf(stance), 1);
-    world.cells.push({ pos: [2, 63, 0], spec: { id: 'minecraft:air' }, exposed: true, solid: false });
+    const air = (pos: Vec3) => {
+      const existing = world.cells.findIndex((cell) => cell.pos.join(',') === pos.join(','));
+      if (existing >= 0) world.cells.splice(existing, 1);
+      world.cells.push({ pos, spec: { id: 'minecraft:air' }, exposed: true, solid: false });
+    };
+    air(lower);
+    const upperIdx = world.cells.findIndex((cell) => cell.pos.join(',') === upper.join(','));
+    if (upperIdx >= 0) world.cells.splice(upperIdx, 1);
+    air([-1, 64, 0]);
+    air([-1, 65, 0]);
     await world.store.bootstrap();
-    const step = STDLIB_FLOWS['lib.std.staircase_down'].steps[1];
+    const step = STDLIB_FLOWS['lib.std.staircase_down'].steps.find((stmt) => stmt.op === 'guard');
     if (step?.op !== 'guard') throw new Error('expected staircase guard scope');
     const cave = step.invariants.find((guard) => 'id' in guard && guard.id === 'open_cavity');
     if (!cave || !('when' in cave)) throw new Error('missing cavity guard');
-    const vars = new Map<string, unknown>([['stopOnCave', true], ['b', { fwd: [1, 0, 0], right: [0, 0, 1], up: [0, 1, 0] }]]);
+    const vars = new Map<string, unknown>([['stopOnCave', true], ['cutFrom', []], ['b', { fwd: [1, 0, 0], right: [0, 0, 1], up: [0, 1, 0] }]]);
     try {
       expect(evalTri(cave.when, { store: world.store, vars })).not.toBe(false);
-      const pos = [2, 64, 0] as const;
-      const existing = world.cells.find((cell) => cell.pos.join(',') === pos.join(','));
-      if (existing) world.cells.splice(world.cells.indexOf(existing), 1);
-      world.cells.push({ pos, spec: { id: 'minecraft:air' }, exposed: true, solid: false });
+      air(upper);
       await world.store.activeShell?.refresh([0, 64, 0]);
       expect(evalTri(cave.when, { store: world.store, vars })).toBe(false);
+      if (lower[0] === 1) {
+        vars.set('cutFrom', [0, 64, 0]);
+        expect(evalTri(cave.when, { store: world.store, vars })).not.toBe(false);
+      }
       vars.set('stopOnCave', false);
       expect(evalTri(cave.when, { store: world.store, vars })).toBe(true);
     } finally {

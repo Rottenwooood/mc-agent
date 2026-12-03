@@ -6,6 +6,8 @@ import type {
   InvItemStack,
   ItemStackData,
   MaybeFact,
+  PlacementEvaluation,
+  PlacementRequest,
   RecipesResponse,
   Target,
   Vec3,
@@ -20,7 +22,7 @@ import { deltaHasChange } from '@mc-agent/schema';
 import { BodyLease, KernelRuntime } from '@mc-agent/kernel';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
 import { kernelWorld } from '../helpers/fakeWorld.js';
-import { selfState } from '../helpers/fakePort.js';
+import { defaultPlacement, fact, selfState } from '../helpers/fakePort.js';
 
 const hud: AmbientHud = {
   tick: 100,
@@ -106,6 +108,9 @@ class FakeStore {
       observedTick: this.serverTick,
       coverage: { loaded: true, truncated: false },
     };
+  }
+  async placeCapability(req: Omit<PlacementRequest, 'dimension' | 'current'>): Promise<MaybeFact<PlacementEvaluation>> {
+    return defaultPlacement({ ...req, dimension: this.self.value.dimension, current: { id: 'minecraft:air' } });
   }
   isFresh(): boolean { return true; }
   blockAt(pos: Vec3): MaybeFact<BlockSpec> {
@@ -1524,6 +1529,10 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:oak_stairs', count: 1 }]);
     const kernel = new WalkRecordKernel(store);
     store.blocks.set('0,63,0', { id: 'minecraft:stone' });
+    store.placeCapability = async ({ allowMove, expected, sneak }) => fact({
+      dimension: store.self.value.dimension, item: expected.id,
+      plans: allowMove ? [{ refPos: [0, 63, 0], face: 'up', hitUv: [0.5, 0.5], sneak, lookDir: 'north', standAt: [0, 64, 1] }] : [],
+    });
     kernel.useBlock = async () => { throw new Error('must not click from inside the placement cell'); };
     const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
     const args = { target: { kind: 'cell', pos: [0, 64, 0] }, block: { id: 'minecraft:oak_stairs', props: { facing: 'north' } } };
@@ -1532,6 +1541,60 @@ describe('S15 L2 interaction and furnace regressions', () => {
     expect((await stdlib.invoke('act.block.place', args)).reason).toBe('no_path');
     expect(kernel.walked[0]).toEqual([0, 64, 1]);
     expect(kernel.walked.every((pos) => pos[2] > 0)).toBe(true);
+  });
+
+  it.each([
+    ['minecraft:oak_stairs', [0, 64, 2], 'north'],
+    ['minecraft:furnace', [0, 64, -2], 'south'],
+    ['minecraft:chest', [0, 64, -2], 'south'],
+  ] as const)('uses the evaluated click and ground-level stance for elevated %s', async (id, standAt, lookDir) => {
+    const expected = { id, props: { facing: 'north' } };
+    const target: Vec3 = [0, 65, 0];
+    const store = new FakeStore([{ invSlot: 0, item: id, count: 1 }]);
+    const kernel = new WalkRecordKernel(store);
+    const requests: Array<{ allowMove: boolean; expected: BlockSpec }> = [];
+    store.placeCapability = async (req) => {
+      requests.push(req);
+      return fact({
+        dimension: store.self.value.dimension, item: id,
+        plans: [{
+          refPos: [0, 64, 0], face: 'up', hitUv: [0.2, 0.8], sneak: true, lookDir,
+          ...(req.allowMove ? { standAt } : {}),
+        }],
+      });
+    };
+    kernel.walk = async (target) => {
+      expect(target).toEqual({ kind: 'cell', pos: standAt });
+      store.self.value.pos = [standAt[0] + 0.5, standAt[1], standAt[2] + 0.5];
+      return actionOk('body.motion.walk');
+    };
+    kernel.useBlock = (async (ref, face, opts) => {
+      expect({ ref, face, opts }).toEqual({ ref: [0, 64, 0], face: 'up', opts: { hitUv: [0.2, 0.8], sneak: true } });
+      store.blocks.set(target.join(','), expected);
+      return actionOk('body.hand.use_block');
+    }) as typeof kernel.useBlock;
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    expect(await stdlib.invoke('act.block.place', { target: { kind: 'cell', pos: target }, block: expected })).toMatchObject({ effectStatus: 'pass' });
+    expect(requests.map((r) => r.allowMove)).toEqual([true, false, false]);
+    expect(requests.every((r) => r.expected === expected || r.expected.props?.facing === 'north')).toBe(true);
+  });
+
+  it('rejects an impossible placement before mining a replaceExisting target', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:furnace', count: 1 }]);
+    const kernel = new WalkRecordKernel(store);
+    store.blocks.set('1,64,0', { id: 'minecraft:stone' });
+    store.placeCapability = async (req) => {
+      expect(req.clearTarget).toBe(true);
+      return fact({ dimension: store.self.value.dimension, item: req.expected.id, plans: [], issue: 'no_placement' });
+    };
+    kernel.mine = async () => { throw new Error('invalid plan must not mine'); };
+    kernel.useBlock = async () => { throw new Error('invalid plan must not click'); };
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    expect(await stdlib.invoke('act.block.place', {
+      target: { kind: 'cell', pos: [1, 64, 0] }, block: { id: 'minecraft:furnace', props: { facing: 'up' } }, replaceExisting: true,
+    })).toMatchObject({ reason: 'precondition_failed' });
+    expect(kernel.walked).toHaveLength(0);
+    expect(store.blocks.get('1,64,0')?.id).toBe('minecraft:stone');
   });
 
   it('stops tracking a disappearing drop but credits it only with an inventory gain', async () => {

@@ -107,7 +107,7 @@ export const place = [
       const support = pos(dx, 0, 2 + dz);
       await a.commands(set(support, 'minecraft:stone'));
       for (const half of ['bottom', 'top']) {
-        await a.commands(`tp ${a.username} ${0.5 - 2 * dx} 180 ${2.5 - 2 * dz} ${yaw} 0`);
+        await a.commands(`tp ${a.username} ${0.5 - dx} 180 ${2.5 - dz} ${yaw} 0`);
         resultIs(await placeBlock(a, { id, props: { facing, half } }), 'pass');
         await a.verifyBlock(target, `${id}[facing=${facing},half=${half}]`);
         assert.deepEqual(a.store.self.value.feetCell, pos(0 - dx, 0, 2 - dz));
@@ -116,6 +116,46 @@ export const place = [
       await a.commands(set(support, 'minecraft:air'));
     }
     assert.equal(a.count(id), 0);
+  } },
+  { id: 'PLACE-AUTH', title: 'Evaluate elevated placement and opposite vanilla facings before use', async run(a) {
+    const elevated = pos(0, 1, 2);
+    try {
+      await a.commands(set(target, 'minecraft:stone'));
+      for (const [id, startZ, wantedZ] of [
+        ['minecraft:oak_stairs', 0.5, 2],
+        ['minecraft:furnace', 4.5, -1],
+        ['minecraft:chest', 4.5, -1],
+      ]) {
+        await a.commands(`tp ${a.username} 0.5 180 ${startZ}`, a.equip('hotbar.0', id));
+        const expected = { id, props: { facing: 'north' } };
+        const evaluation = await a.world.placeEval({
+          dimension: 'minecraft:overworld', pos: elevated, expected,
+          current: { id: 'minecraft:air' }, clearTarget: false, allowMove: true, sneak: true,
+        });
+        assert(evaluation.value?.plans.length, JSON.stringify(evaluation));
+        assert(evaluation.value.plans.some((p) => p.standAt?.[1] === 180));
+        assert.equal(a.block(elevated)?.id, 'minecraft:air');
+        assert.equal(a.count(id), 1);
+
+        resultIs(await a.call('act__block', 'place', { target: at(elevated), block: expected }), 'pass');
+        await a.verifyBlock(elevated, `${id}[facing=north]`);
+        const feet = a.store.self.value.feetCell;
+        assert.equal(feet[1], 180);
+        assert(wantedZ > 0 ? feet[2] >= wantedZ : feet[2] < 2);
+        assert.equal(a.count(id), 0);
+        await a.commands(set(elevated, 'minecraft:air'));
+      }
+
+      const furnace = 'minecraft:furnace';
+      await a.commands(a.equip('hotbar.0', furnace));
+      resultIs(await a.call('act__block', 'place', {
+        target: at(elevated), block: { id: furnace, props: { facing: 'up' } },
+      }), 'unobservable', 'precondition_failed');
+      assert.equal(a.count(furnace), 1);
+      await a.verifyBlock(elevated, 'minecraft:air');
+    } finally {
+      await a.commands(set(elevated, 'minecraft:air'), set(target, 'minecraft:air'));
+    }
   } },
   { id: 'PLACE-06', title: 'Matching halves merge into one double slab and spend only two items', async run(a) {
     const slab = 'minecraft:stone_slab';
@@ -307,12 +347,18 @@ export const place = [
     const solid = (x, y, z) => y === 2 || (z === 2 && x !== 1) || (z === 0 && x !== 1);
     const grid = Array.from({ length: 3 }, (_, y) => Array.from({ length: 3 }, (_, z) =>
       Array.from({ length: 3 }, (_, x) => solid(x, y, z) ? { id: stone } : null)));
-    await a.commands(a.equip('hotbar.0', stone, 17));
-    await a.watchBlocks(async (events) => {
-      resultIs(await a.call('flow__run', null, { name: 'lib.std.blueprint3d', params: { origin, grid } }), 'pass');
-      const placements = events.filter(({ actor, after }) => actor === a.username && after.id === stone);
-      assert.deepEqual(placements.map(({ pos: p }) => p[1]), [180, 180, 180, 180, 181, 181, 181, 181, ...Array(9).fill(182)]);
-    });
+    const access = [pos(-2, 0, 1), pos(-2, 0, 2), pos(-2, 0, 3), pos(-2, 0, 4)];
+    try {
+      // A walkable working ledge makes the first roof support's top face visible.
+      await a.commands(...access.map((p) => set(p, 'minecraft:andesite')), a.equip('hotbar.0', stone, 17));
+      await a.watchBlocks(async (events) => {
+        resultIs(await a.call('flow__run', null, { name: 'lib.std.blueprint3d', params: { origin, grid } }), 'pass');
+        const placements = events.filter(({ actor, after }) => actor === a.username && after.id === stone);
+        assert.deepEqual(placements.map(({ pos: p }) => p[1]), [180, 180, 180, 180, 181, 181, 181, 181, ...Array(9).fill(182)]);
+      });
+    } finally {
+      await a.commands(...access.map((p) => set(p, 'minecraft:air')));
+    }
     for (const [y, layer] of grid.entries()) for (const [z, row] of layer.entries()) for (const [x, block] of row.entries()) {
       await a.verifyBlock(pos(x - 1, y, z + 2), block?.id ?? 'minecraft:air');
     }

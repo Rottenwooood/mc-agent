@@ -151,6 +151,7 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
       async raycast() { return fact({ block: null, entity: null, clearToTarget: false }); },
       async recipes() { return fact({ item: 'minecraft:stick', recipes: [] }); },
       async toolEval() { return fact({ destroySpeed: 1, correctForDrops: true }); },
+      async placeEval() { return { unknown: true, reason: 'placement not configured' }; },
     };
     const body = new FakeBodyPort();
     body.holdOpen = true;
@@ -234,6 +235,7 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
       async raycast() { return fact({ block: null, entity: null, clearToTarget: false }); },
       async recipes() { return fact({ item: 'minecraft:stick', recipes: [] }); },
       async toolEval() { return fact({ destroySpeed: 1, correctForDrops: true }); },
+      async placeEval() { return { unknown: true, reason: 'placement not configured' }; },
     };
     const body = new FakeBodyPort();
     body.holdOpen = true;

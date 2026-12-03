@@ -4,6 +4,8 @@
   "compatibilityLevel": "JAVA_17",
   "mixins": [
     "BlockItemPlaceMixin",
+    "BlockItemPlacementAccessor",
+    "PlacementLevelReadMixin",
     "LevelChunkSetBlockMixin",
     "AbstractFurnaceMenuAccessor",
     "ServerPlayerGameModeUseMixin",

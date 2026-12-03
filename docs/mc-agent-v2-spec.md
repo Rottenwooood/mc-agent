@@ -17,7 +17,7 @@
 7. **零模块级全局可变状态**：所有游标、句柄缓存、Watcher、Guard 栈、规则锁存与已见观测版本全部挂在 `ResidentRuntime` 实例上，天然支持多实例与测试隔离。
 8. **共享规则底座，三种语义**：Session 规则、Scoped guard 与普通 watch 共用同一份事件订阅、Expr 求值与注册生命周期底座，但语义独立：Session 规则 `true` = 危险触发，Scoped guard `true` = 安全，普通 watch `true` = 通知/抢占条件。不得把三者压成同一个布尔极性。
 9. **安全策略不按动作名分类**：不允许用动作名白名单、`defense`/`offense` 名单或“不可放宽的动作集合”替代规则求值。默认生存规则可由配置按稳定 ID 关闭；关闭一条策略只删除该策略，不影响用户急停、停机 barrier、观测新鲜度、取消回执、窗口身份、LOS/碰撞校验与观测非作弊。
-10. **权威能力单一来源**：方块掉落资格与基础挖掘速度只从服务端主线程对已观测目标/玩家实际槽位的 `/tool_eval` 读取；背包事实仍统一由 `WorldStore.inventory` 维护。规划、装备、挖掘和投影共用能力结果，缺失返回 Unknown，不得按材质名、工具 ID 表或测试回退猜测。
+10. **权威能力单一来源**：方块掉落资格与基础挖掘速度只从服务端主线程对已观测目标/玩家实际槽位的 `/tool_eval` 读取；放置形态、点击面和站位由 `/place_eval` 在服务端按原版放置上下文求值。背包事实仍统一由 `WorldStore.inventory` 维护。缺失或失鲜返回 Unknown，不得按材质名、方块朝向表或测试回退猜测。
 11. **固定 MCP 面**：对外只暴露 15 个固定工具名；内部点号名与七根职责仍保留，但不逐个暴露 `lib.*`，也不在版本生命周期变化时增删工具或发工具变更通知。桥只做路由翻译，不复制业务校验或动作实现。
 
 ### 1.2 分层与依赖方向（强制单向）
@@ -128,6 +128,7 @@ mc-agent/
 | `/raycast` | `POST` | **新增权威视线检测**：入参 `{ player, target_pos?, face?, max_distance? }`，在服务端线程调用 `level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))`（1.20.1 没有 `clip(Block, Fluid)` 重载）；方块命中后把射线终点截到 `BlockHitResult`，再调 `ProjectileUtil.getEntityHitResult(player, from, clippedTo, aabb, filter, distSqr)` 取视线内最近实体（`level.clip` 本身只返回方块）；返回 `RaycastResult` 的 snake_case 形式 `{ block?, entity?, clear_to_target? }`（见 §3.6），不再另立命中字段 |
 | `/recipes` | `POST` | **新增权威配方查询**：入参 `{ item, include_smelting?: boolean, by_ingredient?: boolean }`，读取 `server.getRecipeManager()` 返回所有 2×2 / 3×3 合成配方（含精确槽位布局与 tag 展开）、熔炉/高炉/烟熏炉烧炼配方及标准燃料燃烧 tick 表；每条烧炼配方的 `cookingTicks` 由服务端给出 |
 | `/tool_eval` | `POST` | 入参 `{player, dimension, targets:[{pos, expected}]}`（线协议 snake_case）；一次主线程任务核验暴露与状态并评估实际槽位/空手，返回 `ToolCapabilityFact`；epoch、目标或库存无法确认时为 Unknown。无 `block_id` 旁路 |
+| `/place_eval` | `POST` | 入参 `{player, dimension, pos, current, expected, clear_target, allow_move, sneak}`；主线程复核目标状态，在已加载表面壳上用原版 `BlockItem` 只读验证候选，返回物品与 `plans: [{ref_pos, face, hit_uv, look_dir, sneak, stand_at?}]`。`clear_target` 只在求值中假设已观测目标为空气，不改世界；`stand_at` 缺省表示当前位置。没有可行方案时返回空数组与原因，不暴露被遮挡的方块。 |
 
 ---
 
@@ -532,8 +533,8 @@ export interface FlowProgram {
 
 export interface FlowBudget {
   maxSteps?: number;            // 默认 1000：每条 stmt 进入扣 1
-  maxTicks?: number;            // 默认 6000
-  maxWallMs?: number;           // 默认 180000
+  maxTicks?: number;            // 未指定则不限制总 tick
+  maxWallMs?: number;           // 未指定则不限制总墙钟时间
 }
 // 硬上限 10000 步 / 24000 tick / 600000 ms（ResidentConfig.flowHardLimit）；调用方可在硬上限内调大。
 
@@ -1161,10 +1162,10 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 
 5. **`act.block.place`** `{ target: Target, block: BlockSpec, autoApproach = true, replaceExisting = false, sneak = true, selfOverlap: 'retreat' | 'abort' = 'retreat', report = 'detail' }`
 * 先把 `target` 解析成具体 `Vec3`（`{ kind: 'cell' }` 与 `act.block.mine` 通用）；若当前已匹配 `BlockSpec` 直接报 `no_op`。
-* 若目标非空气且 `replaceExisting = true` 先调 `act.block.mine`；否则报 `blocked_by_obstacle`。
-* 自动检测玩家自身碰撞箱是否占据目标格：`selfOverlap='retreat'` 时先尝试退开 1 格并复核；退不开则 abort。`selfOverlap='abort'` 直接 `precondition_failed`。不允许跳过碰撞检查。
-* 计算合法参考邻块、放置面 `face`、`hitUv`（半砖看 `block.props.type`，楼梯/活板门看 `block.props.half`；`bottom` 取 `0.2`、`top` 取 `0.8`；根据 `block.props.facing` 自动调整站位或朝向）。`sneak` 默认 `true`，双端都发的潜行状态必须与协议校验一致；**不按容器名猜测**是否潜行，也不维护容器名称表。
-* `act.inv.equip` → `body.hand.use_block` → 权威断言 `match_block(pos, block)`，并校验几何/碰撞与双端潜行协议。
+* 目标非空气需要 `replaceExisting = true`。先权威验证清除后的方案和库存，再挖除并确认目标为空气。
+* `selfOverlap='abort'` 时重叠直接返回 `precondition_failed`；否则可以按权威方案走到可站立且不重叠的位置。退避高度以脚下可站立地面为准，不以目标块高度为准。
+* `/place_eval` 决定支撑格、`face`、`hitUv`、朝向与站位。`sneak` 默认 `true`，不维护容器名称表。到位与选中物品后重新求值；找不到计划不发点击。
+* 通过 `body.hand.use_block` 执行，只有权威观测匹配请求的 `BlockSpec` 才确认成功。
 
 **自身垫高的边界**：跳跃垫高通过有界 L3 Flow 编排 `body.motion.steer` 与单格放置，在每层权威确认后继续；可使用 `lib.agent.pillar_up` 一类命名动作。本轮不新增 `act.nav.pillar_up` 或专用 MCP op，不放宽普通 place 的碰撞检查。
 
@@ -1228,11 +1229,11 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
 | `assert` | 通过 | 按 `retries` 重试后走 `onFail` | 视同不满足，`unobservable` + `onFail`，不静默放行 |
 | `branch` | `then` | `else`（缺省空步） | `abort`（`unobservable`）；可显式 `'skip'` |
 
-**总预算**：`flow.run` 与所有命名 `lib.*` 调用都受 `FlowBudget` 约束，缺省 `maxSteps 1000` / `maxTicks 6000` / `maxWallMs 180000`；超任一上限立刻终止循环，返回 `effectStatus:'unobservable'`、`controlStatus:'interrupted'`、`reason:'budget_exceeded'`，并附已完成部分的进度。实际生效预算统一为：
+**总预算**：一次 `flow.run`（命名或内联）默认只有 `maxSteps: 1000`。总 `maxTicks`、`maxWallMs` 各自仅在调用方、程序或会话显式设置时生效；未设总 tick 不向 L1/L2 注入父 tick 预算，单步预算不受影响。反射和清理保留自己的显式预算。超过生效的总预算返回 `controlStatus:'interrupted'`、`reason:'budget_exceeded'` 与已执行轨迹。实际生效预算统一为：
 
-`effective = min(单次显式值 ?? 会话默认值, 后端硬上限)`
+`effective = min(单次显式值 ?? 程序显式值 ?? 会话值, 后端硬上限)`（步骤维度另有缺省值）。
 
-不存在“单次值 > 默认值 > 硬上限”的越界顺序；任何单次参数都不能超过后端硬上限。默认值见 §3.5，`ResidentConfig.flowHardLimit` 默认 `10000` 步 / `24000` tick / `600000` ms。移动动作另行区分搜索预算、停滞预算与总时限，三者都走同一 `min` 收口。
+`ResidentConfig.flowHardLimit` 默认 `10000` 步 / `24000` tick / `600000` ms；硬上限钳制已启用的维度，不会启用原本缺省的维度。`flow__run.idleTimeoutMs` 是独立的无进展看门狗（默认 `120000`，允许 `1..600000` ms），超时受控停机并返回 `stalled` 与轨迹。Bridge 只用对应请求 ID 的有效进展帧刷新自己的看门狗（阈值额外加 `10000` ms）。
 
 * **中断边界**：for_each 的 continue/retry 与 try.catch 只能处理普通单项失败，guard/budget/watch/stale/cancel 及失鲜等任务中断必须向外传播；finally/onTrip 保留原原因，按已有独立清理 signal 与预算执行。
 
@@ -1478,7 +1479,7 @@ steps:
 | `body__window` | `body.window.click` / `button` / `rename` / `trade` / `close` | `{ op, args, report? }` |
 | `body__session` | `body.session.state` / `join` / `leave` / `respawn` / `chat` / `command` | `{ op, args, report? }` |
 | `watch` | `watch.add` / `remove` / `list` / `await` | `{ op, args, report? }` |
-| `flow__run` | 命名或内联 Flow 执行 | `{ name?, program?, params?, guards?, report?, budget? }` |
+| `flow__run` | 命名或内联 Flow 执行 | `{ name?, program?, params?, guards?, report?, budget?, idleTimeoutMs? }` |
 | `flow__lib` | `flow.define` / `validate` / `list` / `inspect` / `test` / `promote` / `rollback` / `retire`（同时覆盖 `lib.agent.*` 与 `lib.guard.*`） | `{ op, args, report? }` |
 | `skill` | `skill.write` / `list` / `read`，以及内置只读 `flow-ir-spec` | `{ op, args, report? }` |
 

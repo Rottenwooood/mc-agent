@@ -1035,78 +1035,64 @@ export async function placeBlock(
     x + 0.3 > pos[0] && x - 0.3 < pos[0] + 1
     && y + 1.8 > pos[1] && y < pos[1] + 1
     && z + 0.3 > pos[2] && z - 0.3 < pos[2] + 1;
-  const horizontal: Partial<Record<string, Vec3>> = {
-    north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0],
-  };
-  const facing = horizontal[blockSpec.props?.facing ?? ''];
-  const stanceOk = (state: SelfState): boolean => {
-    if (overlapsSelf(state)) return false;
-    if (!facing) return true;
-    const dx = pos[0] + 0.5 - state.pos[0];
-    const dz = pos[2] + 0.5 - state.pos[2];
-    const along = dx * facing[0] + dz * facing[2];
-    const lateral = Math.abs(dx * facing[2] - dz * facing[0]);
-    return along >= 0.8 && along > lateral;
-  };
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
-  if (!stanceOk(self)) {
-    if (args.autoApproach === false || (selfOverlap === 'abort' && overlapsSelf(self))) {
-      return fail(tool, hud, 'precondition_failed', 'no safe placement stance at the current position');
-    }
-    const retreats: Vec3[] = facing
-      ? [1, 2, 3].flatMap((dist): Vec3[] => (dist === 1 ? [0] : [0, -1, 1]).map((side) =>
-          [-dist * facing[0] + side * facing[2], 0, -dist * facing[2] - side * facing[0]]))
-      : [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]];
-    for (const d of retreats) {
-      const walked = await ctx.kernel.walk({ kind: 'cell', pos: [pos[0] + d[0], pos[1], pos[2] + d[2]] }, 0.2);
+  const overlap = overlapsSelf(self);
+  if (overlap && selfOverlap === 'abort') {
+    return fail(tool, hud, 'precondition_failed', 'no safe placement stance at the current position');
+  }
+  const request = { pos, expected: blockSpec, sneak: args.sneak ?? true };
+  const clearTarget = !AIR.has(normalizeId(current.value.id));
+  const evaluate = (allowMove: boolean, clear: boolean) => ctx.store.placeCapability({ ...request, allowMove, clearTarget: clear });
+  const evaluated = await evaluate(args.autoApproach !== false || (overlap && args.selfOverlap === 'retreat'), clearTarget);
+  if (isUnknown(evaluated)) return fail(tool, hud, 'insufficient_evidence', evaluated.reason);
+  if (!evaluated.value.plans.length) {
+    return evaluated.value.issue === 'no_reference'
+      ? fail(tool, hud, 'blocked_by_obstacle', 'no reference face')
+      : fail(tool, hud, 'precondition_failed', 'no safe placement stance or click matches the requested block state');
+  }
+  const item = normalizeId(evaluated.value.item);
+  const stack = inventory(ctx).find((s) => sameItem(s, item) && s.count > 0);
+  if (!stack) return fail(tool, hud, 'precondition_failed', `no ${item} in inventory`);
+  let plan = evaluated.value.plans.find((p) => !p.standAt);
+  if (!plan) {
+    for (const candidate of evaluated.value.plans) {
+      if (!candidate.standAt) continue;
+      const walked = await ctx.kernel.walk({ kind: 'cell', pos: candidate.standAt }, 0.2);
       if (ctx.signal.aborted || walked.controlStatus === 'interrupted' || walked.controlStatus === 'cancelled') return { ...walked, tool };
-      const now = ctx.store.self?.value;
-      if (now && stanceOk(now)) break;
+      if (!succeeded(walked)) continue;
+      const atStance = await evaluate(false, clearTarget);
+      if (isUnknown(atStance)) continue;
+      plan = atStance.value.plans.find((p) => !p.standAt);
+      if (plan) break;
     }
-    const now = ctx.store.self?.value;
-    if (!now || !stanceOk(now)) return fail(tool, hud, 'no_path', 'cannot reach a safe placement stance');
+    if (!plan) return fail(tool, hud, 'no_path', 'cannot reach a safe placement stance');
   }
   const targetNow = ctx.store.blockAt(pos);
   if (isUnknown(targetNow)) return fail(tool, hud, 'insufficient_evidence', targetNow.reason);
   if (matchBlockSpec(targetNow.value, blockSpec)) return noOp(tool, hud, { resolvedPos: pos });
   if (!AIR.has(normalizeId(targetNow.value.id))) {
     if (!args.replaceExisting) return fail(tool, hud, 'precondition_failed', 'target is occupied');
+    if (!clearTarget || stableSpecKey(current.value) !== stableSpecKey(targetNow.value)) {
+      return fail(tool, hud, 'precondition_failed', 'target changed before replacement');
+    }
     const mined = await ctx.kernel.mine(pos);
     if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
+    if (!await waitBlock(ctx, pos, (spec) => AIR.has(normalizeId(spec.id)), 1500)) {
+      return fail(tool, hud, 'effect_not_observed', 'target did not clear before placement');
+    }
   }
-  const item = normalizeId(blockSpec.id);
-  const inv = inventory(ctx);
-  const stack = inv.find((s) => sameItem(s, item) && s.count > 0);
-  if (!stack) return fail(tool, hud, 'precondition_failed', `no ${item} in inventory`);
   if (stack.invSlot >= 9) {
     await bringInvSlotToHotbar0(ctx, stack.invSlot);
   }
   const selected = await ctx.kernel.select(stack.invSlot < 9 ? stack.invSlot : 0);
   if (!succeeded(selected)) return fail(tool, hud, 'precondition_failed', selected.reasonDetail ?? 'select block failed');
 
-  const half = blockSpec.props?.half ?? blockSpec.props?.type;
-  const side: Array<[Vec3, Face]> = [
-    [[0, 0, -1], 'south'], [[0, 0, 1], 'north'], [[-1, 0, 0], 'east'], [[1, 0, 0], 'west'],
-  ];
-  const candidates: Array<[Vec3, Face]> = half === 'top'
-    ? [...side, [[0, -1, 0], 'up'], [[0, 1, 0], 'down']]
-    : [[[0, -1, 0], 'up'], [[0, 1, 0], 'down'], ...side];
-  let ref: { pos: Vec3; face: Face; block: BlockSpec } | undefined;
-  for (const [d, face] of candidates) {
-    const p: Vec3 = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
-    const f = ctx.store.blockAt(p);
-    if (isUnknown(f)) continue;
-    if (AIR.has(normalizeId(f.value.id)) || ctx.store.hazards.isFluid(f.value)) continue;
-    ref = { pos: p, face, block: f.value };
-    break;
-  }
-  if (!ref) return fail(tool, hud, 'blocked_by_obstacle', 'no reference face');
-  const uv: [number, number] = half === 'top' ? [0.5, 0.8] : half === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
-  const sneak = args.sneak ?? true;
-  const placementSelf = ctx.store.self?.value;
-  if (!placementSelf || !stanceOk(placementSelf)) return fail(tool, hud, 'precondition_failed', 'safe placement stance lost');
-  const placed = await ctx.kernel.useBlock(ref.pos, ref.face, { hitUv: uv, sneak });
+  const ready = await evaluate(false, false);
+  if (isUnknown(ready)) return fail(tool, hud, 'insufficient_evidence', ready.reason);
+  plan = ready.value.plans.find((p) => !p.standAt);
+  if (!plan) return fail(tool, hud, 'precondition_failed', 'placement stance or reference changed before use');
+  const placed = await ctx.kernel.useBlock(plan.refPos, plan.face, { hitUv: plan.hitUv, sneak: plan.sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
   const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, blockSpec), 1500);
   if (!after) {

@@ -37,6 +37,7 @@ function fakeBot() {
     packets: [] as Array<Record<string, unknown>>,
     digs: [] as Array<{ face: number[]; packetFace: number }>,
     looks: [] as number[][],
+    forcedLooks: [] as boolean[],
     angleLooks: [] as Array<{ yaw: number; pitch: number }>,
     rayFace: FACE_NUM.east,
     rayPosition: target,
@@ -44,7 +45,10 @@ function fakeBot() {
   const bot: any = {
     entity: { position: v(0.5, 64, 0.5), eyeHeight: 1.62 },
     blockAt: () => block,
-    lookAt: async (p: any) => { state.looks.push([p.x, p.y, p.z]); },
+    lookAt: async (p: any, force: boolean) => {
+      state.looks.push([p.x, p.y, p.z]);
+      state.forcedLooks.push(force);
+    },
     look: async (yaw: number, pitch: number) => { state.angleLooks.push({ yaw, pitch }); },
     activateBlock: async (_block: any, direction: any, cursor: any) => {
       state.activations.push({ direction: [direction.x, direction.y, direction.z], cursor: [cursor.x, cursor.y, cursor.z] });
@@ -102,14 +106,18 @@ describe('MineflayerBodyAdapter', () => {
     for (const face of FACES) {
       const main = await body.hand.useBlock([1, 64, 2], face, { hitUv: [0.2, 0.8], hand: 'main' });
       expect(main.accepted).toBe(true);
-      expect(state.activations.at(-1)).toEqual({ direction: FACE_VEC[face], cursor: expected[face] });
+      expect(state.packets.at(-1)).toMatchObject({ hand: 0, direction: FACE_NUM[face] });
+      expect(state.looks.at(-1)).toEqual(expected[face].map((v, i) => v + [1, 64, 2][i]!));
       const off = await body.hand.useBlock([1, 64, 2], face, { hitUv: [0.2, 0.8], hand: 'off' });
       expect(off.accepted).toBe(true);
       const packet = state.packets.at(-1)!;
+      expect(packet).toMatchObject({ hand: 1, direction: FACE_NUM[face] });
       expect([packet.cursorX, packet.cursorY, packet.cursorZ]).toEqual(expected[face]);
       expect(packet.insideBlock).toBe(false);
       expect(packet.sequence).toBe(0);
     }
+    expect(state.activations).toHaveLength(0);
+    expect(state.forcedLooks).toEqual(Array(12).fill(false));
   });
 
   it('re-verifies the first hit and requested face before passing digFace to Mineflayer', async () => {

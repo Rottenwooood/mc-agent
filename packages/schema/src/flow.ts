@@ -104,9 +104,9 @@ export const DELAYED_ACTION_ARGS: Readonly<Record<string, ReadonlySet<string>>> 
 export interface FlowBudget {
   /** Default 1000: one per statement entered. */
   maxSteps?: number;
-  /** Default 6000. */
+  /** Total server ticks; unset means no total tick cap. */
   maxTicks?: number;
-  /** Default 180000. */
+  /** Total wall time; unset means no total wall cap. Independent of the idle watchdog. */
   maxWallMs?: number;
 }
 

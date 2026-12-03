@@ -1494,6 +1494,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
         await sleep(25);
         return flow.run({
           name: 'lib.agent.nested_exhausted',
+          budget: { maxTicks: 50 },
           steps: [{ op: 'call', action: 'obs.look', args: {} }],
         });
       });

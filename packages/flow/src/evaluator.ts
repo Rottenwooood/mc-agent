@@ -13,7 +13,7 @@ import type {
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { bindExprVars, DELAYED_ACTION_ARGS, deltaHasChange, normalizeGuardSpec, validateFlowParams } from '@mc-agent/schema';
+import { bindExprVars, DEFAULT_FLOW_IDLE_TIMEOUT_MS, DELAYED_ACTION_ARGS, deltaHasChange, normalizeGuardSpec, validateFlowParams } from '@mc-agent/schema';
 import { ActionBudgetExceededError, evalExpr, evalTri, type BodyLease, type GuardEngine, type GuardTrip, type LeasePriority } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
@@ -21,11 +21,8 @@ import type { RawExecutionResult } from '@mc-agent/stdlib';
 import type { FlowActionInvoker, FlowActionResult } from './invoker.js';
 import { StaticValidator, FlowValidationError } from './validator.js';
 
-export const DEFAULT_FLOW_BUDGET: Required<FlowBudget> = Object.freeze({
-  maxSteps: 1000,
-  maxTicks: 6000,
-  maxWallMs: 180000,
-});
+type EffectiveBudget = FlowBudget & { maxSteps: number };
+export const DEFAULT_FLOW_BUDGET: Readonly<EffectiveBudget> = Object.freeze({ maxSteps: 1000 });
 
 export const DEFAULT_FLOW_HARD_LIMIT: Required<FlowBudget> = Object.freeze({
   maxSteps: 10000,
@@ -89,7 +86,7 @@ export class FlowEvaluator {
   private readonly validator: StaticValidator;
   private readonly baseActions: Set<string>;
   private knownActions: Set<string>;
-  private readonly budget: Required<FlowBudget>;
+  private budget: EffectiveBudget = DEFAULT_FLOW_BUDGET;
   private readonly hardLimit: Required<FlowBudget>;
   private readonly diff: StateDiffEngine;
   private steps = 0;
@@ -112,7 +109,6 @@ export class FlowEvaluator {
     this.baseActions = new Set([...L1_ACTION_NAMES, ...opts.actions.names]);
     this.knownActions = new Set(this.baseActions);
     this.validator = new StaticValidator(this.knownActions, (name) => this.flows.get(name), opts.resolveGuardTemplate);
-    this.budget = { ...DEFAULT_FLOW_BUDGET, ...(opts.budget ?? {}) };
     this.hardLimit = { ...DEFAULT_FLOW_HARD_LIMIT, ...(opts.hardLimit ?? {}) };
     this.diff = opts.diff ?? new StateDiffEngine(opts.store);
     this.hud = opts.hud;
@@ -200,26 +196,9 @@ export class FlowEvaluator {
         const result = await lease.runScoped(priority, `flow:${name}`, async (signal) => {
           this.activeSignal = signal;
           this.trace.length = 0;
-          const budget = this.budgetFor(program);
-          const maxWallMs = Math.max(1, budget.maxWallMs);
-          const startTick = this.opts.store.serverTick;
-          const timer = setTimeout(() => {
-            void lease.preempt(priority, 'budget_exceeded', 'flow wall budget').catch(() => {});
-          }, maxWallMs);
-          const unsubTicks = this.opts.store.eventBus.on('self_tick', (frame) => {
-            if (frame.tick - startTick >= Math.max(1, budget.maxTicks)) {
-              void lease.preempt(priority, 'budget_exceeded', 'flow tick budget').catch(() => {});
-            }
-          });
           try {
-            return await this.withProgress(execution, signal, (reason, detail) => {
-              stopping = lease.preempt(priority, reason, detail).catch((err: unknown) => { stopFailure = err; });
-            }, () => {
-              const tickBudget = { maxTicks: Math.max(1, budget.maxTicks) };
-              const run = () => this.runInternal(program, params, report);
-              if (this.opts.actions.withParentBudget) return this.opts.actions.withParentBudget(tickBudget, run);
-              if (this.opts.actions.withBudgetScope) return this.opts.actions.withBudgetScope(tickBudget, run);
-              return run();
+            return await this.withLimits(program, params, report, execution, (reason, detail) => {
+              stopping ??= lease.preempt(priority, reason, detail).catch((err: unknown) => { stopFailure = err; });
             });
           } catch (err) {
             if (err instanceof ActionBudgetExceededError) {
@@ -231,9 +210,6 @@ export class FlowEvaluator {
               );
             }
             throw err;
-          } finally {
-            clearTimeout(timer);
-            unsubTicks();
           }
         });
         await stopping;
@@ -248,8 +224,35 @@ export class FlowEvaluator {
     }
     const controller = new AbortController();
     this.activeSignal = controller.signal;
-    return this.withProgress(execution, controller.signal, (reason, detail) => controller.abort({ reason, detail }),
-      () => this.runInternal(program, params, report));
+    return this.withLimits(program, params, report, execution, (reason, detail) => controller.abort({ reason, detail }));
+  }
+
+  private async withLimits(
+    program: FlowProgram | string, params: Record<string, unknown>, report: ReportMode,
+    execution: FlowExecution | undefined, stop: (reason: FailureReason, detail: string) => void,
+  ): Promise<CompoundActionResult> {
+    const budget = this.budget = this.budgetFor(program);
+    const signal = this.activeSignal;
+    const startTick = this.opts.store.serverTick;
+    const expire = (detail: string) => { if (!signal.aborted) stop('budget_exceeded', detail); };
+    const { maxWallMs, maxTicks } = budget;
+    const timer = maxWallMs === undefined ? undefined : setTimeout(() => expire('flow wall budget'), maxWallMs);
+    const unsubTicks = maxTicks === undefined ? undefined : this.opts.store.eventBus.on('self_tick', (frame) => {
+      if (frame.tick - startTick >= maxTicks) expire('flow tick budget');
+    });
+    try {
+      return await this.withProgress(execution, signal, stop, () => {
+        const run = () => this.runInternal(program, params, report);
+        if (maxTicks !== undefined) {
+          if (this.opts.actions.withParentBudget) return this.opts.actions.withParentBudget({ maxTicks }, run);
+          if (this.opts.actions.withBudgetScope) return this.opts.actions.withBudgetScope({ maxTicks }, run);
+        }
+        return run();
+      });
+    } finally {
+      clearTimeout(timer);
+      unsubTicks?.();
+    }
   }
 
   private async withProgress(
@@ -258,38 +261,45 @@ export class FlowEvaluator {
     stop: (reason: FailureReason, detail: string) => void,
     run: () => Promise<CompoundActionResult>,
   ): Promise<CompoundActionResult> {
-    if (!execution) return run();
+    const idleTimeoutMs = execution?.idleTimeoutMs ?? DEFAULT_FLOW_IDLE_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const abort = () => { if (!signal.aborted) stop('cancelled', 'flow caller disconnected'); };
     const progress = () => {
       if (signal.aborted) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (!signal.aborted) stop('stalled', `flow made no progress for ${execution.idleTimeoutMs} ms`);
-      }, execution.idleTimeoutMs);
-      execution.onProgress?.();
+        if (!signal.aborted) stop('stalled', `flow made no progress for ${idleTimeoutMs} ms`);
+      }, idleTimeoutMs);
+      execution?.onProgress?.();
     };
     this.noteProgress = progress;
-    execution.signal?.addEventListener('abort', abort, { once: true });
+    execution?.signal?.addEventListener('abort', abort, { once: true });
     try {
-      if (execution.signal?.aborted) abort();
+      if (execution?.signal?.aborted) abort();
       progress();
       return await (this.opts.actions.withProgress ? this.opts.actions.withProgress(progress, run) : run());
     } finally {
       clearTimeout(timer);
       this.noteProgress = undefined;
-      execution.signal?.removeEventListener('abort', abort);
+      execution?.signal?.removeEventListener('abort', abort);
     }
   }
 
-  private budgetFor(program: FlowProgram | string): Required<FlowBudget> {
+  private budgetFor(program: FlowProgram | string): EffectiveBudget {
     const prog = typeof program === 'string' ? this.flows.get(program) : program;
-    const requested = { ...DEFAULT_FLOW_BUDGET, ...(this.opts.budget ?? {}), ...(prog?.budget ?? {}), ...(this.budgetOverride ?? {}) };
+    const requested = { ...this.opts.budget, ...prog?.budget, ...this.budgetOverride };
+    const clamp = (value: number, max: number): number => Math.max(1, Math.min(value, max));
     return {
-      maxSteps: Math.min(requested.maxSteps, this.hardLimit.maxSteps),
-      maxTicks: Math.min(requested.maxTicks, this.hardLimit.maxTicks),
-      maxWallMs: Math.min(requested.maxWallMs, this.hardLimit.maxWallMs),
+      maxSteps: clamp(requested.maxSteps ?? DEFAULT_FLOW_BUDGET.maxSteps, this.hardLimit.maxSteps),
+      ...(requested.maxTicks === undefined ? {} : { maxTicks: clamp(requested.maxTicks, this.hardLimit.maxTicks) }),
+      ...(requested.maxWallMs === undefined ? {} : { maxWallMs: clamp(requested.maxWallMs, this.hardLimit.maxWallMs) }),
     };
+  }
+
+  private elapsedBudgetExceeded(): boolean {
+    const { maxTicks, maxWallMs } = this.budget;
+    return (maxTicks !== undefined && this.opts.store.serverTick - this.startTick >= maxTicks)
+      || (maxWallMs !== undefined && Date.now() - this.startWall >= maxWallMs);
   }
 
   private async runInternal(program: FlowProgram | string, params: Record<string, unknown> = {}, report: ReportMode = 'detail'): Promise<CompoundActionResult> {
@@ -297,10 +307,6 @@ export class FlowEvaluator {
     if (!prog) {
       return this.failResult(typeof program === 'string' ? program : 'flow.run', 'precondition_failed', 'unknown flow');
     }
-    const effective = this.budgetFor(prog);
-    this.budget.maxSteps = effective.maxSteps;
-    this.budget.maxTicks = effective.maxTicks;
-    this.budget.maxWallMs = effective.maxWallMs;
     try {
       prog = this.validator.validate(prog);
     } catch (e) {
@@ -399,8 +405,7 @@ export class FlowEvaluator {
       }
       this.steps += 1;
       if (this.steps > this.budget.maxSteps) return { failed: true, reason: 'budget_exceeded' };
-      if (this.opts.store.serverTick - this.startTick > this.budget.maxTicks) return { failed: true, reason: 'budget_exceeded' };
-      if (Date.now() - this.startWall > this.budget.maxWallMs) return { failed: true, reason: 'budget_exceeded' };
+      if (this.elapsedBudgetExceeded()) return { failed: true, reason: 'budget_exceeded' };
       const out = await this.execStmt(stmt, vars, tool);
       this.noteProgress?.();
       const unsuccessful = out.failed || (out.result !== undefined && !actionSucceeded(out.result));
@@ -473,7 +478,7 @@ export class FlowEvaluator {
           ...(result.reason ? { detail: result.reason } : {}),
         });
         if (stmt.save) vars.set(stmt.save, result.data);
-        if (Date.now() - this.startWall > this.budget.maxWallMs || this.opts.store.serverTick - this.startTick > this.budget.maxTicks) {
+        if (this.elapsedBudgetExceeded()) {
           return { failed: true, reason: 'budget_exceeded' };
         }
         if (this.activeSignal.aborted) {
@@ -665,13 +670,11 @@ export class FlowEvaluator {
     const savedWall = this.startWall;
     const savedTick = this.startTick;
     const savedSteps = this.steps;
-    const savedBudget = { ...this.budget };
+    const savedBudget = this.budget;
     this.startWall = Date.now();
     this.startTick = this.opts.store.serverTick;
     this.steps = 0;
-    this.budget.maxSteps = 50;
-    this.budget.maxTicks = 200;
-    this.budget.maxWallMs = 2000;
+    this.budget = { maxSteps: 50, maxTicks: 200, maxWallMs: 2000 };
     const run = async (signal: AbortSignal): Promise<ExecOutcome> => {
       this.activeSignal = signal;
       const execute = (): Promise<ExecOutcome> => this.execSteps(steps, vars, tool);
@@ -690,7 +693,7 @@ export class FlowEvaluator {
       this.startWall = savedWall;
       this.startTick = savedTick;
       this.steps = savedSteps;
-      Object.assign(this.budget, savedBudget);
+      this.budget = savedBudget;
     }
   }
 

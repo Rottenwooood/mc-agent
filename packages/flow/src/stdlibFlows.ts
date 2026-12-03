@@ -125,22 +125,41 @@ export const MINE_CLUSTER: FlowProgram = {
   ],
 };
 
+const stairFeet: Expr = { query: { kind: 'self', field: 'feet_cell' } };
 const nextStairFeet: Expr = {
   op: 'vec_add', args: [
-    { query: { kind: 'self', field: 'feet_cell' } },
+    stairFeet,
     { op: 'vec_sub', args: [{ var: 'b.fwd' }, { var: 'b.up' }] },
   ],
 };
+const stairForward: Expr = { var: 'b.fwd' };
+const stairSides: Expr[] = [{ var: 'b.right' }, { op: 'vec_scale', args: [{ var: 'b.right' }, -1] }];
+const stairOffset = (pos: Expr, offset: Expr): Expr => ({ op: 'vec_add', args: [pos, offset] });
+const stairUp: Expr = { var: 'b.up' };
+const stairAirPair = (pos: Expr): Expr => ({
+  op: 'and',
+  args: [pos, stairOffset(pos, stairUp)].map((cell) => ({ query: { kind: 'block_prop', pos: cell, prop: 'is_air' } })),
+});
 const stairCave: Expr = {
   op: 'or',
-  args: ([{ var: 'b.fwd' }, { var: 'b.right' }, { op: 'vec_scale', args: [{ var: 'b.right' }, -1] }] as Expr[]).map((direction) => {
-    const entry: Expr = { op: 'vec_add', args: [nextStairFeet, direction] };
-    const head: Expr = { op: 'vec_add', args: [entry, { var: 'b.up' }] };
-    return {
-      op: 'and',
-      args: [entry, head].map((pos) => ({ query: { kind: 'block_prop', pos, prop: 'is_air' } })),
-    };
-  }),
+  args: [
+    ...stairSides.flatMap((direction) => {
+      const side = stairOffset(stairFeet, direction);
+      return [stairAirPair(side), stairAirPair(stairOffset(side, stairUp))];
+    }),
+    ...[stairForward, ...stairSides].flatMap((direction) => {
+      const entry = stairOffset(nextStairFeet, direction);
+      return [stairAirPair(entry), stairAirPair(stairOffset(entry, stairUp)), stairAirPair(stairOffset(stairOffset(entry, stairUp), stairUp))];
+    }),
+    // The normal cut creates this front pair. Only count it before cutting from this stance.
+    {
+      op: 'and', args: [
+        { op: 'not', args: [{ op: 'contains', args: [{ array: [{ var: 'cutFrom' }] }, stairFeet] }] },
+        stairAirPair(stairOffset(stairFeet, stairForward)),
+      ],
+    },
+    stairAirPair(stairOffset(stairOffset(stairFeet, stairForward), stairUp)),
+  ],
 };
 
 export const STAIRCASE_DOWN: FlowProgram = {
@@ -154,9 +173,9 @@ export const STAIRCASE_DOWN: FlowProgram = {
     stopOnCave: { kind: 'boolean', default: true },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
-  budget: { maxWallMs: 85000 },
   steps: [
     { op: 'let', name: 'b', value: { op: 'basis', args: [{ var: 'facing' }] } },
+    { op: 'let', name: 'cutFrom', value: { array: [] } },
     {
       op: 'guard',
       invariants: [
@@ -208,6 +227,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
           },
           body: [
             { op: 'let', name: 'nextFeet', value: nextStairFeet },
+            { op: 'let', name: 'cutFrom', value: stairFeet },
             {
               op: 'for_each',
               source: { array: [2, 1, 0] },

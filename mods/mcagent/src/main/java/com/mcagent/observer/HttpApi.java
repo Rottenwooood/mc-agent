@@ -58,7 +58,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Local, read-only HTTP + SSE API over authoritative server state.
  *
- * <p>Endpoints: /health, /snapshot, /events, /tags, /stream, /raycast, /recipes.
+ * <p>Endpoints: /health, /snapshot, /events, /tags, /stream, /raycast, /recipes, /tool_eval, /place_eval.
  * It never mutates the world. Optional bearer token via {@code mcagent.observer.token}.
  */
 public final class HttpApi {
@@ -94,6 +94,7 @@ public final class HttpApi {
             http.createContext("/raycast", ex -> handle(ex, HttpApi::raycast));
             http.createContext("/recipes", ex -> handle(ex, HttpApi::recipes));
             http.createContext("/tool_eval", ex -> handle(ex, HttpApi::toolEval));
+            http.createContext("/place_eval", ex -> handle(ex, HttpApi::placeEval));
             http.createContext("/stream", HttpApi::stream);
             http.setExecutor(pool);
             http.start();
@@ -734,7 +735,53 @@ public final class HttpApi {
         return out;
     }
 
+    private static JsonObject placeEval(HttpExchange ex) throws Exception {
+        JsonObject req = readJson(ex);
+        return onServer(() -> {
+            MinecraftServer server = ObserverMod.server;
+            ServerPlayer player = server == null ? null : resolvePlayer(server, req, Map.of());
+            if (player == null) return error("player not found");
+            var level = player.serverLevel();
+            String dimension = level.dimension().location().toString();
+            if (!dimension.equals(str(req, "dimension", null))) return error("dimension mismatch");
+            if (!req.has("pos") || !req.get("pos").isJsonArray()
+                    || !req.has("expected") || !req.get("expected").isJsonObject()
+                    || !req.has("current") || !req.get("current").isJsonObject()) return error("invalid placement request");
+            Vec3 pos = readVec3(req.getAsJsonArray("pos"), null);
+            if (pos == null || !Double.isFinite(pos.lengthSqr())
+                    || pos.x != Math.floor(pos.x) || pos.y != Math.floor(pos.y) || pos.z != Math.floor(pos.z)) {
+                return error("invalid placement pos");
+            }
+            if (player.position().distanceToSqr(pos.add(0.5, 0, 0.5)) > 8 * 8) return error("target outside placement range");
+            BlockPos target = BlockPos.containing(pos);
+            if (level.isOutsideBuildHeight(target) || !level.getWorldBorder().isWithinBounds(target)) {
+                return error("target out of world bounds");
+            }
+            if (!level.isLoaded(target)) return error("target chunk not loaded");
+            Surface surface = Surface.of(player, Surface.RADIUS);
+            if (!surface.isExposed(target)) return error("target not exposed");
+            if (!matchesExpectedSpec(JsonViews.spec(level.getBlockState(target), true), req.getAsJsonObject("current"))) {
+                return error("placement target state mismatch");
+            }
+            JsonObject result = PlacementEvaluator.evaluate(player, surface, target, req.getAsJsonObject("expected"),
+                    req.has("clear_target") && req.get("clear_target").getAsBoolean(),
+                    req.has("allow_move") && req.get("allow_move").getAsBoolean(),
+                    !req.has("sneak") || req.get("sneak").getAsBoolean());
+            result.addProperty("dimension", dimension);
+            result.addProperty("server_tick", ObserverMod.tick);
+            return result;
+        });
+    }
+
+    static boolean matchesPlacementSpec(JsonObject actual, JsonObject expected) {
+        return matchesExpectedSpec(actual, expected, false);
+    }
+
     private static boolean matchesExpectedSpec(JsonObject actual, JsonObject expected) {
+        return matchesExpectedSpec(actual, expected, true);
+    }
+
+    private static boolean matchesExpectedSpec(JsonObject actual, JsonObject expected, boolean exactFluid) {
         String expId = str(expected, "id", null);
         if (expId == null || !normalize(expId).equals(actual.get("id").getAsString())) {
             return false;
@@ -753,7 +800,7 @@ public final class HttpApi {
         }
         boolean expHasFluid = expected.has("fluid") && !expected.get("fluid").isJsonNull();
         boolean actHasFluid = actual.has("fluid") && actual.get("fluid").isJsonObject();
-        if (expHasFluid != actHasFluid) {
+        if ((exactFluid || expHasFluid) && expHasFluid != actHasFluid) {
             return false;
         }
         if (expHasFluid) {

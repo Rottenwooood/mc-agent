@@ -118,6 +118,34 @@ export interface ToolCapabilityFact {
   caveat: 'base_destroy_speed_only';
 }
 
+export interface PlacementRequest {
+  dimension: string;
+  pos: Vec3;
+  expected: BlockSpec;
+  /** Fingerprint of the currently observed cell, not a requested replacement state. */
+  current: BlockSpec;
+  clearTarget: boolean;
+  allowMove: boolean;
+  sneak: boolean;
+}
+
+export interface PlacementPlan {
+  refPos: Vec3;
+  face: Face;
+  hitUv: [number, number];
+  lookDir: Face;
+  sneak: boolean;
+  /** Absent for a click from the evaluated live player position. */
+  standAt?: Vec3;
+}
+
+export interface PlacementEvaluation {
+  dimension: string;
+  item: string;
+  plans: PlacementPlan[];
+  issue?: 'no_reference' | 'no_placement';
+}
+
 export interface SoundEvent {
   kind: 'sound_event';
   seq: number;
@@ -182,4 +210,6 @@ export interface WorldPort {
   recipes(item: string, opts?: RecipeQuery): Promise<MaybeFact<RecipesResponse>>;
   /** Read-only capability oracle on observed targets and real inventory slots; returns Unknown if unconfirmable. */
   toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>>;
+  /** Read-only vanilla placement evaluation tied to an observed target state. */
+  placeEval(req: PlacementRequest): Promise<MaybeFact<PlacementEvaluation>>;
 }

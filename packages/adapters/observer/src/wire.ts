@@ -234,3 +234,17 @@ export type WireFrameData =
   | { seq: number; tick: number; window: WireWindow }
   | { seq: number; tick: number; dimension: string; spawned: WireEntity[]; updated: WireEntity[]; removed: number[] }
   | { epoch: number; seq: number; reason: string };
+export interface WirePlaceEval {
+  dimension: string;
+  server_tick: number;
+  item: string;
+  issue?: import('@mc-agent/schema').PlacementEvaluation['issue'];
+  plans: Array<{
+    ref_pos: import('@mc-agent/schema').Vec3;
+    face: import('@mc-agent/schema').Face;
+    hit_uv: [number, number];
+    look_dir: import('@mc-agent/schema').Face;
+    sneak: boolean;
+    stand_at?: import('@mc-agent/schema').Vec3;
+  }>;
+}

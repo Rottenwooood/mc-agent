@@ -12,6 +12,8 @@ import type {
   ToolCapabilityFact,
   ToolCapabilityRequest,
   WorldPort,
+  PlacementEvaluation,
+  PlacementRequest,
   WorldSnapshot,
 } from '@mc-agent/schema';
 import { unknown } from '@mc-agent/schema';
@@ -49,7 +51,17 @@ export class FrameSource {
 
 export type SnapshotHandler = (req: SnapshotRequest) => MaybeFact<WorldSnapshot> | Promise<MaybeFact<WorldSnapshot>>;
 
+/** A floor click for tests that exercise action composition rather than vanilla geometry. */
+export function defaultPlacement(req: PlacementRequest): MaybeFact<PlacementEvaluation> {
+  const [x, y, z] = req.pos;
+  return fact({
+    dimension: req.dimension, item: req.expected.id,
+    plans: [{ refPos: [x, y - 1, z], face: 'up', hitUv: [0.5, 0.5], lookDir: 'north', sneak: req.sneak }],
+  });
+}
+
 export class FakeWorldPort implements WorldPort {
+  placeEvalHandler: (req: PlacementRequest) => MaybeFact<PlacementEvaluation> | Promise<MaybeFact<PlacementEvaluation>> = defaultPlacement;
   snapshotHandler: SnapshotHandler = () => unknown('no snapshot configured');
   tagResult: MaybeFact<TagTable> = {
     value: { blocks: {}, entities: {}, items: {} },
@@ -104,6 +116,10 @@ export class FakeWorldPort implements WorldPort {
   async toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>> {
     this.toolEvalRequests.push(req);
     return this.toolEvalHandler(req);
+  }
+
+  async placeEval(req: PlacementRequest): Promise<MaybeFact<PlacementEvaluation>> {
+    return this.placeEvalHandler(req);
   }
 }
 

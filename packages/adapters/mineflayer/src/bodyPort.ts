@@ -312,21 +312,21 @@ export class MineflayerBodyAdapter implements BodyPort {
       if (!block) return no('error', 'no block at position');
       const op = this.begin(opts?.signal);
       const direction = FACE_VEC[face];
-      const center = new (vec3 as any)(0.5 + direction[0] * 0.5, 0.5 + direction[1] * 0.5, 0.5 + direction[2] * 0.5);
-      const uv = opts?.hitUv ?? [0.5, 0.5];
+      const cursor = blockCursor(face, opts?.hitUv ?? [0.5, 0.5]);
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
         await raceOp(
-          bot.lookAt(block.position.offset(center.x, center.y, center.z), true),
+          // Forced look resolves before Mineflayer's movement loop sends its rotation.
+          bot.lookAt(block.position.offset(...cursor), !opts?.hitUv),
           op.signal,
           () => {},
           { timeoutMs: 3000, label: 'use_block.lookAt' },
         );
-        const cursor = blockCursor(face, uv);
-        if (opts?.hand === 'off') {
-          const sent = sendUseBlock(bot, block, face, cursor);
-          if (!sent) return no('error', 'offhand block interaction unsupported by this version');
-        } else {
+        if (op.signal.aborted) return cancelled();
+        // activateBlock re-aims at the block center, changing the simulated placement yaw/pitch.
+        const hand = opts?.hand === 'off' ? 1 : 0;
+        if (!(opts?.hitUv || hand) || !sendUseBlock(bot, block, face, cursor, hand)) {
+          if (hand) return no('error', 'offhand block interaction unsupported by this version');
           await raceOp(
             bot.activateBlock(block, V(direction), V(cursor)),
             op.signal,
@@ -783,9 +783,9 @@ export function blockCursor(face: Face, uv: [number, number]): [number, number, 
   }
 }
 
-function sendUseBlock(bot: any, block: any, face: Face, cursor: [number, number, number]): boolean {
+function sendUseBlock(bot: any, block: any, face: Face, cursor: [number, number, number], hand: 0 | 1): boolean {
   const dirNum: Record<Face, number> = { down: 0, up: 1, north: 2, south: 3, west: 4, east: 5 };
-  const packet: any = { location: block.position, direction: dirNum[face], hand: 1 };
+  const packet: any = { location: block.position, direction: dirNum[face], hand };
   if (bot.supportFeature('blockPlaceHasHandAndIntCursor')) {
     packet.cursorX = Math.floor(cursor[0] * 16);
     packet.cursorY = Math.floor(cursor[1] * 16);
@@ -804,7 +804,7 @@ function sendUseBlock(bot: any, block: any, face: Face, cursor: [number, number,
     return false;
   }
   bot._client.write('block_place', packet);
-  bot.swingArm('left');
+  bot.swingArm(hand === 1 ? 'left' : 'right');
   return true;
 }
 

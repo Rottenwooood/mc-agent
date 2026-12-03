@@ -14,6 +14,8 @@ import type {
   Face,
   EventPage,
   MaybeFact,
+  PlacementEvaluation,
+  PlacementRequest,
   RaycastResult,
   RecipesResponse,
   RecipeQuery,
@@ -31,6 +33,7 @@ import { coverage, eventPage, frameCursor, health, raycast, recipes as convertRe
 import type {
   WireEvents,
   WireHealth,
+  WirePlaceEval,
   WireRaycast,
   WireRecipes,
   WireSnapshot,
@@ -326,6 +329,28 @@ export class ObserverWorldPort implements WorldPort {
         source: 'authoritative',
         observedTick: w.server_tick,
         coverage: { loaded: true, truncated: false },
+      };
+    } catch (e) {
+      return unknown(reasonOf(e));
+    }
+  }
+
+  async placeEval(req: PlacementRequest): Promise<MaybeFact<PlacementEvaluation>> {
+    try {
+      const w = await this.post<WirePlaceEval>('/place_eval', this.withPlayer({
+        dimension: req.dimension, pos: req.pos, expected: req.expected, current: req.current,
+        clear_target: req.clearTarget, allow_move: req.allowMove, sneak: req.sneak,
+      }));
+      return {
+        value: {
+          dimension: w.dimension, item: w.item,
+          plans: w.plans.map((plan) => ({
+            refPos: plan.ref_pos, face: plan.face, hitUv: plan.hit_uv, lookDir: plan.look_dir, sneak: plan.sneak,
+            ...(plan.stand_at ? { standAt: plan.stand_at } : {}),
+          })),
+          ...(w.issue ? { issue: w.issue } : {}),
+        },
+        source: 'authoritative', observedTick: w.server_tick, coverage: { loaded: true, truncated: false },
       };
     } catch (e) {
       return unknown(reasonOf(e));
