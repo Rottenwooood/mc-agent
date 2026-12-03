@@ -67,19 +67,19 @@ public final class Nav {
      * @return ordered path of standable nodes, excluding {@code start}; empty if none found.
      */
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
-                                          int range, int maxNodes, double maxDist, long thinkTimeoutMs) {
+                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs) {
         return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs, 3, false);
     }
 
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
-                                          int range, int maxNodes, double maxDist, long thinkTimeoutMs,
+                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs,
                                           int maxDrop, boolean allowWater) {
         int dropLimit = Math.max(0, Math.min(4, maxDrop));
         BlockPos s = nearestStandable(level, start, 3, allowWater);
         if (s == null) {
             return List.of();
         }
-        final int goalRange = Math.max(0, range);
+        final double goalRange = Math.max(0, range);
 
         Map<Long, Node> best = new HashMap<>();
         Set<Long> closed = new HashSet<>();
@@ -169,9 +169,8 @@ public final class Nav {
         for (Node n = found; n.parent != null; n = n.parent) {
             path.add(0, n.pos);
         }
-        // If start was unstandable and nearestStandable snapped to s already within goalRange,
-        // return [s] so WalkTask still walks onto s instead of treating empty path as no_path.
-        if (path.isEmpty() && !s.equals(start)) {
+        // A cell can satisfy the search radius before the player's feet satisfy it.
+        if (path.isEmpty()) {
             path.add(s);
         }
         return path;
@@ -181,7 +180,7 @@ public final class Nav {
         return passable(level, feet, allowWater) && passable(level, feet.above(), allowWater);
     }
 
-    private static double heuristic(BlockPos a, BlockPos goal, int range) {
+    private static double heuristic(BlockPos a, BlockPos goal, double range) {
         double dx = a.getX() - goal.getX();
         double dz = a.getZ() - goal.getZ();
         double dy = a.getY() - goal.getY();

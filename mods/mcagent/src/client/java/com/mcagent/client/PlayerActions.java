@@ -411,7 +411,7 @@ private int findInventorySlot(Item item) {
 
     public ControlTask gotoTask(JsonObject args) {
         BlockPos goal = readPos(args);
-        int range = optInt(args, "range", 1);
+        double range = args.has("range") && !args.get("range").isJsonNull() ? args.get("range").getAsDouble() : 1.0;
         int maxNodes = Math.min(MAX_NODES_LIMIT,
                 Math.max(1, optInt(args, "maxNodes", DEFAULT_MAX_NODES)));
         long thinkTimeoutMs = Math.min(MAX_THINK_TIMEOUT_MS,

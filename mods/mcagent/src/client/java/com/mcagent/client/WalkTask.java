@@ -26,11 +26,12 @@ public final class WalkTask extends ControlTask {
     }
 
     private static final double MAX_DIST = 256.0;
+    private static final float MAX_PITCH_STEP = 8.0F;
 
     private final Minecraft mc;
     private final ControlledInput input;
     private final GoalSource goal;
-    private final int range;
+    private final double range;
     private final long stopAtMs;
     private final int maxNodes;
     private final long thinkTimeoutMs;
@@ -45,12 +46,12 @@ public final class WalkTask extends ControlTask {
     private int settle;
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, int range, long stopAtMs, int maxNodes, long thinkTimeoutMs) {
+                    GoalSource goal, double range, long stopAtMs, int maxNodes, long thinkTimeoutMs) {
         this(mc, input, label, budgetMs, goal, range, stopAtMs, maxNodes, thinkTimeoutMs, true, 3, false);
     }
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, int range, long stopAtMs, int maxNodes, long thinkTimeoutMs,
+                    GoalSource goal, double range, long stopAtMs, int maxNodes, long thinkTimeoutMs,
                     boolean allowSprint, int maxDrop, boolean allowWater) {
         super(label, budgetMs);
         this.mc = mc;
@@ -93,7 +94,7 @@ public final class WalkTask extends ControlTask {
         }
 
         BlockPos pblock = p.blockPosition();
-        if (Nav.dist3(pblock, target) <= Math.max(0, range)) {
+        if (arrived(p, pblock, target)) {
             input.reset();
             p.setSprinting(false);
             if (p.onGround()) {
@@ -110,7 +111,7 @@ public final class WalkTask extends ControlTask {
         settle = 0;
 
         if (path.isEmpty() || index >= path.size()) {
-            path = Nav.findPath(level, pblock, target, Math.max(0, range), maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater);
+            path = Nav.findPath(level, pblock, target, range, maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater);
             index = 0;
             nodeTicks = 0;
             if (path.isEmpty()) {
@@ -131,7 +132,7 @@ public final class WalkTask extends ControlTask {
         double dy = next.getY() - p.getY();
         // Advance only when standing near the node at its level: advancing while still
         // overhanging an upper ledge (|dy| >= 1) skips the descent step or causes bouncing.
-        if (hd < 0.7 && Math.abs(dy) < 0.7 && p.onGround()) {
+        if (index < path.size() - 1 && hd < 0.7 && Math.abs(dy) < 0.7 && p.onGround()) {
             noteMoved();
             index++;
             nodeTicks = 0;
@@ -141,15 +142,20 @@ public final class WalkTask extends ControlTask {
             nodeTicks = 0;
             recomputes++;
             path = List.of();
+            input.reset();
+            p.setSprinting(false);
             if (recomputes > 4) {
-                input.reset();
-                complete(Wire.rejected("stuck: could not reach target"));
+                complete(Wire.rejected("stalled: could not reach target"));
                 return true;
             }
             return false;
         }
 
-        Aim.look(p, next.getX() + 0.5, next.getY() + 0.5, next.getZ() + 0.5);
+        BlockPos ahead = path.get(Math.min(index + 2, path.size() - 1));
+        double lookDist = Math.max(1.5, Math.hypot(ahead.getX() + 0.5 - p.getX(), ahead.getZ() + 0.5 - p.getZ()));
+        float pitch = (float) -Math.toDegrees(Math.atan2(ahead.getY() - p.getY() - 0.25, lookDist));
+        p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, pitch - p.getXRot())));
         input.move(1.0F, 0.0F);
         // Shallow water can lift the player off its solid floor while stepping onto the bank.
         boolean stepUp = next.getY() == pblock.getY() + 1 && dy > 0.5 && hd < 1.6;
@@ -160,6 +166,14 @@ public final class WalkTask extends ControlTask {
         boolean hasRunway = (path.size() - index) >= 2 || Nav.dist3(pblock, target) >= 2.0;
         p.setSprinting(allowSprint && !inFluid && !input.jumping && dy <= 0.1 && hasRunway && p.onGround() && p.getFoodData().getFoodLevel() > 6);
         return false;
+    }
+
+    private boolean arrived(LocalPlayer player, BlockPos feet, BlockPos target) {
+        if (range == 0) return feet.equals(target);
+        double dx = player.getX() - (target.getX() + 0.5);
+        double dy = player.getY() - target.getY();
+        double dz = player.getZ() - (target.getZ() + 0.5);
+        return dx * dx + dy * dy + dz * dz <= range * range;
     }
 
     @Override
