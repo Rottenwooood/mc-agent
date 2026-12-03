@@ -654,6 +654,7 @@ export class WorldStore implements ShellSource {
     const expanded = expandBox(box, 1);
     const res = await this.snapshotBox(dimension, expanded, { includeProps: true, extended: true });
     if (isUnknown(res)) return res;
+    if (this.self?.value.dimension !== dimension) return unknown('dimension changed during extended scan');
     if (res.value.truncated) return unknown('extended scan truncated');
     const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
     const cells: ExposedCell[] = res.value.cells

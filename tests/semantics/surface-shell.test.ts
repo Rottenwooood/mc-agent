@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { HazardRegistry, SurfaceShell } from '@mc-agent/world/v2';
 import type { Box, MaybeFact, TagTable } from '@mc-agent/schema';
 import type { ExposedCell, ShellSnapshot, ShellSource } from '@mc-agent/world/v2';
@@ -49,6 +49,27 @@ function floor(): Map<string, ExposedCell> {
 }
 
 describe('SurfaceShell', () => {
+  it('coalesces and throttles empty snapshots without rejecting observed air', async () => {
+    const source = new FakeSource(new Map());
+    const shell = new SurfaceShell(source, 'minecraft:the_nether');
+    const time = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      const first = shell.recenter([0, 64, 0]);
+      expect(shell.recenter([1, 64, 0])).toBe(first);
+      expect(await first).toBe(false);
+      expect(shell.ready).toBe(false);
+      expect(await shell.recenter([1, 64, 0])).toBe(false);
+      expect(source.requests).toHaveLength(1);
+      source.set(new Map([['1,64,0', { pos: [1, 64, 0], spec: { id: 'minecraft:air' }, faces: [] }]]));
+      time.mockReturnValue(1200);
+      expect(await shell.recenter([1, 64, 0])).toBe(true);
+      expect(shell.ready).toBe(true);
+      expect(shell.size).toBe(0);
+      expect(shell.airAt([1, 64, 0])?.id).toBe('minecraft:air');
+    } finally {
+      time.mockRestore();
+    }
+  });
   it('fills from an exposed scan, exposes faces and patches a changed cell', async () => {
     const source = new FakeSource(floor());
     const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 5 });

@@ -101,10 +101,11 @@ export class ObservationProjector {
       (detail === 'brief' ? LOOK_DEFAULTS.briefRadius : detail === 'standard' ? LOOK_DEFAULTS.standardRadius : LOOK_DEFAULTS.voxelRadius);
     const height = params.height ?? LOOK_DEFAULTS.voxelHeight;
     const center = self.feetCell;
-    const vertical = detail === 'voxel' ? height : detail === 'brief' ? 12 : 8;
+    const vertical = detail === 'brief' ? 12 : 8;
+    const yBottom = center[1] - (detail === 'voxel' ? Math.floor((height - 1) / 2) : vertical);
     const box: Box = {
-      min: [center[0] - radius, center[1] - vertical, center[2] - radius],
-      max: [center[0] + radius, center[1] + vertical, center[2] + radius],
+      min: [center[0] - radius, yBottom, center[2] - radius],
+      max: [center[0] + radius, detail === 'voxel' ? yBottom + height - 1 : center[1] + vertical, center[2] + radius],
     };
     const shellRadius = this.store.activeShell?.radius ?? 24;
     const fact = await this.store.readCells(box, { allowExtended: radius > shellRadius });
@@ -114,7 +115,13 @@ export class ObservationProjector {
     const base = { detail, tick: fact.value.tick, radius, height: detail === 'voxel' ? height : undefined, extended: fact.value.extended, cells: cells.length };
     if (detail === 'brief') return { value: this._brief(self, cells, base, params.maxChars ?? LOOK_DEFAULTS.briefMaxChars), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
     if (detail === 'voxel') return { value: this._voxel(self, cells, fact.value.air ?? [], box, radius, height, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
-    const identityCells = this.store.activeShell?.ready ? this.store.activeShell.all() : [];
+    const shell = this.store.activeShell;
+    let identityCells = shell?.ready ? shell.all() : [];
+    if (fact.value.extended) {
+      const byPos = new Map(identityCells.map((cell) => [key(cell.pos), cell]));
+      for (const cell of fact.value.cells) byPos.set(key(cell.pos), cell);
+      identityCells = [...byPos.values()];
+    }
     return { value: this._standard(self, cells, identityCells, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
   }
 
@@ -319,8 +326,8 @@ export class ObservationProjector {
     const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     const idToLetter = new Map<string, string>();
     const stateOverrides: VoxelStateOverride[] = [];
-    const yTop = self.feetCell[1] + height - 1;
-    const yBottom = self.feetCell[1];
+    const yTop = box.max[1];
+    const yBottom = box.min[1];
     const layers: VoxelProjection['layers'] = [];
     for (let y = yTop; y >= yBottom; y -= 1) {
       const rows: string[] = [];

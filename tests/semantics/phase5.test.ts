@@ -19,7 +19,10 @@ describe('Phase 5 contracts', () => {
     let open = true;
     const box = { min: [17, 65, 0] as const, max: [17, 66, 0] as const };
     const shell = new SurfaceShell({
-      snapshotBox: async () => fact({ tick: 100, cells: [], airSpans: open ? [[17, 0, 65, 66]] : [], truncated: false }),
+      snapshotBox: async () => fact({
+        tick: 100, cells: open ? [] : [{ pos: [1, 65, 0], spec: { id: 'minecraft:stone' }, faces: [] }],
+        airSpans: open ? [[17, 0, 65, 66]] : [], truncated: false,
+      }),
     }, 'minecraft:overworld');
     await shell.refresh([0, 64, 0]);
     expect(shell.airIn(box)).toHaveLength(2);

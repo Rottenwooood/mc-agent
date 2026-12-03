@@ -28,6 +28,7 @@ function world(): Cell[] {
     { pos: [3, 65, 0], spec: { id: 'minecraft:oak_log' } },
     { pos: [-27, 64, 0], spec: { id: 'minecraft:diamond_ore' } },
     { pos: [0, 65, 0], spec: { id: 'minecraft:air' } },
+    { pos: [0, 63, 0], spec: { id: 'minecraft:dirt' } },
   ];
   const index = new Map(cells.map((c) => [c.pos.join(','), c]));
   for (const e of extra) index.set(e.pos.join(','), e);
@@ -249,7 +250,7 @@ describe('ObservationProjector', () => {
     const wide = await projector.projectLook({ detail: 'standard', radius: 32 });
     expect(isUnknown(wide)).toBe(false);
     if (isUnknown(wide)) return;
-    expect(wide.value.text).not.toContain('obj:ore:-27,64,0');
+    expect(wide.value.text).toContain('obj:ore:-27,64,0');
     expect(store.resolveObject('obj:ore:-27,64,0:bad:bad')).toBeUndefined();
     expect(evalExpr({ query: { kind: 'object_cells', handle: 'obj:ore:-27,64,0:bad:bad' } }, { store })).toBeUndefined();
 
@@ -329,7 +330,8 @@ describe('ObservationProjector', () => {
     const voxel = await projector.projectLook({ detail: 'voxel', radius: 5, height: 3 });
     expect(isUnknown(voxel)).toBe(false);
     if (isUnknown(voxel)) return;
-    expect(voxel.value.text.split('\n').filter((line) => line.startsWith('y='))).toHaveLength(3);
+    expect(voxel.value.text.split('\n').filter((line) => line.startsWith('y='))).toEqual(['y=65', 'y=64', 'y=63']);
+    expect(voxel.value.text).toContain('dirt');
     expect(voxel.value.text).toContain('legend:');
     expect(voxel.value.text).toContain('#');
     expect(voxel.value.text).toContain('stateOverrides:');
@@ -342,8 +344,22 @@ describe('ObservationProjector', () => {
     expect(layerStart).toBeGreaterThan(0);
     expect(lines[layerStart + 1]?.[2]).toBe('#');
     expect(lines[layerStart + 6]?.[7]).toBe('.');
+    const even = await projector.projectLook({ detail: 'voxel', radius: 2, height: 4 });
+    expect(isUnknown(even) ? [] : even.value.text.split('\n').filter((line) => line.startsWith('y=')))
+      .toEqual(['y=66', 'y=65', 'y=64', 'y=63']);
     bus.stop();
     store.stop();
+  });
+
+  it('projects filtered objects from outside the active shell', async () => {
+    const { bus, store, projector } = await make();
+    try {
+      const result = await projector.projectLook({ detail: 'standard', radius: 28, filter: { kind: 'block', id: 'minecraft:diamond_ore' } });
+      expect(result).toMatchObject({ value: { extended: true, text: expect.stringContaining('-27,64,0') } });
+    } finally {
+      bus.stop();
+      store.stop();
+    }
   });
 
   it('keeps the whole HUD within budget even with one long alert', async () => {

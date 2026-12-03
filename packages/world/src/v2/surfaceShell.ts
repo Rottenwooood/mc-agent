@@ -30,6 +30,8 @@ export class SurfaceShell {
   private tick = 0;
   private generation = 0;
   private syncChain: Promise<unknown> = Promise.resolve();
+  private recentering?: Promise<boolean>;
+  private retryAfter = 0;
 
   private pending: Vec3[] = [];
   private scheduled = false;
@@ -131,13 +133,19 @@ export class SurfaceShell {
    * reuses memory, while a chunk crossing fills the difference against actual coverage.
    */
   recenter(center: Vec3): Promise<boolean> {
+    if (this.recentering) return this.recentering;
+    if (!this.valid && Date.now() < this.retryAfter) return Promise.resolve(false);
     if (this.connected && this.requestedCenter) {
       const [x, y, z] = this.requestedCenter;
       if (Math.abs(x - center[0]) < 4 && y === center[1] && Math.abs(z - center[2]) < 4 &&
           this.valid) return Promise.resolve(this.ready);
     }
     this.requestedCenter = center;
-    const run = this.syncChain.then(() => this.doRecenter(center));
+    const run = this.syncChain.then(() => this.doRecenter(center)).finally(() => {
+      this.recentering = undefined;
+      this.retryAfter = this.valid ? 0 : Date.now() + 200;
+    });
+    this.recentering = run;
     this.syncChain = run.catch(() => {});
     return run;
   }
@@ -167,7 +175,8 @@ export class SurfaceShell {
       if (!this.scheduled && !this.flushing) this.releaseIdle();
     }
     if (generation !== this.generation) return false;
-    if (isUnknown(res) || res.value.truncated) {
+    if (isUnknown(res) || res.value.truncated ||
+        (res.value.cells.length === 0 && !res.value.airSpans?.length)) {
       this.valid = false;
       this.coverage = null;
       this.cells.clear();
