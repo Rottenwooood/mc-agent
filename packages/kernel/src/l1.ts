@@ -393,7 +393,7 @@ export class L1Kernel {
   async walk(
     target: Target,
     range = this.cfg.walkRange,
-    opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget },
+    opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget; until?: Expr },
   ): Promise<ActionResult> {
     const pos = resolveTarget(this.deps.store, target);
     if (!pos) return this.fail('body.motion.walk', 'precondition_failed', 'target not resolved');
@@ -410,7 +410,7 @@ export class L1Kernel {
     }
     return this.bodyAction('body.motion.walk', 3, 'walk', false, 'motion', async (signal) =>
       this.deps.body.motion.walk(pos, { range: Math.max(0, range), ...search, profile, signal }),
-    undefined, undefined, 'generic', opts?.budget);
+    undefined, opts?.until, 'generic', opts?.budget);
   }
 
   async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr, budget?: ActionBudget): Promise<ActionResult> {

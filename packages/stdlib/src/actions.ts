@@ -3,6 +3,7 @@ import type {
   ActionResult,
   AmbientHud,
   BlockSpec,
+  Expr,
   Face,
   GuardSpec,
   Hand,
@@ -1028,58 +1029,51 @@ export async function placeBlock(
   if (!AIR.has(normalizeId(current.value.id)) && !args.replaceExisting) {
     return fail(tool, hud, 'precondition_failed', 'target is occupied');
   }
-  if (args.replaceExisting && !AIR.has(normalizeId(current.value.id))) {
-    const mined = await ctx.kernel.mine(pos);
-    if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
-  }
   const selfOverlap = args.selfOverlap ?? 'retreat';
   // Standing dimensions are a conservative clearance check for smaller poses.
   const overlapsSelf = ({ pos: [x, y, z] }: SelfState): boolean =>
     x + 0.3 > pos[0] && x - 0.3 < pos[0] + 1
     && y + 1.8 > pos[1] && y < pos[1] + 1
     && z + 0.3 > pos[2] && z - 0.3 < pos[2] + 1;
+  const horizontal: Partial<Record<string, Vec3>> = {
+    north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0],
+  };
+  const facing = horizontal[blockSpec.props?.facing ?? ''];
+  const stanceOk = (state: SelfState): boolean => {
+    if (overlapsSelf(state)) return false;
+    if (!facing) return true;
+    const dx = pos[0] + 0.5 - state.pos[0];
+    const dz = pos[2] + 0.5 - state.pos[2];
+    const along = dx * facing[0] + dz * facing[2];
+    const lateral = Math.abs(dx * facing[2] - dz * facing[0]);
+    return along >= 0.8 && along > lateral;
+  };
   const self = ctx.store.self?.value;
-  if (self && overlapsSelf(self)) {
-    if (selfOverlap === 'abort') {
-      return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
+  if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
+  if (!stanceOk(self)) {
+    if (args.autoApproach === false || (selfOverlap === 'abort' && overlapsSelf(self))) {
+      return fail(tool, hud, 'precondition_failed', 'no safe placement stance at the current position');
     }
-    const retreats: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
-    let cleared = false;
+    const retreats: Vec3[] = facing
+      ? [1, 2, 3].flatMap((dist): Vec3[] => (dist === 1 ? [0] : [0, -1, 1]).map((side) =>
+          [-dist * facing[0] + side * facing[2], 0, -dist * facing[2] - side * facing[0]]))
+      : [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]];
     for (const d of retreats) {
-      const r = await ctx.kernel.walk({ kind: 'cell', pos: [pos[0] + d[0], pos[1], pos[2] + d[2]] }, 0.45);
-      if (ctx.signal.aborted) return r;
-      if (!succeeded(r)) continue;
-      // The movement receipt can precede the final few inertia ticks.
-      const deadline = Date.now() + 400;
-      do {
-        const now = ctx.store.self?.value;
-        if (now && !overlapsSelf(now)) { cleared = true; break; }
-        checkActive(ctx);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      } while (Date.now() < deadline);
-      if (cleared) break;
+      const walked = await ctx.kernel.walk({ kind: 'cell', pos: [pos[0] + d[0], pos[1], pos[2] + d[2]] }, 0.2);
+      if (ctx.signal.aborted || walked.controlStatus === 'interrupted' || walked.controlStatus === 'cancelled') return { ...walked, tool };
+      const now = ctx.store.self?.value;
+      if (now && stanceOk(now)) break;
     }
-    if (!cleared) return fail(tool, hud, 'precondition_failed', 'player occupies target cell and cannot retreat');
+    const now = ctx.store.self?.value;
+    if (!now || !stanceOk(now)) return fail(tool, hud, 'no_path', 'cannot reach a safe placement stance');
   }
-
-  if (blockSpec.props?.facing) {
-    const horizontal: Record<string, Vec3> = {
-      north: [0, 0, -1], south: [0, 0, 1], west: [-1, 0, 0], east: [1, 0, 0],
-    };
-    const d = horizontal[blockSpec.props.facing];
-    if (d) {
-      // Player look direction determines the placed stair's facing; stand on the
-      // opposite side so the look ray points along the requested facing.
-      const stand: Vec3 = [pos[0] - d[0], pos[1], pos[2] - d[2]];
-      const walked = await ctx.kernel.walk({ kind: 'cell', pos: stand }, 0.45);
-      if (!succeeded(walked)) return fail(tool, hud, walked.reason ?? 'no_path', walked.reasonDetail ?? 'cannot stand opposite desired facing');
-      const deadline = Date.now() + 1500;
-      while (Date.now() < deadline) {
-        const sNow = ctx.store.self?.value;
-        if (sNow && sNow.feetCell[0] === stand[0] && sNow.feetCell[1] === stand[1] && sNow.feetCell[2] === stand[2]) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-    }
+  const targetNow = ctx.store.blockAt(pos);
+  if (isUnknown(targetNow)) return fail(tool, hud, 'insufficient_evidence', targetNow.reason);
+  if (matchBlockSpec(targetNow.value, blockSpec)) return noOp(tool, hud, { resolvedPos: pos });
+  if (!AIR.has(normalizeId(targetNow.value.id))) {
+    if (!args.replaceExisting) return fail(tool, hud, 'precondition_failed', 'target is occupied');
+    const mined = await ctx.kernel.mine(pos);
+    if (!succeeded(mined)) return fail(tool, mined.hud, mined.reason ?? 'effect_not_observed', mined.reasonDetail ?? 'could not clear target');
   }
   const item = normalizeId(blockSpec.id);
   const inv = inventory(ctx);
@@ -1111,7 +1105,7 @@ export async function placeBlock(
   const uv: [number, number] = half === 'top' ? [0.5, 0.8] : half === 'bottom' ? [0.5, 0.2] : [0.5, 0.5];
   const sneak = args.sneak ?? true;
   const placementSelf = ctx.store.self?.value;
-  if (placementSelf && overlapsSelf(placementSelf)) return fail(tool, hud, 'precondition_failed', 'player occupies target cell');
+  if (!placementSelf || !stanceOk(placementSelf)) return fail(tool, hud, 'precondition_failed', 'safe placement stance lost');
   const placed = await ctx.kernel.useBlock(ref.pos, ref.face, { hitUv: uv, sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
   const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, blockSpec), 1500);
@@ -2110,20 +2104,37 @@ export async function collect(
     .sort((a, b) => Math.hypot(a.pos[0] - self.pos[0], a.pos[2] - self.pos[2]) - Math.hypot(b.pos[0] - self.pos[0], b.pos[2] - self.pos[2]))
     .slice(0, max);
   const unreachable: Array<{ id: number; item: string; pos: Vec3 }> = [];
+  const accounted = new Map<string, number>();
+  for (const drop of drops) {
+    if (drop.itemDrop) accounted.set(drop.itemDrop.item, itemCount(inventory(ctx), drop.itemDrop.item));
+  }
   let picked = 0;
   for (const drop of drops) {
+    checkActive(ctx);
     const item = drop.itemDrop?.item ?? '';
-    const before = item ? itemCount(inventory(ctx), item) : 0;
-    const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(drop.pos[0]), Math.floor(drop.pos[1]), Math.floor(drop.pos[2])] }, 0.6);
-    if (!succeeded(walked)) {
-      unreachable.push({ id: drop.id, item, pos: drop.pos });
-      continue;
+    const present = ctx.store.entities.get(drop.id);
+    const before = present ? itemCount(inventory(ctx), item) : (accounted.get(item) ?? 0);
+    const gained = (inv: InvItemStack[]): boolean => itemCount(inv, item) > before;
+    if (present && !gained(inventory(ctx))) {
+      const until: Expr = { op: 'or', args: [
+        { op: '>', args: [{ query: { kind: 'inv_count', item } }, before] },
+        { op: 'not', args: [{ query: { kind: 'entity_alive', entityId: drop.id } }] },
+      ] };
+      const [x, y, z] = present.pos;
+      const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(x), Math.floor(y), Math.floor(z)] }, 0.6, { until });
+      if (walked.controlStatus === 'cancelled' || walked.controlStatus === 'interrupted') return { ...walked, tool };
+      if (!succeeded(walked) && !gained(inventory(ctx)) && ctx.store.entities.has(drop.id)) {
+        unreachable.push({ id: drop.id, item, pos: drop.pos });
+        continue;
+      }
     }
-    const got = item ? await waitInventory(ctx, (inv) => itemCount(inv, item) > before, 1000) : false;
+    const got = item && (gained(inventory(ctx)) || await waitInventory(ctx, gained, 1000));
+    checkActive(ctx);
     if (!got) {
       unreachable.push({ id: drop.id, item, pos: drop.pos });
       continue;
     }
+    accounted.set(item, before + Math.min(drop.itemDrop?.count ?? 1, itemCount(inventory(ctx), item) - before));
     picked += 1;
   }
   if (picked === 0) return noOp(tool, hud, { picked, unreachableDrops: unreachable });

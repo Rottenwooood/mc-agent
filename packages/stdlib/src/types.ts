@@ -1,4 +1,5 @@
 import type {
+  Expr,
   ActionBudget,
   ActionResult,
   AmbientHud,
@@ -38,7 +39,7 @@ export interface StdlibKernel {
   inspect(target: unknown): ActionResult;
   raycast(opts?: { maxDistance?: number }): Promise<ActionResult>;
   recipes(item: string, opts?: RecipeQuery & PlanRecipeOptions): Promise<ActionResult>;
-  walk(target: Target, range?: number, opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget }): Promise<ActionResult>;
+  walk(target: Target, range?: number, opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget; until?: Expr }): Promise<ActionResult>;
   aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult>;
   mine(pos: Vec3, face?: Face, budget?: ActionBudget): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;

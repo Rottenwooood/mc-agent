@@ -120,7 +120,7 @@ class FakeStore {
   raycast(): Promise<MaybeFact<unknown>> {
     return Promise.resolve({ value: {}, source: 'authoritative', observedTick: 100, coverage: { loaded: true, truncated: false } });
   }
-  entityList(): [] { return []; }
+  entityList(): import('@mc-agent/schema').EntityFact[] { return [...this.entities.values()]; }
   inventoryCounts(): Map<string, number> { return new Map(); }
   constructor(inv: InvItemStack[]) {
     this.inventory = { value: inv };
@@ -1511,6 +1511,42 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const result = await stdlib.invoke('act.block.place', { target: { kind: 'cell', pos: [8, 64, 0] }, block: { id: 'minecraft:stone' } });
     expect(result.effectStatus).toBe('no_op');
     expect(kernel.walked).toHaveLength(0);
+  });
+
+  it('does not click a facing-sensitive placement until observed standing room is safe', async () => {
+    const store = new FakeStore([{ invSlot: 0, item: 'minecraft:oak_stairs', count: 1 }]);
+    const kernel = new WalkRecordKernel(store);
+    store.blocks.set('0,63,0', { id: 'minecraft:stone' });
+    kernel.useBlock = async () => { throw new Error('must not click from inside the placement cell'); };
+    const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+    const args = { target: { kind: 'cell', pos: [0, 64, 0] }, block: { id: 'minecraft:oak_stairs', props: { facing: 'north' } } };
+    expect((await stdlib.invoke('act.block.place', { ...args, autoApproach: false })).reason).toBe('precondition_failed');
+    expect(kernel.walked).toHaveLength(0);
+    expect((await stdlib.invoke('act.block.place', args)).reason).toBe('no_path');
+    expect(kernel.walked[0]).toEqual([0, 64, 1]);
+    expect(kernel.walked.every((pos) => pos[2] > 0)).toBe(true);
+  });
+
+  it('stops tracking a disappearing drop but credits it only with an inventory gain', async () => {
+    for (const gained of [true, false]) {
+      const store = new FakeStore([]);
+      store.entities.set(7, {
+        id: 7, type: 'minecraft:item', pos: [2.5, 64, 0.5], vel: [0, 0, 0],
+        yaw: 0, pitch: 0, hostile: false, projectile: false, onGround: true,
+        itemDrop: { item: 'minecraft:dirt', count: 1 },
+      });
+      const kernel = new WalkRecordKernel(store);
+      kernel.walk = (async (_target, range, opts) => {
+        expect(range).toBe(0.6);
+        expect(opts?.until?.args[1]).toEqual({ op: 'not', args: [{ query: { kind: 'entity_alive', entityId: 7 } }] });
+        store.entities.delete(7);
+        if (gained) store.inventory.value.push({ invSlot: 0, item: 'minecraft:dirt', count: 1 });
+        return actionOk('body.motion.walk');
+      }) as typeof kernel.walk;
+      const stdlib = new StdlibActions(kernel as never, store as unknown as WorldStore);
+      const result = await stdlib.invoke('act.inv.collect', { radius: 8 });
+      expect(result).toMatchObject({ effectStatus: gained ? 'pass' : 'no_op', data: { picked: gained ? 1 : 0 } });
+    }
   });
 
   it('rejects out-of-reach placement with autoApproach disabled before clearing or using the block', async () => {
