@@ -136,29 +136,53 @@ const stairForward: Expr = { var: 'b.fwd' };
 const stairSides: Expr[] = [{ var: 'b.right' }, { op: 'vec_scale', args: [{ var: 'b.right' }, -1] }];
 const stairOffset = (pos: Expr, offset: Expr): Expr => ({ op: 'vec_add', args: [pos, offset] });
 const stairUp: Expr = { var: 'b.up' };
+const stairTwoUp: Expr = { op: 'vec_scale', args: [stairUp, 2] };
+const stairNotKnownAir = (pos: Expr): Expr => ({
+  op: '==',
+  args: [{ op: 'coalesce', args: [{ query: { kind: 'block_prop', pos, prop: 'is_air' } }, false] }, false],
+});
+const stairUnderCeiling: Expr = stairNotKnownAir(stairOffset(stairFeet, stairTwoUp));
 const stairAirPair = (pos: Expr): Expr => ({
   op: 'and',
   args: [pos, stairOffset(pos, stairUp)].map((cell) => ({ query: { kind: 'block_prop', pos: cell, prop: 'is_air' } })),
 });
+const stairCoveredAirPair = (pos: Expr): Expr => ({
+  op: 'and',
+  args: [
+    stairAirPair(pos),
+    { op: 'or', args: [stairUnderCeiling, stairNotKnownAir(stairOffset(pos, stairTwoUp))] },
+  ],
+});
 const stairCave: Expr = {
   op: 'or',
   args: [
-    ...stairSides.flatMap((direction) => {
-      const side = stairOffset(stairFeet, direction);
-      return [stairAirPair(side), stairAirPair(stairOffset(side, stairUp))];
-    }),
-    ...[stairForward, ...stairSides].flatMap((direction) => {
-      const entry = stairOffset(nextStairFeet, direction);
-      return [stairAirPair(entry), stairAirPair(stairOffset(entry, stairUp)), stairAirPair(stairOffset(stairOffset(entry, stairUp), stairUp))];
-    }),
-    // The normal cut creates this front pair. Only count it before cutting from this stance.
     {
-      op: 'and', args: [
-        { op: 'not', args: [{ op: 'contains', args: [{ array: [{ var: 'cutFrom' }] }, stairFeet] }] },
-        stairAirPair(stairOffset(stairFeet, stairForward)),
+      op: 'and',
+      args: [
+        stairUnderCeiling,
+        {
+          op: 'or',
+          args: [
+            ...stairSides.flatMap((direction) => {
+              const side = stairOffset(stairFeet, direction);
+              return [stairAirPair(side), stairAirPair(stairOffset(side, stairUp))];
+            }),
+            // The normal cut creates this front pair. Only count it before cutting from this stance.
+            {
+              op: 'and', args: [
+                { op: 'not', args: [{ op: 'contains', args: [{ array: [{ var: 'cutFrom' }] }, stairFeet] }] },
+                stairAirPair(stairOffset(stairFeet, stairForward)),
+              ],
+            },
+            stairAirPair(stairOffset(stairOffset(stairFeet, stairForward), stairUp)),
+          ],
+        },
       ],
     },
-    stairAirPair(stairOffset(stairOffset(stairFeet, stairForward), stairUp)),
+    ...[stairForward, ...stairSides].flatMap((direction) => {
+      const entry = stairOffset(nextStairFeet, direction);
+      return [stairCoveredAirPair(entry), stairCoveredAirPair(stairOffset(entry, stairUp)), stairCoveredAirPair(stairOffset(stairOffset(entry, stairUp), stairUp))];
+    }),
   ],
 };
 

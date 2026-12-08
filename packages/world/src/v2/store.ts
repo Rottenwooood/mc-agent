@@ -691,7 +691,17 @@ export class WorldStore implements ShellSource {
     return this.port.recipes(item, opts);
   }
 
+  /**
+   * Authoritative placement rule query bound to epoch, dimension, target BlockSpec, and stance;
+   * retries transient observation drift during `/place_eval` and fails closed on persistent churn.
+   */
   async placeCapability(req: Omit<PlacementRequest, 'dimension' | 'current'>): Promise<MaybeFact<PlacementEvaluation>> {
+    return this.retryTransient('placement observation changed during place_eval', () => this.evalPlaceCapabilityOnce(req));
+  }
+
+  private async evalPlaceCapabilityOnce(
+    req: Omit<PlacementRequest, 'dimension' | 'current'>,
+  ): Promise<MaybeFact<PlacementEvaluation>> {
     const self = this.selfFact?.value;
     if (!self || !this.isFresh()) return unknown('placement observation is stale');
     const current = this.blockAt(req.pos);
@@ -736,14 +746,18 @@ export class WorldStore implements ShellSource {
   async toolCapability(
     targets: ReadonlyArray<Vec3 | { pos: Vec3; expected?: BlockSpec }>,
   ): Promise<MaybeFact<ToolCapabilityFact>> {
+    return this.retryTransient('inventory changed during tool_eval', () => this.evalToolCapabilityOnce(targets));
+  }
+
+  private async retryTransient<T>(transientReason: string, op: () => Promise<MaybeFact<T>>): Promise<MaybeFact<T>> {
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const res = await this.evalToolCapabilityOnce(targets);
-      if (!isUnknown(res) || res.reason !== 'inventory changed during tool_eval' || attempt === 3) {
+      const res = await op();
+      if (!isUnknown(res) || res.reason !== transientReason || attempt === 3) {
         return res;
       }
       await new Promise((r) => setTimeout(r, 50));
     }
-    return unknown('inventory changed during tool_eval');
+    return unknown(transientReason);
   }
 
   private async evalToolCapabilityOnce(

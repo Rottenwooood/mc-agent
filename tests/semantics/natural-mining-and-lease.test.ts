@@ -374,4 +374,60 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
       w.bus.stop();
     }
   });
+
+  it('placeCapability retries transient position drift during place_eval and fails closed if drift persists', async () => {
+    const blocks = new Map<string, BlockSpec>([
+      ['0,63,0', { id: 'minecraft:stone' }],
+      ['0,64,0', { id: 'minecraft:air' }],
+      ['0,65,0', { id: 'minecraft:air' }],
+      ['1,64,0', { id: 'minecraft:air' }],
+    ]);
+    const w = await buildUndergroundWorld(blocks, [0, 64, 0]);
+    try {
+      let calls = 0;
+      let forceDrift = false;
+      let x = 0.5;
+      w.port.placeEvalHandler = async (req) => {
+        calls += 1;
+        if (calls === 1 || forceDrift) {
+          x += 0.25;
+          w.port.frames.push({
+            kind: 'self_tick',
+            seq: 100 + calls,
+            tick: 200 + calls,
+            dimension: 'minecraft:overworld',
+            self: selfState({ pos: [x, 64, 0.5], feetCell: [0, 64, 0], onGround: true }),
+          });
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return fact({
+          dimension: req.dimension,
+          item: 'minecraft:cobblestone',
+          plans: [{ refPos: [0, 63, 0], face: 'up', hitUv: [0.5, 0.5], sneak: true, lookDir: 'east' }],
+        });
+      };
+
+      const recovered = await w.store.placeCapability({
+        pos: [1, 64, 0],
+        expected: { id: 'minecraft:cobblestone' },
+        clearTarget: false,
+        allowMove: false,
+        sneak: true,
+      });
+      expect('reason' in recovered).toBe(false);
+      expect(calls).toBe(2);
+
+      forceDrift = true;
+      const persistent = await w.store.placeCapability({
+        pos: [1, 64, 0],
+        expected: { id: 'minecraft:cobblestone' },
+        clearTarget: false,
+        allowMove: false,
+        sneak: true,
+      });
+      expect('reason' in persistent && persistent.reason).toBe('placement observation changed during place_eval');
+    } finally {
+      w.bus.stop();
+    }
+  });
 });

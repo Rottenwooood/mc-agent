@@ -39,3 +39,6 @@ exports/
 
 # Per-round review diffs
 /diffs/
+
+# Local Antigravity workspace plugin config
+.agents/

@@ -131,6 +131,35 @@ describe('S15 batch3 staircase floor resample', () => {
       world.store.stop();
     }
   });
+
+  it('does not trip open_cavity on open-sky air when starting staircase_down at the surface', async () => {
+    const world = kernelWorld();
+    const air = (pos: Vec3) => {
+      const existing = world.cells.findIndex((cell) => cell.pos.join(',') === pos.join(','));
+      if (existing >= 0) world.cells.splice(existing, 1);
+      world.cells.push({ pos, spec: { id: 'minecraft:air' }, exposed: true, solid: false });
+    };
+    for (let x = -1; x <= 2; x++) {
+      for (let z = -1; z <= 1; z++) {
+        for (let y = 65; y <= 68; y++) air([x, y, z]);
+      }
+    }
+    air([1, 64, 0]);
+    air([0, 64, -1]);
+    air([0, 64, 1]);
+    await world.store.bootstrap();
+    const step = STDLIB_FLOWS['lib.std.staircase_down'].steps.find((stmt) => stmt.op === 'guard');
+    if (step?.op !== 'guard') throw new Error('expected staircase guard scope');
+    const cave = step.invariants.find((guard) => 'id' in guard && guard.id === 'open_cavity');
+    if (!cave || !('when' in cave)) throw new Error('missing cavity guard');
+    const vars = new Map<string, unknown>([['stopOnCave', true], ['cutFrom', []], ['b', { fwd: [1, 0, 0], right: [0, 0, 1], up: [0, 1, 0] }]]);
+    try {
+      expect(evalTri(cave.when, { store: world.store, vars })).not.toBe(false);
+    } finally {
+      world.bus.stop();
+      world.store.stop();
+    }
+  });
   it('reads the newly exposed floor from the same delayed patch before walking', async () => {
     const out = await run((world) => {
       const original = world.port.snapshotHandler;
