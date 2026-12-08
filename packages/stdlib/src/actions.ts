@@ -1134,7 +1134,7 @@ export async function mineBlock(
     if (best.invSlot !== null && (cap.requiresCorrectToolForDrops || best.baseDestroySpeed > handSpeed)) {
       const slotStack = capFact.value.inventory.find((s) => s.invSlot === best.invSlot);
       if (!slotStack) return fail(tool, hud, 'insufficient_evidence', `evaluated slot ${best.invSlot} missing from inventory`);
-      const equipped = await equip(ctx, { item: slotStack.item, dest: 'hand', invSlot: best.invSlot, bestFor: { kind: 'cell', pos } });
+      const equipped = await equip(ctx, { item: slotStack.item, dest: 'hand', invSlot: best.invSlot });
       if (!succeeded(equipped)) return equipped;
     }
   }

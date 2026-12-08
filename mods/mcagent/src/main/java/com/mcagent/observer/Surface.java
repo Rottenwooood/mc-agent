@@ -65,6 +65,23 @@ final class Surface {
         return false;
     }
 
+    /** Inclusive scan bounds covering every block that can satisfy {@link #isExposed(BlockPos)}. */
+    int[] exposedMin(int[] reqMin) {
+        return new int[] {
+                Math.max(reqMin[0], minX - 1),
+                Math.max(reqMin[1], minY - 1),
+                Math.max(reqMin[2], minZ - 1),
+        };
+    }
+
+    int[] exposedMax(int[] reqMax) {
+        return new int[] {
+                Math.min(reqMax[0], minX + width),
+                Math.min(reqMax[1], minY + height),
+                Math.min(reqMax[2], minZ + width),
+        };
+    }
+
     JsonArray airSpans(ServerLevel level, int[] min, int[] max) {
         JsonArray spans = new JsonArray();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();

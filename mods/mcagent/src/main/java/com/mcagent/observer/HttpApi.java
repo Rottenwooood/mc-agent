@@ -301,29 +301,35 @@ public final class HttpApi {
             JsonArray blocks = new JsonArray();
             boolean extended = req.has("extended") && req.get("extended").getAsBoolean();
             Surface surface = player != null && player.serverLevel() == level ? Surface.of(player, extended ? 48 : Surface.RADIUS) : null;
-            outer:
-            for (BlockPos pos : BlockPos.betweenClosed(min[0], min[1], min[2], max[0], max[1], max[2])) {
-                BlockState st = level.getBlockState(pos);
-                if (st.isAir()) {
-                    continue;
+            if (surface != null) {
+                int[] scanMin = surface.exposedMin(min);
+                int[] scanMax = surface.exposedMax(max);
+                if (scanMin[0] <= scanMax[0] && scanMin[1] <= scanMax[1] && scanMin[2] <= scanMax[2]) {
+                    outer:
+                    for (BlockPos pos : BlockPos.betweenClosed(scanMin[0], scanMin[1], scanMin[2], scanMax[0], scanMax[1], scanMax[2])) {
+                        BlockState st = level.getBlockState(pos);
+                        if (st.isAir()) {
+                            continue;
+                        }
+                        if (!surface.isExposed(pos)) {
+                            continue;
+                        }
+                        String id = JsonViews.blockId(st);
+                        if (!blockFilter.isEmpty() && !blockFilter.contains(id)) {
+                            continue;
+                        }
+                        if (emitted >= maxItems) {
+                            truncated = true;
+                            break outer;
+                        }
+                        JsonObject b = new JsonObject();
+                        b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
+                        b.add("spec", JsonViews.spec(level, pos, st, includeProps));
+                        b.addProperty("exposed", true);
+                        blocks.add(b);
+                        emitted += 1;
+                    }
                 }
-                if (surface == null || !surface.isExposed(pos)) {
-                    continue;
-                }
-                String id = JsonViews.blockId(st);
-                if (!blockFilter.isEmpty() && !blockFilter.contains(id)) {
-                    continue;
-                }
-                if (emitted >= maxItems) {
-                    truncated = true;
-                    break outer;
-                }
-                JsonObject b = new JsonObject();
-                b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
-                b.add("spec", JsonViews.spec(level, pos, st, includeProps));
-                b.addProperty("exposed", true);
-                blocks.add(b);
-                emitted += 1;
             }
             if (blockFilter.isEmpty()) {
                 out.add("air_spans", surface == null ? new JsonArray() : surface.airSpans(level, min, max));
@@ -335,7 +341,7 @@ public final class HttpApi {
         if (loaded && want.contains("entities")) {
             JsonArray ents = new JsonArray();
             AABB aabb = new AABB(min[0], min[1], min[2], max[0] + 1.0, max[1] + 1.0, max[2] + 1.0);
-            List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb);
+            List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb, e -> e != player && e.isAlive());
             int n = 0;
             for (Entity e : list) {
                 if (n >= maxItems) {

@@ -137,7 +137,7 @@ export class SurfaceShell {
     if (!this.valid && Date.now() < this.retryAfter) return Promise.resolve(false);
     if (this.connected && this.requestedCenter) {
       const [x, y, z] = this.requestedCenter;
-      if (Math.abs(x - center[0]) < 4 && y === center[1] && Math.abs(z - center[2]) < 4 &&
+      if (Math.abs(x - center[0]) < 4 && Math.abs(y - center[1]) <= 2 && Math.abs(z - center[2]) < 4 &&
           this.valid) return Promise.resolve(this.ready);
     }
     this.requestedCenter = center;

@@ -18,8 +18,10 @@ async function request<T>(url: string, init: RequestInit, what: string, opts: Ht
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
+  let raw: string;
   try {
     res = await fetch(url, { ...init, signal: controller.signal });
+    raw = await res.text();
   } catch (e) {
     const err = e as Error;
     if (err.name === 'AbortError') throw new TimeoutPortError(what, timeoutMs);
@@ -27,7 +29,6 @@ async function request<T>(url: string, init: RequestInit, what: string, opts: Ht
   } finally {
     clearTimeout(timer);
   }
-  const raw = await res.text();
   let body: unknown;
   try {
     body = raw ? JSON.parse(raw) : undefined;

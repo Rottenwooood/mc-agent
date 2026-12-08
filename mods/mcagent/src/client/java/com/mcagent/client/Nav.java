@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Bounded A* over the client's loaded chunks, producing a walking path on standable surfaces.
@@ -74,6 +76,16 @@ public final class Nav {
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
                                           double range, int maxNodes, double maxDist, long thinkTimeoutMs,
                                           int maxDrop, boolean allowWater) {
+        return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs, maxDrop, allowWater, null, null);
+    }
+
+    public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
+                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs,
+                                          int maxDrop, boolean allowWater,
+                                          BooleanSupplier cancelled, AtomicBoolean timedOut) {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return List.of();
+        }
         int dropLimit = Math.max(0, Math.min(4, maxDrop));
         BlockPos s = nearestStandable(level, start, 3, allowWater);
         if (s == null) {
@@ -93,7 +105,11 @@ public final class Nav {
         long deadline = System.nanoTime() + Math.max(1, thinkTimeoutMs) * 1_000_000L;
         Node found = null;
         while (!open.isEmpty() && expanded < maxNodes) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                break;
+            }
             if (System.nanoTime() >= deadline) {
+                if (timedOut != null) timedOut.set(true);
                 break;
             }
             Node cur = open.poll();

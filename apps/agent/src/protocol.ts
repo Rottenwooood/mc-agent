@@ -18,7 +18,13 @@ export interface CallReq {
   args?: Record<string, unknown>;
 }
 
-export type Req = ListReq | CallReq;
+export interface CancelReq {
+  id: number;
+  op: 'cancel';
+  targetId: number;
+}
+
+export type Req = ListReq | CallReq | CancelReq;
 
 export interface ToolSummary {
   name: string;

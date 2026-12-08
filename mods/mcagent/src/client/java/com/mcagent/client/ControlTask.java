@@ -28,7 +28,7 @@ public abstract class ControlTask {
     private final long absoluteMs;
     private final long startedMs;
     private long lastProgressMs;
-    private boolean cancelled;
+    private volatile boolean cancelled;
 
     private final List<String> broken = new ArrayList<>();
     private int moved;
@@ -115,6 +115,10 @@ public abstract class ControlTask {
 
     /** Called once per client tick; return {@code true} when the task is finished. */
     public abstract boolean step();
+
+    public final void requestCancel() {
+        cancelled = true;
+    }
 
     public final void cancel() {
         if (future.isDone()) {

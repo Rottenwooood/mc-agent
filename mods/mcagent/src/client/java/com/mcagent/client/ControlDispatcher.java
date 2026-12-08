@@ -11,7 +11,7 @@ import net.minecraft.client.Minecraft;
 public final class ControlDispatcher {
 
     private final Minecraft mc;
-    private ControlTask active;
+    private volatile ControlTask active;
 
     public ControlDispatcher(Minecraft mc) {
         this.mc = mc;
@@ -31,6 +31,17 @@ public final class ControlDispatcher {
 
     public boolean busy() {
         return active != null;
+    }
+
+    /**
+     * Thread-safe signal from the socket thread so long client-thread operations (like A* pathfinding)
+     * abort immediately before the client thread gets to run {@link #cancelActive()}.
+     */
+    public void requestStop() {
+        ControlTask t = active;
+        if (t != null) {
+            t.requestCancel();
+        }
     }
 
     public void cancelActive() {

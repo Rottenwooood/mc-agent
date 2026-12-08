@@ -32,32 +32,32 @@ public final class EntityDiffTracker {
         ServerLevel level = player.serverLevel();
         List<Entity> nearby = level.getEntities(player, player.getBoundingBox().inflate(RADIUS),
                 e -> e != player && e.isAlive());
-        Map<Integer, Snap> current = new HashMap<>(nearby.size());
-        for (Entity e : nearby) {
-            current.put(e.getId(), snapshot(e, player));
-        }
-        Map<Integer, Snap> previous = snapshots.put(player.getUUID(), current);
-        if (previous == null) {
-            previous = Map.of();
-        }
+        Map<Integer, Snap> previous = snapshots.getOrDefault(player.getUUID(), Map.of());
+        Map<Integer, Snap> published = new HashMap<>(nearby.size());
 
         JsonArray spawned = new JsonArray();
         JsonArray updated = new JsonArray();
         for (Entity e : nearby) {
-            Snap now = current.get(e.getId());
+            Snap now = snapshot(e, player);
             Snap old = previous.get(e.getId());
             if (old == null) {
                 spawned.add(JsonViews.entity(e, player));
+                published.put(e.getId(), now);
             } else if (changed(old, now)) {
                 updated.add(JsonViews.entity(e, player));
+                published.put(e.getId(), now);
+            } else {
+                // Keep the last published baseline so steady sub-threshold motion accumulates.
+                published.put(e.getId(), old);
             }
         }
         JsonArray removed = new JsonArray();
         for (Integer id : previous.keySet()) {
-            if (!current.containsKey(id)) {
+            if (!published.containsKey(id)) {
                 removed.add(id);
             }
         }
+        snapshots.put(player.getUUID(), published);
         if (spawned.size() == 0 && updated.size() == 0 && removed.size() == 0) {
             return;
         }

@@ -232,7 +232,10 @@ export class ResidentRuntime {
       const motion = ['act.nav.goto', 'body.motion.walk', 'body.motion.steer', 'body.motion.track'].includes(validated.opName);
       const stream = validated.opName === 'body.motion.stream';
       if (vision && motion) void vision.markFrame().catch(() => {});
-      const result = await this.kernel.l1.runExternal(async () => await this.dispatchOp(validated.opName, validated.args, validated.report, client));
+      const result = await this.kernel.l1.runExternal(
+        async () => await this.dispatchOp(validated.opName, validated.args, validated.report, client),
+        client?.signal,
+      );
       this.kernel.l1.noteDelivery();
       const receipt: Record<string, unknown> = { ...(result as Record<string, unknown>), ...(exit?.delta ? { streamExitDelta: exit.delta } : {}) };
       const silent = /^(act\.(inv|work)\.|body\.window\.|skill\.|flow\.(?!run$))/.test(validated.opName);
@@ -310,9 +313,9 @@ export class ResidentRuntime {
       const state = await this.bodyPort.session.state();
       return { tool: opName, effectStatus: 'pass', controlStatus: 'completed', data: state, hud: this.hud() };
     }
-    if (opName.startsWith('act.')) return this.invoker.invoke(opName, args, { report });
+    if (opName.startsWith('act.')) return this.invoker.invoke(opName, args, { report, ...(client?.signal ? { signal: client.signal } : {}) });
     if (opName === 'obs.look') {
-      const res = await this.invoker.invoke(opName, args) as { effectStatus?: string; data?: Record<string, unknown> };
+      const res = await this.invoker.invoke(opName, args, client?.signal ? { signal: client.signal } : undefined) as { effectStatus?: string; data?: Record<string, unknown> };
       const agentFlows = this.activeAgentFlowNames();
       if (agentFlows.length > 0 && res?.effectStatus === 'pass' && res.data && typeof res.data === 'object') {
         const line = `active lib.agent.*: ${agentFlows.join(', ')}`;
@@ -326,7 +329,7 @@ export class ResidentRuntime {
       return res;
     }
     if (opName.startsWith('obs.') || opName.startsWith('body.') || opName.startsWith('watch.')) {
-      return this.invoker.invoke(opName, args);
+      return this.invoker.invoke(opName, args, client?.signal ? { signal: client.signal } : undefined);
     }
     if (opName === 'flow.run') {
       const params = (args.params as Record<string, unknown> | undefined) ?? {};

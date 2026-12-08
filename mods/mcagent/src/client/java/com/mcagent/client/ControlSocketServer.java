@@ -141,6 +141,7 @@ public final class ControlSocketServer {
                     }
                     // A stop is a barrier: do not read/dispatch the next request until the
                     // client thread has cancelled the active task and enqueued this ACK.
+                    dispatcher.requestStop();
                     CountDownLatch acked = new CountDownLatch(1);
                     mc.execute(() -> {
                         try {
@@ -180,6 +181,7 @@ public final class ControlSocketServer {
             }
         } finally {
             if (writer == out) writer = null;
+            dispatcher.requestStop();
             mc.execute(() -> {
                 dispatcher.cancelActive();
                 actions.stopMotion();

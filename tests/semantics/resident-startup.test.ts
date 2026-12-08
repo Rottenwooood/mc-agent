@@ -1,6 +1,8 @@
+import net from 'node:net';
 import { rmSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ActionResult, BodyPort, BodyState, MaybeFact, WorldPort, WorldSnapshot } from '@mc-agent/schema';
+import { startResident } from '../../apps/agent/src/resident.js';
 import { ResidentRuntime } from '../../apps/agent/src/runtime.js';
 import { emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 import { FakeBodyPort } from '../helpers/fakeBody.js';
@@ -169,6 +171,85 @@ describe('ResidentRuntime Phase 4A reflex admission', () => {
       release();
       await startup.catch(() => {});
       await runtime.stop();
+    }
+  });
+});
+
+describe('Resident cancel protocol', () => {
+  it('aborts an in-flight call on op:cancel without dropping the socket', async () => {
+    const self = selfState();
+    const worldPort = {
+      async health() { return { ok: true, serverTick: 100, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 }; },
+      async tags() { return fact({ blocks: {}, entities: {}, items: {} }); },
+      async snapshot() {
+        return fact(emptySnapshot({
+          serverTick: 100,
+          self,
+          inventory: [],
+          window: { windowId: 0, type: 'minecraft:inventory', carried: null, slots: [] },
+          entities: [],
+        }));
+      },
+      async events() { return { cursor: { epoch: 1, seq: 0 }, hasMore: false, events: [] }; },
+      async *stream(_cursor?: unknown, signal?: AbortSignal) {
+        if (!signal?.aborted) await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+      },
+      async raycast() { return fact({ block: undefined }); },
+      async recipes() { return fact({ recipes: [], fuelTicks: {} }); },
+    } as unknown as WorldPort;
+    const bodyPort = new FakeBodyPort();
+    const actionsPath = `/tmp/opencode/resident-cancel-actions-${process.pid}.json`;
+    const skillsPath = `/tmp/opencode/resident-cancel-skills-${process.pid}.json`;
+    const sockPath = `/tmp/opencode/resident-cancel-${process.pid}.sock`;
+    rmSync(actionsPath, { force: true });
+    rmSync(skillsPath, { force: true });
+    rmSync(sockPath, { force: true });
+    const runtime = new ResidentRuntime(worldPort, bodyPort, {
+      username: 'CancelBot', actionsPath, skillsPath, freshnessMs: 5000,
+    });
+    const res = await startResident({ runtime, sockPath, startRuntime: true });
+    try {
+      await sleep(80);
+      bodyPort.holdOpen = true;
+      const sock = net.createConnection(sockPath);
+      sock.setEncoding('utf8');
+      const messages: Array<Record<string, unknown>> = [];
+      let buf = '';
+      sock.on('data', (d) => {
+        buf += d;
+        let idx: number;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+        }
+      });
+      await new Promise<void>((resolve) => sock.once('connect', () => resolve()));
+      sock.write(JSON.stringify({
+        id: 1,
+        op: 'call',
+        name: 'body__motion',
+        args: { op: 'steer', args: { controls: { forward: true }, ticks: 50 } },
+      }) + '\n');
+      await sleep(30);
+      sock.write(JSON.stringify({ id: 2, op: 'cancel', targetId: 1 }) + '\n');
+      await sleep(120);
+      sock.write(JSON.stringify({ id: 3, op: 'list' }) + '\n');
+      await sleep(40);
+      sock.destroy();
+
+      const callReply = messages.find((m) => m.id === 1) as { ok: boolean; result: { controlStatus: string } } | undefined;
+      const cancelReply = messages.find((m) => m.id === 2);
+      const listReply = messages.find((m) => m.id === 3);
+      expect(cancelReply).toEqual({ id: 2, ok: true });
+      expect(callReply?.ok).toBe(true);
+      expect(callReply?.result.controlStatus).toBe('cancelled');
+      expect(listReply?.ok).toBe(true);
+    } finally {
+      bodyPort.holdOpen = false;
+      bodyPort.release();
+      await res.close();
+      rmSync(sockPath, { force: true });
     }
   });
 });

@@ -108,6 +108,7 @@ export class WorldStore implements ShellSource {
   private epoch = 0;
   private droppedThroughSeq = 0;
   private buffer: StreamFrame[] | null = null;
+  private bufferOverflow = false;
   private resyncPromise: Promise<void> | null = null;
   private resyncAgain = false;
   private stopped = false;
@@ -280,10 +281,11 @@ export class WorldStore implements ShellSource {
     // is shared across resets of one epoch so buffered action evidence survives, and is
     // replaced only when the reset crosses into a new epoch.
     const token = this.taskToken;
+    this.bufferOverflow = false;
     const buffer = this.buffer ?? (this.buffer = []);
     const cursor = this.boundary ?? this.bus.streamCursor;
     this.boundary = null;
-    const radius = this.opts.entityRadius ?? 32;
+    const radius = this.opts.entityRadius ?? 48;
     let snap: MaybeFact<WorldSnapshot> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       snap = await this.port.snapshot({
@@ -332,6 +334,15 @@ export class WorldStore implements ShellSource {
       await shell.whenIdle();
     }
     if (token !== this.taskToken) return;
+    if (this.bufferOverflow) {
+      this.recoveryFailed = true;
+      this.lastObservationWall = 0;
+      if (this.buffer === buffer) this.buffer = null;
+      this.touchFreshness();
+      this.opts.onError?.('resync buffer overflow');
+      this.resyncAgain = true;
+      return;
+    }
     const cutTick = snap.value.serverTick;
     if (this.buffer === buffer) this.buffer = null;
     for (const frame of buffer) {
@@ -409,7 +420,10 @@ export class WorldStore implements ShellSource {
   private onFrame(frame: StreamFrame): void {
     if (this.buffer) {
       this.buffer.push(frame);
-      if (this.buffer.length > 4096) this.buffer.shift();
+      if (this.buffer.length > 4096) {
+        this.buffer.shift();
+        this.bufferOverflow = true;
+      }
       return;
     }
     this.applyFrame(frame);
@@ -632,7 +646,11 @@ export class WorldStore implements ShellSource {
     if (memory) return memory;
     if (!opts.allowExtended) {
       if (!shell) return unknown('shell not ready');
+      const epochBefore = this.epoch;
       await shell.whenIdle();
+      if (!this.isFresh() || epochBefore !== this.epoch || this.activeShell !== shell) {
+        return unknown('observation stale');
+      }
       if (shell.ready && shell.covers(box)) return this.memoryResult(shell, box);
       return unknown('shell coverage gap');
     }

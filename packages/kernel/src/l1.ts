@@ -105,7 +105,15 @@ export class ActionBudgetInvalidError extends Error {
   }
 }
 
-type IntentContext = { checked: boolean };
+type IntentContext = { checked: boolean; signal?: AbortSignal };
+const TERRAIN_OR_MOTION_TOOLS = new Set([
+  'body.hand.mine',
+  'body.hand.use_block',
+  'body.motion.walk',
+  'body.motion.steer',
+  'body.motion.track',
+  'body.motion.stream',
+]);
 function isIntentExempt(tool: string): boolean {
   return tool.startsWith('obs.')
     || tool.startsWith('watch.')
@@ -284,8 +292,8 @@ export class L1Kernel {
   }
 
   /** One external call may enter the intent gate once; internal Flow/L2 steps inherit it. */
-  async runExternal<T>(fn: () => Promise<T>): Promise<T> {
-    return this.intentContext.run({ checked: false }, fn);
+  async runExternal<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.intentContext.run({ checked: false, ...(signal ? { signal } : {}) }, fn);
   }
 
   /** Reflex/cleanup internals are already authorized by their P0 safety scope. */
@@ -931,6 +939,17 @@ export class L1Kernel {
       }
       return this.fail(tool, eff.error ?? 'precondition_failed', eff.detail);
     }
+    const callerSignal = this.intentContext.getStore()?.signal;
+    if (callerSignal?.aborted) {
+      return {
+        tool,
+        effectStatus: 'unobservable',
+        controlStatus: 'cancelled',
+        reason: 'cancelled',
+        reasonDetail: 'caller disconnected',
+        hud: this.hud(),
+      };
+    }
     const cp = this.deps.diff.checkpoint();
     let untilHit = false;
     let abortReason: unknown;
@@ -945,6 +964,14 @@ export class L1Kernel {
         }
         const check = this.bodySafetyCheck();
         if (!isLifecycleExempt(tool) && (!check.ready || !check.safe)) throw new SafetyBlocked(check);
+        const onCallerAbort = (): void => { void step.cancel('cancelled', 'caller disconnected'); };
+        if (callerSignal) {
+          if (callerSignal.aborted) {
+            onCallerAbort();
+          } else {
+            callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+          }
+        }
         const detach = mode
           ? new ProgressWatchdog(this.deps.store, {
               stallTicks: eff.stallTicks,
@@ -960,11 +987,15 @@ export class L1Kernel {
           return await fn(signal, step);
         } finally {
           abortReason = step.signal.reason;
+          callerSignal?.removeEventListener('abort', onCallerAbort);
           detach?.();
           detachUntil?.();
         }
       });
-      await this.settle(tool === 'body.hand.use_block' || tool === 'body.hand.use_entity' ? 2 : 1);
+      await this.settle(
+        tool === 'body.hand.use_block' || tool === 'body.hand.use_entity' ? 2 : 1,
+        TERRAIN_OR_MOTION_TOOLS.has(tool),
+      );
       const delta = this.deps.diff.diff(cp);
       const effect = this.effect(tool, receipt, delta, controlOnly, cp, effectMode, target, abortReason, untilHit);
       const hud = this.hud();
@@ -1174,7 +1205,7 @@ export class L1Kernel {
       }
     });
   }
-  private async settle(ticks: number): Promise<void> {
+  private async settle(ticks: number, waitShell: boolean): Promise<void> {
     await new Promise<void>((resolve) => {
       let done = false;
       const finish = (): void => {
@@ -1189,7 +1220,9 @@ export class L1Kernel {
         if (--ticks === 0) finish();
       });
     });
-    await this.deps.store.activeShell?.whenIdle?.();
+    if (waitShell) {
+      await this.deps.store.activeShell?.whenIdle?.();
+    }
   }
 }
 

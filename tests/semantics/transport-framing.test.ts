@@ -1,5 +1,6 @@
+import http from 'node:http';
 import { describe, expect, it } from 'vitest';
-import { JsonLinesDecoder, SseDecoder, encodeJsonLine } from '@mc-agent/foundation';
+import { JsonLinesDecoder, SseDecoder, TimeoutPortError, encodeJsonLine, getJson } from '@mc-agent/foundation';
 
 describe('SseDecoder', () => {
   it('parses one complete event', () => {
@@ -117,5 +118,25 @@ describe('JsonLinesDecoder', () => {
     expect(line.endsWith('\n')).toBe(true);
     const d = new JsonLinesDecoder();
     expect(d.push(line)).toEqual({ values: [{ id: 3, op: 'motion.walk', args: { pos: [1, 2, 3] } }], invalid: [] });
+  });
+});
+
+describe('http request timeout', () => {
+  it('times out when response body stalls after headers', async () => {
+    let closeConn: (() => void) | undefined;
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"ok":true');
+      closeConn = () => res.destroy();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address() as { port: number };
+    try {
+      await expect(getJson(`http://127.0.0.1:${addr.port}/slow`, { timeoutMs: 40 }))
+        .rejects.toBeInstanceOf(TimeoutPortError);
+    } finally {
+      closeConn?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

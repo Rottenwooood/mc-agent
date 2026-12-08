@@ -148,6 +148,13 @@ export class ResidentClient {
       let t: ReturnType<typeof setTimeout>;
       const expire = () => {
         this.pending.delete(id);
+        if (this.sock === sock) {
+          try {
+            sock.write(JSON.stringify({ id: this.id++, op: 'cancel', targetId: id }) + '\n');
+          } catch {
+            /* socket may already be closing */
+          }
+        }
         reject(new Error(`resident ${flow ? 'transport idle ' : ''}timeout: ${op}`));
       };
       const renew = () => {

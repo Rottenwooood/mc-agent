@@ -895,4 +895,46 @@ describe('S15 batch4 window close', () => {
     store.stop();
   });
 
+  it('cancels an in-flight bodyAction when runExternal caller signal aborts', async () => {
+    const { bus, store, body } = await boot({ freshnessMs: 5000 });
+    body.holdOpen = true;
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    const ctrl = new AbortController();
+    const pending = runtime.l1.runExternal(
+      () => runtime.l1.steer({ forward: true }, 50),
+      ctrl.signal,
+    );
+    await sleep(15);
+    ctrl.abort();
+    const res = await pending;
+    expect(res.controlStatus).toBe('cancelled');
+    expect(res.reason).toBe('cancelled');
+    expect(body.stopCalls).toBe(1);
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
+  it('skips activeShell.whenIdle for non-terrain L1 ops like hand.select', async () => {
+    const { bus, store, body } = await boot({ freshnessMs: 5000 });
+    const runtime = new KernelRuntime({ store, body });
+    runtime.start();
+    const orig = store.activeShell!.whenIdle.bind(store.activeShell);
+    let waited = 0;
+    store.activeShell!.whenIdle = async () => {
+      waited += 1;
+      return orig();
+    };
+    const sel = await runtime.l1.runExternal(() => runtime.l1.select(1));
+    expect(sel.effectStatus).toBe('pass');
+    expect(waited).toBe(0);
+    const walk = await runtime.l1.runExternal(() => runtime.l1.steer({ forward: true }, 2));
+    expect(['pass', 'no_op']).toContain(walk.effectStatus);
+    expect(waited).toBe(1);
+    runtime.stop();
+    bus.stop();
+    store.stop();
+  });
+
 });

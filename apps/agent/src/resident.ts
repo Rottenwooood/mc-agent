@@ -52,6 +52,7 @@ export async function startResident(opts: {
     connections.add(conn);
     conn.setEncoding('utf8');
     const client = new AbortController();
+    const inflight = new Map<number, AbortController>();
     let buf = '';
     conn.on('data', (d) => {
       buf += d;
@@ -62,36 +63,58 @@ export async function startResident(opts: {
         if (!line) continue;
         let msg: Req;
         try { msg = JSON.parse(line) as Req; } catch { continue; }
-        void handle(conn, msg, client.signal);
+        void handle(conn, msg, client.signal, inflight);
       }
     });
     conn.on('error', () => {});
     conn.on('close', () => {
       client.abort();
+      for (const ctrl of inflight.values()) ctrl.abort();
+      inflight.clear();
       connections.delete(conn);
     });
   });
 
-  async function handle(conn: net.Socket, msg: Req, signal: AbortSignal): Promise<void> {
+  async function handle(
+    conn: net.Socket,
+    msg: Req,
+    connSignal: AbortSignal,
+    inflight: Map<number, AbortController>,
+  ): Promise<void> {
     try {
       if (msg.op === 'list') {
         writeLine(conn, { id: msg.id, ok: true, tools: tools() });
         return;
       }
+      if (msg.op === 'cancel') {
+        inflight.get(msg.targetId)?.abort();
+        writeLine(conn, { id: msg.id, ok: true });
+        return;
+      }
       if (msg.op === 'call') {
+        const reqCtrl = new AbortController();
+        const onConnAbort = (): void => reqCtrl.abort();
+        if (connSignal.aborted) reqCtrl.abort();
+        else connSignal.addEventListener('abort', onConnAbort, { once: true });
+        inflight.set(msg.id, reqCtrl);
         let lastProgress = -Infinity;
-        const result = await runtime.call(msg.name, msg.args ?? {}, {
-          signal,
-          onProgress: () => {
-            const now = performance.now();
-            if (!signal.aborted && now - lastProgress >= 250) {
-              lastProgress = now;
-              writeLine(conn, { id: msg.id, op: 'progress' });
-            }
-          },
-        });
-        writeLine(conn, { id: msg.id, ok: true, result });
-        sync();
+        try {
+          const result = await runtime.call(msg.name, msg.args ?? {}, {
+            signal: reqCtrl.signal,
+            onProgress: () => {
+              const now = performance.now();
+              if (!reqCtrl.signal.aborted && now - lastProgress >= 250) {
+                lastProgress = now;
+                writeLine(conn, { id: msg.id, op: 'progress' });
+              }
+            },
+          });
+          writeLine(conn, { id: msg.id, ok: true, result });
+          sync();
+        } finally {
+          inflight.delete(msg.id);
+          connSignal.removeEventListener('abort', onConnAbort);
+        }
         return;
       }
       writeLine(conn, { id: (msg as { id: number }).id, ok: false, error: 'bad_op' });

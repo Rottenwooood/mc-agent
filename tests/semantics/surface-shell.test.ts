@@ -196,4 +196,23 @@ describe('HazardRegistry', () => {
     expect(shell.get([2, 64, 0])).toBeUndefined();
   });
 
+  it('allows +-2 vertical slack before triggering a recenter', async () => {
+    const base = new FakeSource(floor());
+    const source: ShellSource = {
+      async snapshotBox(dimension, box, opts) {
+        const res = await base.snapshotBox(dimension, box, opts);
+        if (!('unknown' in res)) res.value.airSpans = [];
+        return res;
+      },
+    };
+    const shell = new SurfaceShell(source, 'minecraft:overworld', { radius: 10, halfHeight: 16 });
+    await shell.recenter([0, 64, 0]);
+    const before = base.requests.length;
+    await shell.recenter([0, 66, 0]);
+    await shell.recenter([0, 62, 0]);
+    expect(base.requests.length).toBe(before);
+    await shell.recenter([0, 67, 0]);
+    expect(base.requests.length).toBe(before + 1);
+  });
+
 });

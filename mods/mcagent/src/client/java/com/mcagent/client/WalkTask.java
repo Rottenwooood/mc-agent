@@ -10,6 +10,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Walks the local player along a bounded A* path by writing movement input (never by setting
@@ -111,13 +112,23 @@ public final class WalkTask extends ControlTask {
         settle = 0;
 
         if (path.isEmpty() || index >= path.size()) {
-            path = Nav.findPath(level, pblock, target, range, maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater);
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            path = Nav.findPath(level, pblock, target, range, maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater,
+                    this::cancelled, timedOut);
             index = 0;
             nodeTicks = 0;
+            if (cancelled()) {
+                input.reset();
+                p.setSprinting(false);
+                complete(Wire.rejected("cancelled: path search interrupted"));
+                return true;
+            }
             if (path.isEmpty()) {
                 input.reset();
                 p.setSprinting(false);
-                JsonObject receipt = Wire.rejected("no_path: no walkable path to target");
+                JsonObject receipt = Wire.rejected(timedOut.get()
+                        ? "no_path: path search budget exceeded"
+                        : "no_path: no walkable path to target");
                 JsonObject blocker = findBlocker(level, pblock, target, allowWater);
                 if (blocker != null) receipt.add("blocker", blocker);
                 complete(receipt);

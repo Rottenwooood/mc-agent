@@ -53,7 +53,7 @@ public final class PlayerActions {
     private static final int DEFAULT_MAX_NODES = 20000;
     private static final int MAX_NODES_LIMIT = 60000;
     private static final long DEFAULT_THINK_TIMEOUT_MS = 300;
-    private static final long MAX_THINK_TIMEOUT_MS = 5000;
+    private static final long MAX_THINK_TIMEOUT_MS = 1500;
 
     private final Minecraft mc;
     private final ControlledInput input;

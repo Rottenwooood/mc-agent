@@ -585,4 +585,76 @@ describe('WorldStore recovery epochs and failed restores', () => {
     bus.stop();
     store.stop();
   });
+
+  it('uses entityRadius 48 by default and retries cleanly on resync buffer overflow', async () => {
+    const port = new FakeWorldPort();
+    const radii: number[] = [];
+    const errors: unknown[] = [];
+    let release!: () => void;
+    let gate: Promise<void> | null = null;
+    port.snapshotHandler = async (req) => {
+      if (req.want.includes('blocks')) return blockFact(req, floorCells(-30, 30, 64, -30, 30));
+      if (req.scope.kind === 'egocentric') radii.push(req.scope.radius);
+      if (gate) await gate;
+      return resyncFact({});
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus, { onError: (e) => errors.push(e) });
+    await store.bootstrap();
+    expect(radii).toContain(48);
+    bus.start();
+
+    gate = new Promise<void>((r) => { release = r; });
+    port.frames.push({ kind: 'stream_reset', epoch: 1, seq: 1, reason: 'resync' });
+    await settle(15);
+    for (let i = 0; i < 4105; i += 1) {
+      port.frames.push({
+        kind: 'entity_delta',
+        seq: 2 + i,
+        tick: 101 + i,
+        added: [],
+        updated: [],
+        removed: [],
+      });
+    }
+    await settle(25);
+    gate = null;
+    release();
+    await settle(60);
+    expect(errors).toContain('resync buffer overflow');
+    expect(store.isFresh()).toBe(true);
+    bus.stop();
+    store.stop();
+  });
+
+  it('rejects readCells as stale when epoch changes while awaiting shell.whenIdle', async () => {
+    const port = new FakeWorldPort();
+    let releaseBlocks!: () => void;
+    let blockGate: Promise<void> | null = null;
+    port.snapshotHandler = async (req) => {
+      if (req.want.includes('blocks')) {
+        if (blockGate) await blockGate;
+        return blockFact(req, floorCells(-30, 30, 64, -30, 30));
+      }
+      return resyncFact({});
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus, { shellRadius: 24, shellHalfHeight: 16 });
+    await store.bootstrap();
+    bus.start();
+
+    blockGate = new Promise<void>((r) => { releaseBlocks = r; });
+    void store.activeShell!.refresh([10, 64, 0]);
+    await settle(10);
+    const pending = store.readCells({ min: [45, 64, 0], max: [46, 64, 0] });
+    port.frames.push({ kind: 'stream_reset', epoch: 2, seq: 1, reason: 'dimension_changed' });
+    await settle(15);
+    blockGate = null;
+    releaseBlocks();
+    const res = await pending;
+    expect(isUnknown(res)).toBe(true);
+    if (isUnknown(res)) expect(res.reason).toBe('observation stale');
+    bus.stop();
+    store.stop();
+  });
 });
