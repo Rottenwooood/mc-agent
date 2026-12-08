@@ -105,8 +105,12 @@ public final class EventLog {
         if (pending.isEmpty()) {
             return List.of();
         }
-        List<BlockChange> out = new ArrayList<>(pending.size());
-        for (Pending p : pending.values()) {
+        // Snapshot and clear before invoking observers: Surface.of() can touch neighboring chunks
+        // and re-entrantly trigger record() on the server thread.
+        List<Pending> drained = new ArrayList<>(pending.values());
+        pending.clear();
+        List<BlockChange> out = new ArrayList<>(drained.size());
+        for (Pending p : drained) {
             BlockChange candidate = new BlockChange(0L, p.tick(), p.dimension(), p.x(), p.y(), p.z(),
                     p.before(), p.after(), p.actor(), Set.of());
             Set<String> audience = observers.apply(candidate);
@@ -123,7 +127,6 @@ public final class EventLog {
             }
             out.add(e);
         }
-        pending.clear();
         return out;
     }
 
