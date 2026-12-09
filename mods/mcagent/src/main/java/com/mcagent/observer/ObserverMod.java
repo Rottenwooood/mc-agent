@@ -66,6 +66,7 @@ public class ObserverMod implements ModInitializer {
                 h.close();
             }
             HttpApi.stop();
+            Surface.clearCache();
             server = null;
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> {
@@ -78,6 +79,7 @@ public class ObserverMod implements ModInitializer {
             if (et != null) {
                 et.forget(handler.player.getUUID());
             }
+            Surface.forget(handler.player.getUUID());
             StreamHub h = hub;
             if (h != null) {
                 h.closeFor(name);

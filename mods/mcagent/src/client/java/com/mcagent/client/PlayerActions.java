@@ -173,7 +173,14 @@ public final class PlayerActions {
         return false;
     }
 
+    private void dismissInventoryScreen() {
+        if (mc.screen instanceof net.minecraft.client.gui.screens.inventory.InventoryScreen) {
+            mc.setScreen(null);
+        }
+    }
+
     public ControlTask streamTask(JsonObject args) {
+        dismissInventoryScreen();
         JsonArray chunks = args.getAsJsonArray("chunks");
         if (chunks == null || chunks.isEmpty() || chunks.size() > 16) throw new IllegalArgumentException("invalid motion chunks");
         int total = 0;
@@ -320,6 +327,7 @@ public final class PlayerActions {
     // ================================================================ tasks
 
     public ControlTask gotoTask(JsonObject args) {
+        dismissInventoryScreen();
         BlockPos goal = readPos(args);
         double range = args.has("range") && !args.get("range").isJsonNull() ? args.get("range").getAsDouble() : 1.0;
         int maxNodes = Math.min(MAX_NODES_LIMIT,
@@ -348,6 +356,7 @@ public final class PlayerActions {
     }
 
 public ControlTask steerTask(JsonObject args) {
+        dismissInventoryScreen();
         List<String> controls = new ArrayList<>();
         JsonArray arr = args.getAsJsonArray("controls");
         if (arr != null) {
@@ -386,6 +395,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public ControlTask digTask(JsonObject args, Direction preferredFace) {
+        dismissInventoryScreen();
         BlockPos pos = readPos(args);
         return new ControlTask("dig", 20000) {
             final Digger digger = new Digger(mc);
@@ -505,6 +515,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public JsonObject bodyUseBlock(JsonObject args) {
+        dismissInventoryScreen();
         LocalPlayer p = p();
         BlockPos pos = readPos(args);
         Direction dir = faceTowards(p, pos);
@@ -558,6 +569,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public JsonObject bodyUseEntity(JsonObject args) {
+        dismissInventoryScreen();
         LocalPlayer p = p();
         Entity e = entityById(args.get("entityId").getAsInt());
         if (e == null) {
@@ -582,6 +594,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public JsonObject bodyAttack(JsonObject args) {
+        dismissInventoryScreen();
         LocalPlayer p = p();
         Entity e = entityById(args.get("entityId").getAsInt());
         if (e == null) {
@@ -622,6 +635,7 @@ public ControlTask steerTask(JsonObject args) {
     }
 
     public ControlTask bodyHold(JsonObject args) {
+        dismissInventoryScreen();
         int maxTicks = Math.max(1, optInt(args, "maxTicks", 100));
         boolean off = "off".equals(optStr(args, "hand", "main"));
         return new ControlTask("hold", maxTicks * 50L + 2000) {
@@ -667,6 +681,11 @@ public ControlTask steerTask(JsonObject args) {
     public JsonObject bodyWindowClick(JsonObject args) {
         LocalPlayer p = p();
         if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
+        // Player inventory edits (slot moves, distribute, 2x2 craft) open the client InventoryScreen
+        // so the interaction is visually observable and matches vanilla client behavior.
+        if (p.containerMenu.containerId == 0 && mc.screen == null) {
+            mc.setScreen(new net.minecraft.client.gui.screens.inventory.InventoryScreen(p));
+        }
         int slot = optInt(args, "menuSlot", -1);
         String mode = optStr(args, "mode", "left");
         int button = 0;

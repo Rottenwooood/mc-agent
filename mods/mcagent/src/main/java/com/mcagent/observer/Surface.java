@@ -8,12 +8,22 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.BitSet;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
 
 /** The single authority for player-relative exposure. Does not load chunks. */
 final class Surface {
     static final int RADIUS = 24;
     static final int HEIGHT = 17;
     private static final Direction[] DIRECTIONS = Direction.values();
+
+    private record CacheEntry(
+            String dimension, long tick, long eventSeq, int eyeX, int eyeY, int eyeZ, int radius, Surface surface
+    ) {}
+
+    private static final Map<UUID, CacheEntry> CACHE = new HashMap<>();
+    private static int[] reusableQueue = new int[0];
 
     private final int minX, minY, minZ, width, height, volume;
     private final BitSet open;
@@ -29,7 +39,10 @@ final class Surface {
         int root = index(eye);
         if (root < 0) return;
         BitSet scanned = new BitSet(volume);
-        int[] queue = new int[volume];
+        if (reusableQueue.length < volume) {
+            reusableQueue = new int[volume];
+        }
+        int[] queue = reusableQueue;
         scanned.set(root);
         queue[0] = root;
         int tail = 1;
@@ -54,7 +67,36 @@ final class Surface {
     }
 
     static Surface of(ServerPlayer player, int radius) {
-        return new Surface(player.serverLevel(), BlockPos.containing(player.getEyePosition()), radius);
+        BlockPos eye = BlockPos.containing(player.getEyePosition());
+        String dim = player.serverLevel().dimension().location().toString();
+        long tick = ObserverMod.tick;
+        long seq = ObserverMod.events.latestSeq();
+        UUID id = player.getUUID();
+        CacheEntry cached = CACHE.get(id);
+        if (cached != null
+                && cached.tick == tick
+                && cached.eventSeq == seq
+                && cached.radius == radius
+                && cached.eyeX == eye.getX()
+                && cached.eyeY == eye.getY()
+                && cached.eyeZ == eye.getZ()
+                && cached.dimension.equals(dim)) {
+            return cached.surface;
+        }
+        Surface built = new Surface(player.serverLevel(), eye, radius);
+        if (CACHE.size() >= 64 && !CACHE.containsKey(id)) {
+            CACHE.clear();
+        }
+        CACHE.put(id, new CacheEntry(dim, tick, seq, eye.getX(), eye.getY(), eye.getZ(), radius, built));
+        return built;
+    }
+
+    static void forget(UUID playerId) {
+        CACHE.remove(playerId);
+    }
+
+    static void clearCache() {
+        CACHE.clear();
     }
 
     boolean isExposed(BlockPos pos) {

@@ -18,6 +18,8 @@ export class SurfaceShell {
   readonly halfHeight: number;
 
   private readonly cells = new Map<string, ExposedCell>();
+  /** Chunk-bucketed (cx,cz) spatial index to avoid full-map scans on local box queries. */
+  private readonly chunkCells = new Map<string, Map<string, ExposedCell>>();
   private readonly air = new Map<string, BlockSpec>();
   private readonly columns = new Map<string, AirSpan[]>();
   private connected = false;
@@ -84,17 +86,66 @@ export class SurfaceShell {
   }
 
   cellsIn(box: Box): ExposedCell[] {
-    return this.all().filter((c) => inBox(c.pos, box));
+    const minCx = Math.floor(box.min[0] / 16);
+    const maxCx = Math.floor(box.max[0] / 16);
+    const minCz = Math.floor(box.min[2] / 16);
+    const maxCz = Math.floor(box.max[2] / 16);
+    const out: ExposedCell[] = [];
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const bucket = this.chunkCells.get(`${cx},${cz}`);
+        if (!bucket) continue;
+        for (const c of bucket.values()) {
+          if (inBox(c.pos, box)) out.push(c);
+        }
+      }
+    }
+    return out;
   }
 
   /** Explicit air evidence in the box; absent cells carry no occupancy fact. */
   airIn(box: Box): ExposedCell[] {
-    const out = spanCells([...this.columns.values()].flat(), box);
+    const spans: AirSpan[] = [];
+    for (let x = box.min[0]; x <= box.max[0]; x += 1) {
+      for (let z = box.min[2]; z <= box.max[2]; z += 1) {
+        const col = this.columns.get(`${x},${z}`);
+        if (col) spans.push(...col);
+      }
+    }
+    const out = spanCells(spans, box);
     for (const [k, spec] of this.air) {
       const pos = k.split(',').map(Number) as [number, number, number];
       if (inBox(pos, box)) out.push({ pos, spec, faces: [] });
     }
     return out;
+  }
+
+  private setCell(k: string, cell: ExposedCell): void {
+    this.cells.set(k, cell);
+    const ck = `${Math.floor(cell.pos[0] / 16)},${Math.floor(cell.pos[2] / 16)}`;
+    let bucket = this.chunkCells.get(ck);
+    if (!bucket) {
+      bucket = new Map();
+      this.chunkCells.set(ck, bucket);
+    }
+    bucket.set(k, cell);
+  }
+
+  private deleteCell(k: string, pos?: Vec3): void {
+    const existing = pos ?? this.cells.get(k)?.pos;
+    if (!this.cells.delete(k)) return;
+    if (!existing) return;
+    const ck = `${Math.floor(existing[0] / 16)},${Math.floor(existing[2] / 16)}`;
+    const bucket = this.chunkCells.get(ck);
+    if (bucket) {
+      bucket.delete(k);
+      if (bucket.size === 0) this.chunkCells.delete(ck);
+    }
+  }
+
+  private clearCells(): void {
+    this.cells.clear();
+    this.chunkCells.clear();
   }
 
   contains(pos: Vec3): boolean {
@@ -179,13 +230,13 @@ export class SurfaceShell {
         (res.value.cells.length === 0 && !res.value.airSpans?.length)) {
       this.valid = false;
       this.coverage = null;
-      this.cells.clear();
+      this.clearCells();
       this.air.clear();
       this.columns.clear();
       return false;
     }
     this.tick = res.value.tick;
-    this.cells.clear();
+    this.clearCells();
     this.air.clear();
     this.columns.clear();
     this.connected = res.value.airSpans !== undefined;
@@ -199,7 +250,7 @@ export class SurfaceShell {
     for (const cell of res.value.cells) {
       if (!inBox(cell.pos, window)) continue;
       if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
-      else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+      else this.setCell(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
     }
     this.centerPos = center;
     this.requestedCenter ??= center;
@@ -237,13 +288,13 @@ export class SurfaceShell {
       for (const cell of res.value.cells) {
         if (!inBox(cell.pos, addition)) continue;
         this.air.delete(key(cell.pos));
-        this.cells.delete(key(cell.pos));
+        this.deleteCell(key(cell.pos), cell.pos);
         if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
-        else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+        else this.setCell(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
       }
     }
-    for (const [k, cell] of this.cells) {
-      if (!inBox(cell.pos, next)) this.cells.delete(k);
+    for (const [k, cell] of [...this.cells.entries()]) {
+      if (!inBox(cell.pos, next)) this.deleteCell(k, cell.pos);
     }
     for (const k of this.air.keys()) {
       const pos = k.split(',').map(Number) as [number, number, number];
@@ -300,8 +351,8 @@ export class SurfaceShell {
       }
       this.tick = Math.max(this.tick, res.value.tick);
       const present = new Set(res.value.cells.filter((c) => !isAirSpec(c.spec)).map((c) => key(c.pos)));
-      for (const [k, cell] of this.cells) {
-        if (inBox(cell.pos, region)) this.cells.delete(k);
+      for (const [k, cell] of [...this.cells.entries()]) {
+        if (inBox(cell.pos, region)) this.deleteCell(k, cell.pos);
       }
       for (const [k] of this.air) {
         const p = k.split(',').map(Number) as [number, number, number];
@@ -310,7 +361,7 @@ export class SurfaceShell {
       for (const cell of res.value.cells) {
         if (!inBox(cell.pos, region)) continue;
         if (isAirSpec(cell.spec)) this.air.set(key(cell.pos), cell.spec);
-        else this.cells.set(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
+        else this.setCell(key(cell.pos), { ...cell, faces: computeFaces(cell.pos, present) });
       }
     }
     this.finish(token);
