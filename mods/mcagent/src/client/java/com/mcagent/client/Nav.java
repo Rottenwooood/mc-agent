@@ -2,9 +2,26 @@ package com.mcagent.client;
 
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.BaseFireBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.BubbleColumnBlock;
+import net.minecraft.world.level.block.CactusBlock;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LadderBlock;
+import net.minecraft.world.level.block.MagmaBlock;
+import net.minecraft.world.level.block.PowderSnowBlock;
+import net.minecraft.world.level.block.ScaffoldingBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.WebBlock;
+import net.minecraft.world.level.block.WitherRoseBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -18,32 +35,136 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 /**
- * Bounded A* over the client's loaded chunks, producing a walking path on standable surfaces.
+ * Bounded A* over the client's loaded chunks, producing a walking/climbing/swimming path.
  * Movement is then executed through {@link ControlledInput} (player-legal input), never by
  * teleporting or writing velocity.
  *
- * <p>Pure walking only: never treats solid terrain as traversable and never digs. Conservative
- * by design: avoids fluids, steps up at most 1, falls at most 3, never cuts diagonal corners,
- * and gives up past a node/distance budget.
+ * <p>Pure navigation only: never treats solid terrain as traversable and never digs. Uses
+ * engine tags and block classes (zero vanilla block-ID hardcoding) for climbables, doors/gates,
+ * enterable hazards, 3D swimming, and 1-block crawling clearance.
  */
 public final class Nav {
 
     private Nav() {}
 
-    /** True when a position is standable under WalkProfile water rules (never allows swimming/lava). */
+    public static boolean isClimbable(ClientLevel level, BlockPos pos) {
+        return isClimbable(level.getBlockState(pos));
+    }
+
+    public static boolean isClimbable(BlockState st) {
+        return st.is(BlockTags.CLIMBABLE);
+    }
+
+    public static boolean isScaffolding(ClientLevel level, BlockPos pos) {
+        return level.getBlockState(pos).getBlock() instanceof ScaffoldingBlock;
+    }
+
+    public static boolean isWater(ClientLevel level, BlockPos pos) {
+        BlockState st = level.getBlockState(pos);
+        return st.getFluidState().is(FluidTags.WATER) || st.getBlock() instanceof BubbleColumnBlock;
+    }
+
+    public static boolean isHandOpenableDoor(BlockState st) {
+        Block b = st.getBlock();
+        return (b instanceof DoorBlock door && door.type().canOpenByHand())
+                || b instanceof FenceGateBlock;
+    }
+
+    public static boolean isClosedDoor(BlockState st) {
+        Block b = st.getBlock();
+        if (b instanceof DoorBlock door && door.type().canOpenByHand()) {
+            return !st.getValue(DoorBlock.OPEN);
+        }
+        if (b instanceof FenceGateBlock) {
+            return !st.getValue(FenceGateBlock.OPEN);
+        }
+        return false;
+    }
+
+    /** Enterable blocks that trap, severely slow, or damage the player. */
+    public static boolean isHazardousInterior(ClientLevel level, BlockPos pos, BlockState st) {
+        Block b = st.getBlock();
+        if (b instanceof WebBlock
+                || b instanceof SweetBerryBushBlock
+                || b instanceof PowderSnowBlock
+                || b instanceof WitherRoseBlock
+                || b instanceof BaseFireBlock
+                || b instanceof CactusBlock
+                || b instanceof CampfireBlock) {
+            return true;
+        }
+        return st.getCollisionShape(level, pos).isEmpty() && b.getSpeedFactor() < 0.8F;
+    }
+
+    /** Floor blocks that damage or sink a standing player. */
+    public static boolean isHazardousFloor(BlockState st) {
+        Block b = st.getBlock();
+        return b instanceof MagmaBlock
+                || b instanceof CampfireBlock
+                || b instanceof CactusBlock
+                || b instanceof BaseFireBlock
+                || b instanceof SweetBerryBushBlock
+                || b instanceof WitherRoseBlock
+                || b instanceof PowderSnowBlock;
+    }
+
+    /** True when the player's current cell is inside or standing on an enterable hazard/trap. */
+    public static boolean isTrapped(ClientLevel level, BlockPos pos) {
+        return isHazardousInterior(level, pos, level.getBlockState(pos))
+                || isHazardousInterior(level, pos.above(), level.getBlockState(pos.above()))
+                || isHazardousFloor(level.getBlockState(pos.below()));
+    }
+
+    /** True when a position is standable under WalkProfile water rules (non-swim, standing height). */
     public static boolean standable(ClientLevel level, BlockPos pos, boolean allowWater) {
+        return standable(level, pos, allowWater, false, false, false);
+    }
+
+    /** Full standability check supporting climbables, 3D swimming, 1-block crawling, doors, and hazard escape. */
+    public static boolean standable(ClientLevel level, BlockPos pos, boolean allowWater,
+                                    boolean allowSwim, boolean lowClearance, boolean allowHazardEscape) {
         if (!level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
             return false;
         }
+        if (!passable(level, pos, allowWater, true, allowHazardEscape)) {
+            return false;
+        }
+        boolean waterSwimCell = allowWater && allowSwim && isWater(level, pos);
+        boolean needsHead = !lowClearance && !waterSwimCell;
+        if (needsHead && !passable(level, pos.above(), allowWater, true, allowHazardEscape)) {
+            return false;
+        }
+        if (waterSwimCell) {
+            return true;
+        }
+        if (isClimbable(level, pos)) {
+            return true;
+        }
         BlockPos belowPos = pos.below();
         BlockState below = level.getBlockState(belowPos);
-        return passable(level, pos, allowWater)
-                && passable(level, pos.above(), allowWater)
-                && !below.getCollisionShape(level, belowPos).isEmpty();
+        if (below.getFluidState().is(FluidTags.LAVA)) {
+            return false;
+        }
+        if (below.getBlock() instanceof ScaffoldingBlock) {
+            return true;
+        }
+        if (below.getBlock() instanceof LadderBlock) {
+            return false;
+        }
+        if (!allowHazardEscape && isHazardousFloor(below)) {
+            return false;
+        }
+        VoxelShape floorShape = below.getCollisionShape(level, belowPos);
+        return !floorShape.isEmpty() && floorShape.max(Direction.Axis.Y) <= 1.05;
     }
 
     /** Free of collision and of unsafe fluids (when allowWater=true, only water is passable, never lava). */
     public static boolean passable(ClientLevel level, BlockPos pos, boolean allowWater) {
+        return passable(level, pos, allowWater, true, false);
+    }
+
+    public static boolean passable(ClientLevel level, BlockPos pos, boolean allowWater,
+                                   boolean allowDoors, boolean allowHazardEscape) {
         BlockState st = level.getBlockState(pos);
         FluidState fs = st.getFluidState();
         if (!fs.isEmpty()) {
@@ -51,23 +172,47 @@ public final class Nav {
                 return false;
             }
         }
+        if (st.getBlock() instanceof BubbleColumnBlock) {
+            return allowWater;
+        }
+        if (isClimbable(st)) {
+            return true;
+        }
+        if (allowDoors && isHandOpenableDoor(st)) {
+            return true;
+        }
+        if (isHazardousInterior(level, pos, st)) {
+            return allowHazardEscape;
+        }
         return st.getCollisionShape(level, pos).isEmpty();
     }
 
-    /**
-     * Find a walking path from {@code start} to within {@code range} (3D) of {@code goal}.
-     *
-     * @return ordered path of standable nodes, excluding {@code start}; empty if none found.
-     */
+    /** Backwards-compatible overload (non-swim, standing clearance). */
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
                                           double range, int maxNodes, double maxDist, long thinkTimeoutMs,
                                           int maxDrop, boolean allowWater,
+                                          BooleanSupplier cancelled, AtomicBoolean timedOut) {
+        return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs,
+                maxDrop, allowWater, false, false, cancelled, timedOut);
+    }
+
+    /**
+     * Find a path from {@code start} to within {@code range} (3D) of {@code goal}.
+     *
+     * @return ordered path of navigable nodes, excluding {@code start}; empty if none found.
+     */
+    public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
+                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs,
+                                          int maxDrop, boolean allowWater, boolean allowSwim, boolean lowClearance,
                                           BooleanSupplier cancelled, AtomicBoolean timedOut) {
         if (cancelled != null && cancelled.getAsBoolean()) {
             return List.of();
         }
         int dropLimit = Math.max(0, Math.min(4, maxDrop));
-        BlockPos s = nearestStandable(level, start, 3, allowWater);
+        boolean canSwim = allowWater && allowSwim;
+        BlockPos s = isTrapped(level, start)
+                ? start
+                : nearestStandable(level, start, 3, allowWater, canSwim, lowClearance);
         if (s == null) {
             return List.of();
         }
@@ -108,32 +253,74 @@ public final class Nav {
                 continue;
             }
 
+            BlockState curState = level.getBlockState(cur.pos);
+            boolean curInHazard = isTrapped(level, cur.pos);
+            boolean allowHazardNext = curInHazard;
+            boolean curClimbable = isClimbable(curState);
+            boolean curInWater = canSwim && isWater(level, cur.pos);
+
+            // Pure vertical transitions: climbing up/down or 3D swimming up/down.
+            if (curClimbable || curInWater) {
+                BlockPos up = cur.pos.above();
+                if (standable(level, up, allowWater, canSwim, lowClearance, allowHazardNext)
+                        && (curInWater || lowClearance || passable(level, up.above(), allowWater, true, allowHazardNext))) {
+                    double step = curInWater ? 1.6 : 1.4;
+                    if (allowHazardNext && isTrapped(level, up)) step += 20.0;
+                    relax(up, cur.g + step, cur, goal, goalRange, best, closed, open);
+                }
+            }
+            boolean canDescendVertically = curClimbable
+                    || isClimbable(level, cur.pos.below())
+                    || (canSwim && (curInWater || isWater(level, cur.pos.below())));
+            if (canDescendVertically) {
+                BlockPos down = cur.pos.below();
+                if (standable(level, down, allowWater, canSwim, lowClearance, allowHazardNext)) {
+                    double step = (canSwim && isWater(level, down)) ? 1.6 : 1.3;
+                    if (allowHazardNext && isTrapped(level, down)) step += 20.0;
+                    relax(down, cur.g + step, cur, goal, goalRange, best, closed, open);
+                }
+            }
+
+            int maxDropHere = curInWater ? Math.max(1, dropLimit) : dropLimit;
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dz = -1; dz <= 1; dz++) {
                     if (dx == 0 && dz == 0) {
                         continue;
                     }
                     boolean diagonal = dx != 0 && dz != 0;
-                    if (diagonal && (!clearColumn(level, cur.pos.offset(dx, 0, 0), allowWater)
-                            || !clearColumn(level, cur.pos.offset(0, 0, dz), allowWater))) {
-                        continue; // never cut a corner through a wall
+                    if (diagonal && (!clearCorner(level, cur.pos.offset(dx, 0, 0), allowWater, canSwim, lowClearance)
+                            || !clearCorner(level, cur.pos.offset(0, 0, dz), allowWater, canSwim, lowClearance))) {
+                        continue; // never cut a corner through a wall, closed door, or hazard
                     }
-                    for (int dy = -dropLimit; dy <= 1; dy++) {
+                    for (int dy = -maxDropHere; dy <= 1; dy++) {
                         BlockPos next = cur.pos.offset(dx, dy, dz);
-                        if (!standable(level, next, allowWater) || !level.hasChunk(next.getX() >> 4, next.getZ() >> 4)) {
+                        if (!standable(level, next, allowWater, canSwim, lowClearance, allowHazardNext)) {
                             continue;
                         }
-                        if (diagonal && dy != 0 && (!clearColumn(level, new BlockPos(cur.pos.getX() + dx, next.getY(), cur.pos.getZ()), allowWater)
-                                || !clearColumn(level, new BlockPos(cur.pos.getX(), next.getY(), cur.pos.getZ() + dz), allowWater))) {
+                        if (diagonal && dy != 0
+                                && (!clearCorner(level, new BlockPos(cur.pos.getX() + dx, next.getY(), cur.pos.getZ()), allowWater, canSwim, lowClearance)
+                                || !clearCorner(level, new BlockPos(cur.pos.getX(), next.getY(), cur.pos.getZ() + dz), allowWater, canSwim, lowClearance))) {
                             continue;
                         }
-                        if (dy == 1 && (!clearColumn(level, cur.pos, allowWater) || !passable(level, cur.pos.above(2), allowWater))) {
-                            continue;
+                        boolean nextInWater = canSwim && isWater(level, next);
+                        if (dy == 1) {
+                            if (!clearColumn(level, cur.pos, allowWater, canSwim, lowClearance, allowHazardNext)) {
+                                continue;
+                            }
+                            boolean needUpperHead = !lowClearance && !(curInWater && nextInWater);
+                            if (needUpperHead && !passable(level, cur.pos.above(2), allowWater, true, allowHazardNext)) {
+                                continue;
+                            }
+                            if (curInWater && nextInWater && !passable(level, cur.pos.above(), allowWater, true, allowHazardNext)) {
+                                continue;
+                            }
                         }
                         if (dy < 0) {
                             boolean shaftClear = true;
-                            for (int y = cur.pos.getY() + 1; y >= next.getY() + 2; y--) {
-                                if (!passable(level, new BlockPos(next.getX(), y, next.getZ()), allowWater)) {
+                            int topY = (lowClearance || (curInWater && nextInWater)) ? cur.pos.getY() : cur.pos.getY() + 1;
+                            int botY = (lowClearance || nextInWater) ? next.getY() + 1 : next.getY() + 2;
+                            for (int y = topY; y >= botY; y--) {
+                                if (!passable(level, new BlockPos(next.getX(), y, next.getZ()), allowWater, true, allowHazardNext)) {
                                     shaftClear = false;
                                     break;
                                 }
@@ -142,21 +329,18 @@ public final class Nav {
                                 continue;
                             }
                         }
-                        long nk = next.asLong();
-                        if (closed.contains(nk)) {
-                            continue;
+                        BlockState nextState = level.getBlockState(next);
+                        double waterCost = !nextState.getFluidState().isEmpty() ? 1.5 : 0.0;
+                        if (nextInWater && !passable(level, next.above(), allowWater, true, allowHazardNext)) {
+                            waterCost += 0.5;
                         }
-                        double waterCost = !level.getBlockState(next).getFluidState().isEmpty() ? 1.5 : 0.0;
+                        double doorCost = (isClosedDoor(nextState) || isClosedDoor(level.getBlockState(next.above()))) ? 2.0 : 0.0;
+                        double climbCost = isClimbable(nextState) ? 0.4 : 0.0;
+                        double hazardCost = (allowHazardNext && isTrapped(level, next)) ? 20.0 : 0.0;
                         double step = (diagonal ? 1.414 : 1.0)
-                                + (dy > 0 ? 1.5 : (dy < 0 ? 0.5 * -dy : 0.0)) + waterCost;
-                        double g = cur.g + step;
-                        Node prev = best.get(nk);
-                        if (prev != null && prev.g <= g) {
-                            continue;
-                        }
-                        Node node = new Node(next, g, heuristic(next, goal, goalRange), cur);
-                        best.put(nk, node);
-                        open.add(node);
+                                + (dy > 0 ? 1.5 : (dy < 0 ? 0.5 * -dy : 0.0))
+                                + waterCost + doorCost + climbCost + hazardCost;
+                        relax(next, cur.g + step, cur, goal, goalRange, best, closed, open);
                     }
                 }
             }
@@ -176,8 +360,42 @@ public final class Nav {
         return path;
     }
 
-    private static boolean clearColumn(ClientLevel level, BlockPos feet, boolean allowWater) {
-        return passable(level, feet, allowWater) && passable(level, feet.above(), allowWater);
+    private static void relax(BlockPos next, double g, Node cur, BlockPos goal, double goalRange,
+                              Map<Long, Node> best, Set<Long> closed, PriorityQueue<Node> open) {
+        long nk = next.asLong();
+        if (closed.contains(nk)) {
+            return;
+        }
+        Node prev = best.get(nk);
+        if (prev != null && prev.g <= g) {
+            return;
+        }
+        Node node = new Node(next, g, heuristic(next, goal, goalRange), cur);
+        best.put(nk, node);
+        open.add(node);
+    }
+
+    private static boolean clearColumn(ClientLevel level, BlockPos feet, boolean allowWater,
+                                       boolean canSwim, boolean lowClearance, boolean allowHazardEscape) {
+        if (!passable(level, feet, allowWater, true, allowHazardEscape)) {
+            return false;
+        }
+        if (lowClearance || (canSwim && isWater(level, feet))) {
+            return true;
+        }
+        return passable(level, feet.above(), allowWater, true, allowHazardEscape);
+    }
+
+    /** Stricter corner clearance for diagonals: never cut through closed doors or hazards. */
+    private static boolean clearCorner(ClientLevel level, BlockPos feet, boolean allowWater,
+                                       boolean canSwim, boolean lowClearance) {
+        if (!passable(level, feet, allowWater, false, false)) {
+            return false;
+        }
+        if (lowClearance || (canSwim && isWater(level, feet))) {
+            return true;
+        }
+        return passable(level, feet.above(), allowWater, false, false);
     }
 
     private static double heuristic(BlockPos a, BlockPos goal, double range) {
@@ -204,7 +422,12 @@ public final class Nav {
 
     /** Closest standable node to {@code origin} within {@code radius} (inclusive of origin). */
     public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius, boolean allowWater) {
-        if (standable(level, origin, allowWater)) {
+        return nearestStandable(level, origin, radius, allowWater, false, false);
+    }
+
+    public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius,
+                                            boolean allowWater, boolean allowSwim, boolean lowClearance) {
+        if (standable(level, origin, allowWater, allowSwim, lowClearance, false)) {
             return origin;
         }
         for (int r = 1; r <= radius; r++) {
@@ -215,7 +438,7 @@ public final class Nav {
                             continue;
                         }
                         BlockPos p = origin.offset(dx, dy, dz);
-                        if (standable(level, p, allowWater)) {
+                        if (standable(level, p, allowWater, allowSwim, lowClearance, false)) {
                             return p;
                         }
                     }

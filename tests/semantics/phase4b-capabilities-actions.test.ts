@@ -497,7 +497,8 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     expect(() => resolveWalkSearch({ maxNodes: 0 })).toThrow();
 
     expect(resolveWalkProfile(undefined)).toEqual(DEFAULT_WALK_PROFILE);
-    expect(resolveWalkProfile({ maxDrop: 99, allowWater: true })).toEqual({ allowSprint: true, maxDrop: 4, allowWater: true });
+    expect(resolveWalkProfile({ maxDrop: 99, allowWater: true })).toEqual({ allowSprint: true, maxDrop: 4, allowWater: true, allowSwim: false });
+    expect(resolveWalkProfile({ allowWater: true, allowSwim: true })).toEqual({ allowSprint: true, maxDrop: 3, allowWater: true, allowSwim: true });
     expect(resolveActionBudget({ maxTicks: 999999 })).toEqual({ stallTicks: 60, maxTicks: 6000 });
 
     // ResidentConfig wires smeltWatch:false, walk, bridgeBlocks, and actionBudget into runtime.
@@ -535,7 +536,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     try {
       const r = await runtime.invoker.invoke('act.nav.goto', { target: { kind: 'cell', pos: [1, 64, 0] } });
       expect(r.effectStatus).toBe('no_op');
-      expect((seenWalkOpts as { profile?: unknown }).profile).toEqual({ allowSprint: false, maxDrop: 2, allowWater: true });
+      expect((seenWalkOpts as { profile?: unknown }).profile).toEqual({ allowSprint: false, maxDrop: 2, allowWater: true, allowSwim: false });
 
       // Invalid explicit ActionBudget returns precondition_failed cleanly without calling driver.
       seenWalkOpts = undefined;
@@ -577,7 +578,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
         range: 1,
         maxNodes: 999999,
         thinkTimeoutMs: 10000,
-        profile: { allowSprint: false, maxDrop: 9, allowWater: true },
+        profile: { allowSprint: false, maxDrop: 9, allowWater: true, allowSwim: true },
       });
       expect(receipt.accepted).toBe(true);
       expect(receivedFrames[0]?.args).toEqual({
@@ -585,7 +586,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
         range: 1,
         maxNodes: 60000,
         thinkTimeoutMs: 5000,
-        profile: { allowSprint: false, maxDrop: 4, allowWater: true },
+        profile: { allowSprint: false, maxDrop: 4, allowWater: true, allowSwim: true },
       });
     } finally {
       await cm.close();

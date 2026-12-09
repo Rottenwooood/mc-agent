@@ -337,6 +337,7 @@ public final class PlayerActions {
         boolean allowSprint = true;
         int maxDrop = 3;
         boolean allowWater = false;
+        boolean allowSwim = false;
         if (args.has("profile") && args.get("profile").isJsonObject()) {
             JsonObject prof = args.getAsJsonObject("profile");
             if (prof.has("allowSprint") && !prof.get("allowSprint").isJsonNull()) {
@@ -348,11 +349,14 @@ public final class PlayerActions {
             if (prof.has("allowWater") && !prof.get("allowWater").isJsonNull()) {
                 allowWater = prof.get("allowWater").getAsBoolean();
             }
+            if (prof.has("allowSwim") && !prof.get("allowSwim").isJsonNull()) {
+                allowSwim = prof.get("allowSwim").getAsBoolean();
+            }
         }
         long timeout = optLong(args, "timeoutMs", 15000);
         return new WalkTask(mc, input, "goto", timeout + 2000,
                 (pl, lv) -> goal, range, maxNodes, thinkTimeoutMs,
-                allowSprint, maxDrop, allowWater);
+                allowSprint, maxDrop, allowWater, allowSwim);
     }
 
 public ControlTask steerTask(JsonObject args) {

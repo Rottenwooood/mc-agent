@@ -379,6 +379,20 @@ describe('WorldStore dimension and freshness boundaries', () => {
     const nether = store.shells.get('minecraft:the_nether');
     expect(overworld?.get([1, 64, 0])?.spec.id ?? 'minecraft:air').not.toBe('minecraft:netherrack');
     expect(nether?.get([0, 64, 0])?.spec.id).toBe('minecraft:netherrack');
+
+    // Cross-dimension entity_delta must be ignored; returning to overworld refreshes shell.
+    port.frames.push({
+      kind: 'entity_delta',
+      seq: 31,
+      tick: 104,
+      dimension: 'minecraft:overworld',
+      spawned: [{ id: 99, type: 'minecraft:pig', pos: [1, 64, 0], vel: [0, 0, 0], yaw: 0, pitch: 0, hostile: false, projectile: false, onGround: true }],
+      updated: [],
+      removed: [],
+    });
+    await settle(20);
+    expect(store.entities.has(99)).toBe(false);
+
     bus.stop();
     store.stop();
   });

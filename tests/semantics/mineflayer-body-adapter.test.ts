@@ -351,6 +351,11 @@ describe('MineflayerBodyAdapter', () => {
     for (const z of [0, -1]) {
       expect(neighbors.some((m: any) => m.x === -1 && m.y === 63 && m.z === z)).toBe(maxDrop >= 1);
     }
+
+    // With allowSwim: true, unsupported deep water neighbors are permitted.
+    (body as any).strictMovements(bot, { allowSprint: true, maxDrop, allowWater: true, allowSwim: true });
+    const swimNeighbors = capturedMoves.getNeighbors(new Vec3(0, 64, 0));
+    expect(swimNeighbors.some((m: any) => m.x === 0 && m.y === 64 && m.z === 1)).toBe(true);
   });
 
   it('treats the native main-hand entity interaction as a synchronous dispatch', async () => {

@@ -152,7 +152,8 @@ const WALK_PROFILE: VSchema = sObj({
   allowSprint: f(sBool),
   maxDrop: f(sNum({ integer: true, min: 0 })),
   allowWater: f(sBool),
-}, { summary: '{allowSprint?,maxDrop?,allowWater?}' });
+  allowSwim: f(sBool),
+}, { summary: '{allowSprint?,maxDrop?,allowWater?,allowSwim?}' });
 const ITEM_STACK_FILTER: VSchema = sObj({
   item: f(sStr(1), true),
   count: f(sNum({ integer: true, min: 1, max: 64 })),

@@ -76,12 +76,14 @@ export interface WalkProfile {
   allowSprint?: boolean;
   maxDrop?: number;
   allowWater?: boolean;
+  allowSwim?: boolean;
 }
 
 export interface ResolvedWalkProfile {
   allowSprint: boolean;
   maxDrop: number;
   allowWater: boolean;
+  allowSwim: boolean;
 }
 
 /** Positive finite execution budget; explicit overrides default, clamped by hard limits (spec §3.3). */
@@ -107,6 +109,7 @@ export const DEFAULT_WALK_PROFILE: Readonly<ResolvedWalkProfile> = Object.freeze
   allowSprint: true,
   maxDrop: 3,
   allowWater: false,
+  allowSwim: false,
 });
 
 export const WALK_HARD_LIMITS = Object.freeze({
@@ -141,6 +144,7 @@ export function resolveWalkProfile(
 ): ResolvedWalkProfile {
   const allowSprint = explicit?.allowSprint ?? sessionDefault?.allowSprint ?? DEFAULT_WALK_PROFILE.allowSprint;
   const allowWater = explicit?.allowWater ?? sessionDefault?.allowWater ?? DEFAULT_WALK_PROFILE.allowWater;
+  const allowSwim = explicit?.allowSwim ?? sessionDefault?.allowSwim ?? DEFAULT_WALK_PROFILE.allowSwim;
   const rawDrop = explicit?.maxDrop ?? sessionDefault?.maxDrop ?? DEFAULT_WALK_PROFILE.maxDrop;
   if (typeof rawDrop !== 'number' || !Number.isFinite(rawDrop) || !Number.isInteger(rawDrop) || rawDrop < 0) {
     throw new Error('WalkProfile.maxDrop must be a non-negative integer');
@@ -149,6 +153,7 @@ export function resolveWalkProfile(
     allowSprint: Boolean(allowSprint),
     maxDrop: Math.min(rawDrop, WALK_HARD_LIMITS.maxDrop),
     allowWater: Boolean(allowWater),
+    allowSwim: Boolean(allowSwim),
   };
 }
 

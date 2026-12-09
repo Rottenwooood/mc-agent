@@ -6,18 +6,25 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Walks the local player along a bounded A* path by writing movement input (never by setting
- * position/velocity). Recomputes on a dynamic goal (follow) and detects being stuck.
+ * Walks, climbs, crawls, or swims the local player along a bounded A* path by writing movement
+ * input (never by setting position/velocity). Automatically opens hand-openable doors/fence gates
+ * encountered on the path and detects being stuck or crossing dimensions.
  *
- * <p>This is the pure walking primitive: it never digs or places. Terrain modification belongs to
- * the single-block mining primitive, not to navigation.
+ * <p>This is the pure navigation primitive: it never digs or places. Terrain modification belongs
+ * to the single-block mining/placing primitives, not to navigation.
  */
 public final class WalkTask extends ControlTask {
 
@@ -27,7 +34,7 @@ public final class WalkTask extends ControlTask {
     }
 
     private static final double MAX_DIST = 256.0;
-    private static final float MAX_PITCH_STEP = 8.0F;
+    private static final float MAX_PITCH_STEP = 12.0F;
 
     private final Minecraft mc;
     private final ControlledInput input;
@@ -38,16 +45,26 @@ public final class WalkTask extends ControlTask {
     private final boolean allowSprint;
     private final int maxDrop;
     private final boolean allowWater;
+    private final boolean allowSwim;
 
+    private ResourceKey<Level> startDimension;
     private List<BlockPos> path = List.of();
     private int index;
     private int nodeTicks;
     private int recomputes;
     private int settle;
+    private int doorCooldown;
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
                     GoalSource goal, double range, int maxNodes, long thinkTimeoutMs,
                     boolean allowSprint, int maxDrop, boolean allowWater) {
+        this(mc, input, label, budgetMs, goal, range, maxNodes, thinkTimeoutMs,
+                allowSprint, maxDrop, allowWater, false);
+    }
+
+    public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
+                    GoalSource goal, double range, int maxNodes, long thinkTimeoutMs,
+                    boolean allowSprint, int maxDrop, boolean allowWater, boolean allowSwim) {
         super(label, budgetMs);
         this.mc = mc;
         this.input = input;
@@ -58,6 +75,7 @@ public final class WalkTask extends ControlTask {
         this.allowSprint = allowSprint;
         this.maxDrop = Math.max(0, Math.min(4, maxDrop));
         this.allowWater = allowWater;
+        this.allowSwim = allowWater && allowSwim;
     }
 
     @Override
@@ -74,6 +92,17 @@ public final class WalkTask extends ControlTask {
             complete(Wire.rejected("no player in world"));
             return true;
         }
+        if (startDimension == null) {
+            startDimension = level.dimension();
+        } else if (!level.dimension().equals(startDimension)) {
+            input.reset();
+            p.setSprinting(false);
+            complete(Wire.rejected("dimension_changed", "dimension changed during walk"));
+            return true;
+        }
+        if (doorCooldown > 0) {
+            doorCooldown--;
+        }
 
         BlockPos target = goal.target(p, level);
         if (target == null) {
@@ -86,7 +115,8 @@ public final class WalkTask extends ControlTask {
         if (arrived(p, pblock, target)) {
             input.reset();
             p.setSprinting(false);
-            if (p.onGround()) {
+            boolean stable = p.onGround() || p.onClimbable() || (allowSwim && p.isInWater());
+            if (stable) {
                 settle++;
                 if (settle >= 2) {
                     complete(Wire.accepted("path resolved"));
@@ -99,10 +129,11 @@ public final class WalkTask extends ControlTask {
         }
         settle = 0;
 
+        boolean lowClearance = p.getBbHeight() <= 1.0F;
         if (path.isEmpty() || index >= path.size()) {
             AtomicBoolean timedOut = new AtomicBoolean(false);
-            path = Nav.findPath(level, pblock, target, range, maxNodes, MAX_DIST, thinkTimeoutMs, maxDrop, allowWater,
-                    this::cancelled, timedOut);
+            path = Nav.findPath(level, pblock, target, range, maxNodes, MAX_DIST, thinkTimeoutMs,
+                    maxDrop, allowWater, allowSwim, lowClearance, this::cancelled, timedOut);
             index = 0;
             nodeTicks = 0;
             if (cancelled()) {
@@ -117,7 +148,7 @@ public final class WalkTask extends ControlTask {
                 JsonObject receipt = Wire.rejected("no_path", timedOut.get()
                         ? "no_path: path search budget exceeded"
                         : "no_path: no walkable path to target");
-                JsonObject blocker = findBlocker(level, pblock, target, allowWater);
+                JsonObject blocker = findBlocker(level, pblock, target, allowWater, allowSwim, lowClearance);
                 if (blocker != null) receipt.add("blocker", blocker);
                 complete(receipt);
                 return true;
@@ -129,15 +160,35 @@ public final class WalkTask extends ControlTask {
         double dz = (next.getZ() + 0.5) - p.getZ();
         double hd = Math.hypot(dx, dz);
         double dy = next.getY() - p.getY();
-        // Advance only when standing near the node at its level: advancing while still
-        // overhanging an upper ledge (|dy| >= 1) skips the descent step or causes bouncing.
-        if (index < path.size() - 1 && hd < 0.7 && Math.abs(dy) < 0.7 && p.onGround()) {
+
+        boolean climbingMode = p.onClimbable()
+                || Nav.isClimbable(level, pblock)
+                || Nav.isClimbable(level, next)
+                || Nav.isScaffolding(level, pblock.below());
+        boolean swimMode = allowSwim && (p.isInWater() || Nav.isWater(level, next));
+        boolean inTrap = Nav.isTrapped(level, pblock);
+
+        // Advance only when close to the waypoint at its height. Climbing, swimming, and hazard
+        // escape advance without requiring onGround().
+        boolean reachedNode;
+        if (climbingMode) {
+            reachedNode = hd < 0.65 && Math.abs(dy) < 0.6;
+        } else if (swimMode) {
+            reachedNode = hd < 0.75 && Math.abs(dy) < 0.75;
+        } else if (inTrap) {
+            reachedNode = hd < 0.75 && Math.abs(dy) < 0.8;
+        } else {
+            reachedNode = hd < 0.7 && Math.abs(dy) < 0.7 && p.onGround();
+        }
+        if (index < path.size() - 1 && reachedNode) {
             noteMoved();
             index++;
             nodeTicks = 0;
             return false;
         }
-        if (++nodeTicks > 100) {
+
+        int stuckBudget = inTrap ? 240 : 120;
+        if (++nodeTicks > stuckBudget) {
             nodeTicks = 0;
             recomputes++;
             path = List.of();
@@ -150,20 +201,153 @@ public final class WalkTask extends ControlTask {
             return false;
         }
 
+        // Open any closed hand-openable door or fence gate along the immediate path before walking in.
+        if (tryOpenBlockingDoor(p, level, pblock, next)) {
+            return false;
+        }
+
+        // Mode A: 3D swimming in water.
+        if (allowSwim && p.isInWater()) {
+            stepSwim(p, level, pblock, next, dx, dy, dz, hd);
+            return false;
+        }
+
+        // Mode B: climbing ladders, scaffolding, or vines.
+        boolean onOrInClimbable = p.onClimbable()
+                || Nav.isClimbable(level, pblock)
+                || Nav.isScaffolding(level, pblock.below());
+        if (onOrInClimbable && Math.abs(dy) > 0.2) {
+            stepClimb(p, level, pblock, next, dx, dy, dz, hd);
+            return false;
+        }
+
+        // Mode C: ordinary walking, 1-block crawling, or escaping enterable traps.
         BlockPos ahead = path.get(Math.min(index + 2, path.size() - 1));
         double lookDist = Math.max(1.5, Math.hypot(ahead.getX() + 0.5 - p.getX(), ahead.getZ() + 0.5 - p.getZ()));
-        float pitch = (float) -Math.toDegrees(Math.atan2(ahead.getY() - p.getY() - 0.25, lookDist));
-        p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        float pitch = lowClearance
+                ? 0.0F
+                : (float) -Math.toDegrees(Math.atan2(ahead.getY() - p.getY() - 0.25, lookDist));
+        if (hd > 0.05) {
+            p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        }
         p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, pitch - p.getXRot())));
         input.move(1.0F, 0.0F);
-        // Shallow water can lift the player off its solid floor while stepping onto the bank.
-        boolean stepUp = next.getY() == pblock.getY() + 1 && dy > 0.5 && hd < 1.6;
+
+        boolean stepUp = next.getY() == pblock.getY() + 1 && dy > 0.4 && hd < 1.6;
         input.jumping = stepUp && (p.onGround()
+                || inTrap
                 || (allowWater && p.isInWater() && Nav.standable(level, pblock, true)));
         input.shiftKeyDown = false;
         boolean inFluid = !level.getBlockState(pblock).getFluidState().isEmpty();
+        boolean approachingClimbable = Nav.isClimbable(level, next) || Nav.isClimbable(level, pblock);
         boolean hasRunway = (path.size() - index) >= 2 || Nav.dist3(pblock, target) >= 2.0;
-        p.setSprinting(allowSprint && !inFluid && !input.jumping && dy <= 0.1 && hasRunway && p.onGround() && p.getFoodData().getFoodLevel() > 6);
+        p.setSprinting(allowSprint && !inFluid && !inTrap && !lowClearance && !approachingClimbable
+                && !input.jumping && dy <= 0.1 && hasRunway && p.onGround()
+                && p.getFoodData().getFoodLevel() > 6);
+        return false;
+    }
+
+    private void stepSwim(LocalPlayer p, ClientLevel level, BlockPos pblock, BlockPos next,
+                          double dx, double dy, double dz, double hd) {
+        // Exiting water onto a dry bank: push forward and jump onto the ledge.
+        if (!Nav.isWater(level, next) && next.getY() >= pblock.getY()) {
+            if (hd > 0.05) {
+                p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+            }
+            p.setXRot(0.0F);
+            input.move(1.0F, 0.0F);
+            input.jumping = true;
+            input.shiftKeyDown = false;
+            p.setSprinting(false);
+            return;
+        }
+        if (hd > 0.1) {
+            p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        }
+        double targetCenterY = next.getY() + 0.35;
+        double bodyCenterY = p.getY() + 0.35;
+        double pitchDy = targetCenterY - bodyCenterY;
+        float desiredPitch;
+        if (hd <= 0.4 && dy < -0.35) {
+            desiredPitch = 70.0F;
+        } else if (hd <= 0.4 && dy > 0.35) {
+            desiredPitch = -55.0F;
+        } else {
+            desiredPitch = (float) -Math.toDegrees(Math.atan2(pitchDy, Math.max(0.3, hd)));
+            desiredPitch = Math.max(-75.0F, Math.min(75.0F, desiredPitch));
+        }
+        p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, desiredPitch - p.getXRot())));
+
+        boolean canSprintFood = p.getFoodData().getFoodLevel() > 6;
+        if (dy > 0.35) {
+            input.jumping = true;
+            input.shiftKeyDown = false;
+            input.move(hd > 0.2 ? 1.0F : 0.0F, 0.0F);
+            p.setSprinting(allowSprint && canSprintFood && hd > 0.5 && p.isUnderWater());
+        } else if (dy < -0.25) {
+            input.jumping = false;
+            input.shiftKeyDown = false;
+            input.move(1.0F, 0.0F);
+            p.setSprinting(allowSprint && canSprintFood);
+        } else {
+            boolean lowCeiling = !Nav.passable(level, next.above(), true, true, false);
+            input.jumping = !p.isUnderWater() && dy > 0.05;
+            input.shiftKeyDown = false;
+            input.move(1.0F, 0.0F);
+            p.setSprinting((allowSprint || lowCeiling) && canSprintFood);
+        }
+    }
+
+    private void stepClimb(LocalPlayer p, ClientLevel level, BlockPos pblock, BlockPos next,
+                           double dx, double dy, double dz, double hd) {
+        if (hd > 0.1) {
+            p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        }
+        float desiredPitch = dy > 0 ? -35.0F : 35.0F;
+        p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, desiredPitch - p.getXRot())));
+        p.setSprinting(false);
+        if (dy > 0.2) {
+            input.jumping = true;
+            input.shiftKeyDown = false;
+            // Stepping off the top of a ladder onto a higher adjacent ledge needs full forward drive.
+            if (!Nav.isClimbable(level, next) && hd > 0.25) {
+                input.move(1.0F, 0.0F);
+            } else {
+                input.move(hd > 0.15 ? 0.5F : 0.0F, 0.0F);
+            }
+        } else {
+            boolean scaffold = Nav.isScaffolding(level, pblock)
+                    || Nav.isScaffolding(level, pblock.below())
+                    || Nav.isScaffolding(level, next);
+            input.jumping = false;
+            input.shiftKeyDown = scaffold;
+            input.move(hd > 0.18 ? 0.45F : 0.0F, 0.0F);
+        }
+    }
+
+    private boolean tryOpenBlockingDoor(LocalPlayer p, ClientLevel level, BlockPos pblock, BlockPos next) {
+        if (doorCooldown > 0 || mc.gameMode == null) {
+            return false;
+        }
+        BlockPos ahead = index + 1 < path.size() ? path.get(index + 1) : null;
+        BlockPos[] candidates = ahead != null
+                ? new BlockPos[] {pblock, next, next.above(), ahead, ahead.above()}
+                : new BlockPos[] {pblock, next, next.above()};
+        Vec3 eye = p.getEyePosition();
+        for (BlockPos c : candidates) {
+            BlockState st = level.getBlockState(c);
+            if (!Nav.isClosedDoor(st)) continue;
+            Vec3 center = Vec3.atCenterOf(c);
+            if (eye.distanceToSqr(center) > 2.8 * 2.8) continue;
+            input.shiftKeyDown = false;
+            Aim.look(p, center.x, center.y, center.z);
+            Direction face = Direction.getNearest(center.x - eye.x, center.y - eye.y, center.z - eye.z).getOpposite();
+            BlockHitResult hit = new BlockHitResult(center, face, c, false);
+            mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, hit);
+            p.swing(InteractionHand.MAIN_HAND);
+            doorCooldown = 8;
+            return true;
+        }
         return false;
     }
 
@@ -183,8 +367,9 @@ public final class WalkTask extends ControlTask {
     }
 
     /** Best known blocking cell/block when the pure-walk search finds no path. */
-    private static JsonObject findBlocker(ClientLevel level, BlockPos start, BlockPos target, boolean allowWater) {
-        if (!Nav.standable(level, target, allowWater)) {
+    private static JsonObject findBlocker(ClientLevel level, BlockPos start, BlockPos target,
+                                          boolean allowWater, boolean allowSwim, boolean lowClearance) {
+        if (!Nav.standable(level, target, allowWater, allowSwim, lowClearance, false)) {
             return blocker(level, target);
         }
         double dx = target.getX() - start.getX();
@@ -198,7 +383,7 @@ public final class WalkTask extends ControlTask {
                     (int) Math.floor(start.getY() + dy * t),
                     (int) Math.floor(start.getZ() + dz * t));
             if (!Nav.passable(level, pos, allowWater)) return blocker(level, pos);
-            if (!Nav.passable(level, pos.above(), allowWater)) return blocker(level, pos.above());
+            if (!lowClearance && !Nav.passable(level, pos.above(), allowWater)) return blocker(level, pos.above());
         }
         return null;
     }
@@ -214,5 +399,4 @@ public final class WalkTask extends ControlTask {
         out.addProperty("block", BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
         return out;
     }
-
 }

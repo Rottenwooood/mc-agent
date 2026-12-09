@@ -26,12 +26,17 @@ public final class EntityDiffTracker {
                         double hp, boolean onGround, int itemCount, JsonObject metadata) {}
 
     private final Map<UUID, Map<Integer, Snap>> snapshots = new HashMap<>();
+    private final Map<UUID, String> dimensions = new HashMap<>();
 
     public void tick(ServerPlayer player, StreamHub hub, long tick, EventLog log) {
         ServerLevel level = player.serverLevel();
+        String dim = level.dimension().location().toString();
+        String prevDim = dimensions.put(player.getUUID(), dim);
         List<Entity> nearby = level.getEntities(player, player.getBoundingBox().inflate(RADIUS),
                 e -> e != player && e.isAlive());
-        Map<Integer, Snap> previous = snapshots.getOrDefault(player.getUUID(), Map.of());
+        Map<Integer, Snap> previous = dim.equals(prevDim)
+                ? snapshots.getOrDefault(player.getUUID(), Map.of())
+                : Map.of();
         Map<Integer, Snap> published = new HashMap<>(nearby.size());
 
         JsonArray spawned = new JsonArray();
@@ -72,6 +77,7 @@ public final class EntityDiffTracker {
 
     public void forget(UUID player) {
         snapshots.remove(player);
+        dimensions.remove(player);
     }
 
     private static Snap snapshot(Entity e, ServerPlayer viewer) {

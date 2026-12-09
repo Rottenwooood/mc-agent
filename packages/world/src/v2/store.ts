@@ -442,7 +442,8 @@ export class WorldStore implements ShellSource {
           this.raycastRevision += 1;
           this.invalidateCrosshair();
         }
-        if (previous && previous.dimension !== frame.self.dimension) {
+        const dimChanged = previous !== undefined && previous.dimension !== frame.self.dimension;
+        if (dimChanged) {
           this.toolCapabilities.clear();
           this.sounds.length = 0;
           this.messages.length = 0;
@@ -458,7 +459,7 @@ export class WorldStore implements ShellSource {
           observedTick: frame.tick,
           coverage: FACT_COVERAGE,
         };
-        this.touchShell(frame.self);
+        this.touchShell(frame.self, dimChanged);
         return;
       }
       case 'block_changed':
@@ -487,6 +488,7 @@ export class WorldStore implements ShellSource {
         return;
       }
       case 'entity_delta': {
+        if (frame.dimension !== this.selfFact?.value.dimension) return;
         this.tick = Math.max(this.tick, frame.tick);
         this.seq = Math.max(this.seq, frame.seq);
         for (const entity of frame.spawned) this.entityMap.set(entity.id, entity);
@@ -569,9 +571,10 @@ export class WorldStore implements ShellSource {
     this.crosshairScanned = 0;
   }
 
-  private touchShell(self: SelfState): void {
+  private touchShell(self: SelfState, forceRefresh = false): void {
     const shell = this.shellFor(self.dimension);
-    void shell.recenter(self.feetCell).catch((e) => this.opts.onError?.(e));
+    const op = forceRefresh ? shell.refresh(self.feetCell) : shell.recenter(self.feetCell);
+    void op.catch((e) => this.opts.onError?.(e));
   }
 
   private buildInventoryFact(tick: number, coverage: Coverage): Fact<InvItemStack[]> {

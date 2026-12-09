@@ -613,7 +613,7 @@ export class MineflayerBodyAdapter implements BodyPort {
     moves.canDig = false;
     moves.allow1by1towers = false;
     moves.allowParkour = false;
-    moves.canOpenDoors = false;
+    moves.canOpenDoors = true;
     moves.allowSprinting = profile.allowSprint;
     // The pathfinder's landing search measures to the supporting block, one below the feet.
     moves.maxDropDown = profile.maxDrop + 1;
@@ -661,11 +661,12 @@ export class MineflayerBodyAdapter implements BodyPort {
           const isWaterBlock = (b: any): boolean =>
             waterIds.has(b.type) || b.getProperties?.()?.waterlogged === true;
           if (lavaIds.has(feet.type) || lavaIds.has(head.type) || lavaIds.has(below.type)) return false;
-          if (waterIds.has(below.type)) return false;
+          const canSwim = profile.allowWater && profile.allowSwim;
+          if (!canSwim && waterIds.has(below.type)) return false;
           if (isWaterBlock(feet) || isWaterBlock(head)) {
             if (!profile.allowWater) return false;
-            // Allow wading (including 2-deep water) only when supported by solid ground below; forbid swimming.
-            if (below.boundingBox !== 'block') return false;
+            // Allow wading when supported by solid ground below; allow unsupported water only when allowSwim is enabled.
+            if (!canSwim && below.boundingBox !== 'block') return false;
           }
           return true;
         });
