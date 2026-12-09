@@ -232,13 +232,13 @@ export async function startBridge(): Promise<void> {
       r = await client.request('call', name, args);
     } catch (e) {
       return {
-        content: [{ type: 'text', text: JSON.stringify({ tool: name, effectStatus: 'unobservable', controlStatus: 'needs_replan', reason: 'resident_error', error: String((e as Error)?.message ?? e) }) }],
+        content: [{ type: 'text', text: JSON.stringify({ tool: name, effectStatus: 'unobservable', controlStatus: 'needs_replan', reason: 'backend_error', error: String((e as Error)?.message ?? e) }) }],
         isError: true,
       };
     }
     if (!r.ok || !('result' in r)) {
       return {
-        content: [{ type: 'text', text: JSON.stringify({ tool: name, effectStatus: 'unobservable', controlStatus: 'needs_replan', reason: 'resident_error', error: (r as { error?: string }).error }) }],
+        content: [{ type: 'text', text: JSON.stringify({ tool: name, effectStatus: 'unobservable', controlStatus: 'needs_replan', reason: 'backend_error', error: (r as { error?: string }).error }) }],
         isError: true,
       };
     }

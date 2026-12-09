@@ -29,16 +29,10 @@ export async function startResident(opts: {
   try { fs.unlinkSync(sockPath); } catch { /* no stale socket */ }
 
   const connections = new Set<net.Socket>();
-  let signature = '';
 
   const sync = (): void => {
-    // Tools are fixed; this keeps runtime flow definitions synced with active library versions.
-    runtime.syncDynamicTools();
-    const next = runtime.registry.list().map((t) => t.name).sort().join(',');
-    if (next !== signature) {
-      signature = next;
-      for (const conn of connections) writeLine(conn, { op: 'tools_changed' });
-    }
+    // Tools are fixed; keep runtime Flow definitions synced with active library versions.
+    runtime.syncActiveFlows();
   };
 
   const tools = (): ToolSummary[] => runtime.registry.list().map((t) => ({

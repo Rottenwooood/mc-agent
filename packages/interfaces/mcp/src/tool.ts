@@ -6,19 +6,14 @@ export interface ToolDef {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler(args: Record<string, unknown>): Promise<unknown>;
 }
 
-/** In-memory registry supporting runtime add/remove and tools/list_changed. */
+/** In-memory registry for the static MCP tool surface. */
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDef>();
 
   register(def: ToolDef): void {
     this.tools.set(def.name, def);
-  }
-
-  unregister(name: string): boolean {
-    return this.tools.delete(name);
   }
 
   get(name: string): ToolDef | undefined {

@@ -1,7 +1,5 @@
 // Resident <-> bridge wire protocol (newline-delimited JSON over a Unix socket).
 
-import path from 'node:path';
-
 export function socketPath(): string {
   return process.env.MCAGENT_SOCK ?? '/tmp/opencode/mc-agent.sock';
 }
@@ -59,8 +57,3 @@ export interface ToolsChangedMsg {
 }
 
 export type ResidentMsg = Res | ToolsChangedMsg | { op: 'progress'; id: number };
-
-export function ensureDirFor(file: string): void {
-  // Kept tiny; caller imports fs directly for unlink/listen.
-  void path.dirname(file);
-}

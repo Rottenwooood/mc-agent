@@ -5,7 +5,7 @@
 // `flow.promote` can activate it only after the configured gate. Rollback restores the
 // previous superseded version; retirement removes the active surface without deleting history.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   FlowBudget,
@@ -19,7 +19,6 @@ import type {
 } from '@mc-agent/schema';
 import {
   bindExprVars,
-  literalExpr,
   normalizeGuardSpec,
   normalizeGuardTemplate,
   validateFlowParams,
@@ -589,7 +588,9 @@ export class ActionLibrary {
 
   save(path: string): void {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(this.toJSON(), null, 2));
+    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.toJSON(), null, 2));
+    renameSync(tmp, path);
   }
 
   private persist(): void {

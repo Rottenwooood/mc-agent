@@ -10,7 +10,6 @@ import type {
   GuardSpec,
   Hand,
   LookParams,
-  Receipt,
   RecipeQuery,
   TagSelector,
   Target,
@@ -103,9 +102,4 @@ export interface RawExecutionResult<T = unknown> extends ActionResult<T> {
 
 export interface L2ActionOptions {
   report?: 'detail' | 'compact';
-}
-
-export interface BlockRef {
-  pos: Vec3;
-  block: BlockSpec;
 }

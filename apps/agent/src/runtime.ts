@@ -65,6 +65,7 @@ export class ResidentRuntime {
   private started = false;
   private stopped = false;
   private toolSignature = '';
+  private readonly runningFlows = new Set<string>();
 
   constructor(
     readonly worldPort: WorldPort,
@@ -123,7 +124,7 @@ export class ResidentRuntime {
     this.skills.installBuiltin(FLOW_IR_SPEC);
     this.working = new WorkingMemory(this.skills, config.skillsPath);
     this.installStaticTools();
-    this.syncDynamicTools();
+    this.syncActiveFlows();
     const reflexExecutor: ReflexExecutor = async (request) => {
       const active = this.library.active(request.flow);
       if (!active) {
@@ -179,18 +180,17 @@ export class ResidentRuntime {
   }
 
   /** Sync active archived Flow definitions into FlowEvaluator without changing the 15 MCP tools. */
-  syncDynamicTools(): boolean {
+  syncActiveFlows(): void {
     const allActive = this.library.activePrograms();
     const sig = allActive
       .map((v) => `${v.program.name}@${v.version}:${JSON.stringify(v.program)}`)
       .sort()
       .join('\n');
-    if (sig === this.toolSignature) return false;
+    if (sig === this.toolSignature) return;
     // Publish a complete active set atomically; validation sees every sibling definition
     // regardless of archive order, and a failure leaves the previous set untouched.
     this.flow.replaceFlows(allActive.map((v) => v.program));
     this.toolSignature = sig;
-    return false;
   }
 
   async call(name: string, args: Record<string, unknown> = {}, client?: Omit<FlowExecution, 'idleTimeoutMs'>): Promise<unknown> {
@@ -290,18 +290,6 @@ export class ResidentRuntime {
         title: spec.title,
         description: spec.description,
         inputSchema: buildMcpInputSchema(spec),
-        handler: async (rawArgs) => {
-          const validated = validateMcpCall(spec.name, rawArgs);
-          if (!validated.ok) {
-            const detail = validated.signature ? `${validated.error}\nsignature: ${validated.signature}` : validated.error;
-            return this.bad(
-              validated.opName ?? spec.name,
-              detail,
-              validated.opName && validated.signature ? { op: validated.opName, signature: validated.signature } : undefined,
-            );
-          }
-          return this.dispatchOp(validated.opName, validated.args, validated.report);
-        },
       });
     }
   }
@@ -351,7 +339,7 @@ export class ResidentRuntime {
       }
       return this.runRecorded(active.program.name!, active.version, active.program, params, report, budget, guards, execution);
     }
-    if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report);
+    if (opName.startsWith('flow.')) return this.dispatchFlowLib(opName, args, report, client);
     if (opName.startsWith('skill.')) return this.dispatchSkill(opName, args);
     return this.bad(opName, `unknown operation ${opName}`);
   }
@@ -396,7 +384,12 @@ export class ResidentRuntime {
     });
   }
 
-  private async dispatchFlowLib(name: string, args: Record<string, unknown>, report: 'detail' | 'compact'): Promise<unknown> {
+  private async dispatchFlowLib(
+    name: string,
+    args: Record<string, unknown>,
+    report: 'detail' | 'compact',
+    client?: Omit<FlowExecution, 'idleTimeoutMs'>,
+  ): Promise<unknown> {
     switch (name) {
       case 'flow.validate': {
         if (args.guard && typeof args.guard === 'object') {
@@ -442,7 +435,7 @@ export class ResidentRuntime {
             steps: normalized.steps,
             budget: normalized.budget,
           }, { draft: args.draft === true });
-          if (v.status === 'active') this.syncDynamicTools();
+          if (v.status === 'active') this.syncActiveFlows();
           return this.ok(name, { name: program.name, version: v.version, status: v.status });
         } catch (e) {
           return this.bad(name, String((e as Error)?.message ?? e));
@@ -473,6 +466,9 @@ export class ResidentRuntime {
         } catch (e) {
           return this.bad(name, String((e as Error)?.message ?? e));
         }
+        const execution: FlowExecution | undefined = client
+          ? { ...client, idleTimeoutMs: Number(args.idleTimeoutMs ?? DEFAULT_FLOW_IDLE_TIMEOUT_MS) }
+          : undefined;
         const result = await this.runRecorded(
           flowName,
           archived.version,
@@ -480,6 +476,8 @@ export class ResidentRuntime {
           (args.params as Record<string, unknown>) ?? {},
           report,
           this.budgetFrom(args),
+          undefined,
+          execution,
         );
         return { ...result, data: { result: result.data ?? null, version: archived.version, gate: this.library.evaluate(flowName, archived.version) } };
       }
@@ -499,12 +497,15 @@ export class ResidentRuntime {
         if (invalid) return this.bad(name, invalid);
         const decision = this.library.activate(flowName, version);
         if (!decision.activate) return this.fail(name, decision.reason);
-        this.syncDynamicTools();
+        this.syncActiveFlows();
         return this.ok(name, { name: flowName, version: decision.version, gate: decision });
       }
       case 'flow.rollback': {
         const flowName = String(args.name);
         const reason = typeof args.reason === 'string' ? args.reason : 'rollback requested';
+        if (this.runningFlows.has(flowName)) {
+          return this.bad(name, `flow ${flowName} is currently running`);
+        }
         if (this.library.getGuard(flowName) && !this.library.get(flowName)) {
           if (!this.library.rollbackGuard(flowName, reason)) return this.bad(name, `cannot rollback guard ${flowName}`);
           return this.ok(name, { name: flowName, kind: 'guard', activeVersion: this.library.activeGuard(flowName)?.version ?? null });
@@ -514,12 +515,15 @@ export class ResidentRuntime {
         const invalid = this.validateCandidate(this.candidateActive(flowName, previous?.program));
         if (invalid) return this.bad(name, invalid);
         if (!this.library.rollback(flowName, reason)) return this.bad(name, `unknown flow ${flowName}`);
-        this.syncDynamicTools();
+        this.syncActiveFlows();
         return this.ok(name, { name: flowName, activeVersion: this.library.active(flowName)?.version ?? null });
       }
       case 'flow.retire': {
         const flowName = String(args.name);
         const reason = typeof args.reason === 'string' ? args.reason : 'retired';
+        if (this.runningFlows.has(flowName)) {
+          return this.bad(name, `flow ${flowName} is currently running`);
+        }
         if (this.library.getGuard(flowName) && !this.library.get(flowName)) {
           if (!this.library.retireGuard(flowName, reason)) return this.bad(name, `cannot retire guard ${flowName}`);
           return this.ok(name, { name: flowName, kind: 'guard', activeVersion: null });
@@ -531,7 +535,7 @@ export class ResidentRuntime {
         const invalid = this.validateCandidate(this.candidateActive(flowName, undefined));
         if (invalid) return this.bad(name, invalid);
         if (!this.library.retire(flowName, reason)) return this.bad(name, `unknown flow ${flowName}`);
-        this.syncDynamicTools();
+        this.syncActiveFlows();
         return this.ok(name, { name: flowName, activeVersion: null });
       }
       default:
@@ -593,10 +597,15 @@ export class ResidentRuntime {
     guards?: unknown[],
     execution?: FlowExecution,
   ) {
-    const result = await this.flow.run(program, params, report, budget, this.hud(), 3, guards, execution);
-    const outcome = result.effectStatus === 'pass' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
-    this.library.record(name, version, { outcome });
-    return result;
+    this.runningFlows.add(name);
+    try {
+      const result = await this.flow.run(program, params, report, budget, this.hud(), 3, guards, execution);
+      const outcome = result.effectStatus === 'pass' ? 'pass' : result.effectStatus === 'fail' ? 'fail' : 'unknown';
+      this.library.record(name, version, { outcome });
+      return result;
+    } finally {
+      this.runningFlows.delete(name);
+    }
   }
 
   private candidateActive(name: string, replacement: FlowProgram | undefined): FlowProgram[] {
@@ -676,12 +685,12 @@ export class ResidentRuntime {
 function isBodyOp(opName: string): boolean {
   return opName === 'flow.run'
     || opName === 'flow.test'
-    || opName.startsWith('act.');
+    || opName.startsWith('act.')
+    || (opName.startsWith('body.') && opName !== 'body.session.state' && opName !== 'body.motion.stop');
 }
 
 function usesDiscreteBody(opName: string): boolean {
-  return isBodyOp(opName) || (opName.startsWith('body.') && opName !== 'body.session.state' &&
-    opName !== 'body.motion.stream' && opName !== 'body.motion.stop');
+  return isBodyOp(opName) && opName !== 'body.motion.stream';
 }
 
 export function createRuntimeFromEnv(): ResidentRuntime {
