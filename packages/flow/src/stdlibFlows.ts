@@ -7,11 +7,15 @@ const noHostile: GuardSpec = {
 };
 
 // Declarative built-in flows (spec §8.2). They use the same schema as user-authored IR.
+const bpStand = (pos: Expr): Expr => ({ op: 'vec_add', args: [pos, { array: [0, 1, 0] }] });
+const bpHead = (pos: Expr): Expr => ({ op: 'vec_add', args: [pos, { array: [0, 2, 0] }] });
+
 export const BLUEPRINT3D: FlowProgram = {
   name: 'lib.std.blueprint3d',
   params: {
     origin: { kind: 'vec3', required: true },
     grid: { kind: 'array', required: true, items: { kind: 'array', items: { kind: 'array', items: { kind: 'block_spec', nullable: true } } } },
+    useScaffolding: { kind: 'boolean', default: true },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   steps: [
@@ -31,7 +35,92 @@ export const BLUEPRINT3D: FlowProgram = {
           cond: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } },
           then: [],
           else: [
-            { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } }, block: { var: 'cell.spec' }, autoApproach: true, replaceExisting: true }, report: 'compact' },
+            // Candidate scaffolding stands: already-placed solid lower blueprint cells with
+            // 2-high headroom above them, non-overlapping with target, within reach (<= 4.2).
+            {
+              op: 'let',
+              name: 'scaffolds',
+              value: {
+                op: 'sort_by',
+                source: {
+                  op: 'filter',
+                  source: { var: 'cells' },
+                  as: 'c',
+                  expr: {
+                    op: 'and',
+                    args: [
+                      { op: '<', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, { op: 'at', args: [{ var: 'cell.pos' }, 1] }] },
+                      { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'c.pos' }, prop: 'is_solid' } }, true] },
+                      { op: '==', args: [{ query: { kind: 'block_prop', pos: bpStand({ var: 'c.pos' }), prop: 'is_air' } }, true] },
+                      { op: '==', args: [{ query: { kind: 'block_prop', pos: bpHead({ var: 'c.pos' }), prop: 'is_air' } }, true] },
+                      { op: '!=', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
+                      { op: '!=', args: [bpHead({ var: 'c.pos' }), { var: 'cell.pos' }] },
+                      { op: '<=', args: [{ op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] }, 4.2] },
+                    ],
+                  },
+                },
+                as: 'c',
+                expr: { op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
+                order: 'asc',
+              },
+            },
+            // Proactively climb onto freshly placed lower blocks when building >= 3 blocks above feet.
+            {
+              op: 'branch',
+              cond: {
+                op: 'and',
+                args: [
+                  { var: 'useScaffolding' },
+                  { op: '>=', args: [{ op: '-', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] }, 3] },
+                  { op: '>', args: [{ op: 'len', args: [{ var: 'scaffolds' }] }, 0] },
+                ],
+              },
+              onUnknown: 'skip',
+              then: [{
+                op: 'try',
+                body: [
+                  { op: 'let', name: 'topScaf', value: { op: 'at', args: [{ var: 'scaffolds' }, 0] } },
+                  { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'topScaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
+                ],
+                catch: [],
+              }],
+              else: [],
+            },
+            {
+              op: 'try',
+              body: [
+                { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } }, block: { var: 'cell.spec' }, autoApproach: true, replaceExisting: true }, report: 'compact' },
+              ],
+              catch: [{
+                op: 'branch',
+                cond: { op: 'and', args: [{ var: 'useScaffolding' }, { op: '>', args: [{ op: 'len', args: [{ var: 'scaffolds' }] }, 0] }] },
+                onUnknown: 'skip',
+                then: [{
+                  op: 'for_each',
+                  source: { var: 'scaffolds' },
+                  as: 'scaf',
+                  indexAs: 'scafIdx',
+                  onItemFail: 'continue',
+                  body: [{
+                    op: 'branch',
+                    cond: {
+                      op: 'and',
+                      args: [
+                        { op: '<', args: [{ var: 'scafIdx' }, 3] },
+                        { op: '==', args: [{ query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } }, false] },
+                      ],
+                    },
+                    onUnknown: 'skip',
+                    then: [
+                      { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
+                      { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } }, block: { var: 'cell.spec' }, autoApproach: false, replaceExisting: true }, report: 'compact' },
+                    ],
+                    else: [],
+                  }],
+                }],
+                else: [],
+              }],
+            },
             { op: 'assert', predicate: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } }, retries: 1, onFail: 'abort' },
           ],
         }],
@@ -53,7 +142,7 @@ export const MINE_CLUSTER: FlowProgram = {
     { op: 'let', name: 'seed', value: { op: 'at', args: [{ var: 'initCells' }, 0] } },
     { op: 'let', name: 'seedId', value: { var: 'seed.spec.id' } },
     { op: 'let', name: 'isOre', value: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'seed.pos' }, prop: 'is_ore' } }, true] } },
-    { op: 'let', name: 'isLog', value: { op: 'or', args: [{ op: 'contains', args: [{ var: 'seedId' }, '_log'] }, { op: 'contains', args: [{ var: 'seedId' }, '_wood'] }] } },
+    { op: 'let', name: 'isLog', value: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'seed.pos' }, prop: 'is_log' } }, true] } },
     { op: 'let', name: 'shouldExpand', value: { op: 'and', args: [{ var: 'expandVein' }, { op: 'or', args: [{ var: 'isOre' }, { var: 'isLog' }] }] } },
     { op: 'let', name: 'batch', value: { var: 'initCells' } },
     {

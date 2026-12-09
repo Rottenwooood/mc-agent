@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import * as convert from '../../packages/adapters/observer/src/convert.js';
 import { classifyBlock, EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { evalExpr } from '@mc-agent/kernel';
+import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+import type { AmbientHud, BlockSpec, Vec3 } from '@mc-agent/schema';
 import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 
 describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
@@ -128,7 +130,106 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
       expect(evalExpr({ query: { kind: 'block_prop', pos: [4, 65, 0], prop: 'is_mature' } }, { store })).toBe(true);
       expect(evalExpr({ query: { kind: 'block_prop', pos: [3, 65, 0], prop: 'has_block_entity' } }, { store })).toBe(true);
       expect(evalExpr({ query: { kind: 'block_prop', pos: [2, 65, 0], prop: 'is_ore' } }, { store })).toBe(true);
+      expect(evalExpr({ query: { kind: 'block_prop', pos: [2, 65, 0], prop: 'is_log' } }, { store })).toBe(false);
     } finally {
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('BLUEPRINT3D pathfinds onto freshly placed lower blocks as scaffolding when building upward', async () => {
+    const blocks = new Map<string, BlockSpec>();
+    for (let x = 0; x <= 4; x += 1) {
+      for (let y = 64; y <= 70; y += 1) {
+        blocks.set(`${x},${y},0`, { id: 'minecraft:air' });
+      }
+    }
+    let feet: Vec3 = [0, 64, 0];
+    const port = new FakeWorldPort();
+    port.tagResult = fact({ blocks: { 'c:logs': ['biomesoplenty:fir_bark'] }, entities: {}, items: {} }, 0);
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) {
+        const list = [...blocks.entries()].map(([k, spec]) => {
+          const [x, y, z] = k.split(',').map(Number) as [number, number, number];
+          return { pos: [x, y, z] as Vec3, spec, exposed: true, solid: spec.id !== 'minecraft:air' };
+        });
+        return fact(emptySnapshot({ serverTick: 100, blocks: list }));
+      }
+      return fact(emptySnapshot({
+        serverTick: 100,
+        self: selfState({ pos: [feet[0] + 0.5, feet[1], feet[2] + 0.5], feetCell: feet }),
+      }));
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus, { freshnessMs: 999_999 });
+    await store.bootstrap();
+    const hud: AmbientHud = {
+      tick: 100, observationVersion: 1, timeOfDay: 'day', weather: 'clear',
+      self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
+      threats: [], dropsNear: [], alerts: [],
+    };
+    const navTargets: Vec3[] = [];
+    const placed: string[] = [];
+    const invoker: FlowActionInvoker = {
+      names: ['act.block.place', 'act.nav.goto'],
+      has: (n) => n === 'act.block.place' || n === 'act.nav.goto',
+      invoke: async (name, args) => {
+        if (name === 'act.nav.goto') {
+          const target = (args.target as { pos: Vec3 }).pos;
+          navTargets.push(target);
+          feet = target;
+          port.frames.push({
+            kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld',
+            self: selfState({ pos: [feet[0] + 0.5, feet[1], feet[2] + 0.5], feetCell: feet }),
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', hud };
+        }
+        const pos = (args.target as { pos: Vec3 }).pos;
+        const spec = args.block as BlockSpec;
+        // Simulate reach limit: placing at y >= 67 requires having climbed onto scaffold (feet[1] >= 65).
+        if (pos[1] >= 67 && feet[1] < 65) {
+          return { tool: name, effectStatus: 'fail', controlStatus: 'completed', reason: 'out_of_reach', hud };
+        }
+        placed.push(pos.join(','));
+        blocks.set(pos.join(','), spec);
+        await store.activeShell?.refresh(feet);
+        return {
+          tool: name,
+          effectStatus: 'pass',
+          controlStatus: 'completed',
+          hud,
+          delta: {
+            span: { fromTick: 100, toTick: 101, elapsedMs: 50 },
+            blocks: { changes: [{ pos, before: { id: 'minecraft:air' }, after: spec }] },
+            inventory: { slotDiffs: [], netCounts: {} },
+            drops: { spawned: [], remainingNearby: [] },
+            entities: { damaged: [], killed: [] },
+            self: { hpDelta: 0, foodDelta: 0, airTicksDelta: 0 },
+          },
+        };
+      },
+    };
+    bus.start();
+    try {
+      const flow = new FlowEvaluator({ store, actions: invoker, hud });
+      flow.define(BLUEPRINT3D);
+      const stone = { id: 'minecraft:stone' };
+      // Layer 0: [1,64,0], Layer 1..2: empty, Layer 3: [2,67,0] (3 blocks above initial feet y=64)
+      const res = await flow.run('lib.std.blueprint3d', {
+        origin: [1, 64, 0],
+        grid: [
+          [[stone, null]],
+          [[null, null]],
+          [[null, null]],
+          [[null, stone]],
+        ],
+      });
+      expect(res.effectStatus).toBe('pass');
+      expect(placed).toEqual(['1,64,0', '2,67,0']);
+      expect(navTargets).toContainEqual([1, 65, 0]);
+    } finally {
+      port.frames.end();
       bus.stop();
       store.stop();
     }

@@ -114,9 +114,10 @@ console.log('ok   distribute 64 stones into 36 slots, cursor empty');
 
 const placed = [];
 const invoker = {
-  names: ['act.block.place'],
-  has: (n) => n === 'act.block.place',
+  names: ['act.block.place', 'act.nav.goto'],
+  has: (n) => n === 'act.block.place' || n === 'act.nav.goto',
   invoke: async (n, a) => {
+    if (n === 'act.nav.goto') return ok(n);
     placed.push(a.target.pos.join(','));
     store.blocks.set(a.target.pos.join(','), a.block);
     return { ...ok(n), delta: worldDelta(a.target.pos, 'minecraft:air', a.block.id) };

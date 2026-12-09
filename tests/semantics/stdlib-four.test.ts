@@ -234,9 +234,10 @@ describe('S14 four special acceptance paths', () => {
     store.blocks.set('1,64,0', { id: 'minecraft:air' });
     const placed: string[] = [];
     const invoker: FlowActionInvoker = {
-      names: ['act.block.place'],
-      has: (name) => name === 'act.block.place',
+      names: ['act.block.place', 'act.nav.goto'],
+      has: (name) => name === 'act.block.place' || name === 'act.nav.goto',
       invoke: async (name, args) => {
+        if (name === 'act.nav.goto') return actionOk(name);
         if (name !== 'act.block.place') return actionFail(name, 'unsupported');
         const target = args.target as { pos: Vec3 };
         const block = args.block as BlockSpec;

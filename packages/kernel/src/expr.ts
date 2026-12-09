@@ -291,6 +291,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       if (q.prop === 'is_fluid') return spec.fluid !== undefined;
       if (q.prop === 'is_hazard') return store.hazards.isHazardTri(spec);
       if (q.prop === 'is_ore') return store.tags ? classifyBlock(normalizeId(spec.id), spec, store.tags.value) === 'ore' : undefined;
+      if (q.prop === 'is_log') return store.tags ? classifyBlock(normalizeId(spec.id), spec, store.tags.value) === 'log' : undefined;
       if (q.prop === 'is_mature') return spec.isMature;
       if (q.prop === 'has_block_entity') return Boolean(spec.hasBlockEntity || spec.hasMenu);
       return store.solidAt?.(pos);
