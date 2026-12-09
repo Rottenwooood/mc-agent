@@ -280,8 +280,9 @@ public final class ControlSocketServer {
         JsonObject receipt = new JsonObject();
         boolean accepted = !raw.has("accepted") || raw.get("accepted").getAsBoolean();
         String note = raw.has("note") ? raw.get("note").getAsString() : "";
+        String explicitCode = raw.has("code") && raw.get("code").isJsonPrimitive() ? raw.get("code").getAsString() : null;
         receipt.addProperty("accepted", accepted);
-        receipt.addProperty("code", accepted ? "ok" : code(note));
+        receipt.addProperty("code", explicitCode != null && !explicitCode.isEmpty() ? explicitCode : (accepted ? "ok" : code(note)));
         if (!note.isEmpty()) receipt.addProperty("detail", note);
         if (raw.has("blocker") && raw.get("blocker").isJsonObject()) {
             receipt.add("blocker", raw.getAsJsonObject("blocker"));

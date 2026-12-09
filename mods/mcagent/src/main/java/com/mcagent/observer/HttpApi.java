@@ -70,7 +70,8 @@ public final class HttpApi {
     private static final Gson GSON = new Gson();
 
     private static HttpServer http;
-    private static final ExecutorService pool = Executors.newCachedThreadPool();
+    private static ExecutorService pool;
+    private static ExecutorService ssePool;
     private static long snapshotSeq = 0L;
     private static volatile StreamHub hub;
 
@@ -85,6 +86,16 @@ public final class HttpApi {
             return;
         }
         hub = streamHub;
+        pool = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "mcagent-http");
+            t.setDaemon(true);
+            return t;
+        });
+        ssePool = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "mcagent-sse");
+            t.setDaemon(true);
+            return t;
+        });
         try {
             http = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
             http.createContext("/health", ex -> handle(ex, HttpApi::health));
@@ -95,7 +106,13 @@ public final class HttpApi {
             http.createContext("/recipes", ex -> handle(ex, HttpApi::recipes));
             http.createContext("/tool_eval", ex -> handle(ex, HttpApi::toolEval));
             http.createContext("/place_eval", ex -> handle(ex, HttpApi::placeEval));
-            http.createContext("/stream", HttpApi::stream);
+            http.createContext("/stream", ex -> ssePool.execute(() -> {
+                try {
+                    stream(ex);
+                } catch (IOException e) {
+                    ObserverMod.LOGGER.debug("sse stream closed", e);
+                }
+            }));
             http.setExecutor(pool);
             http.start();
         } catch (IOException e) {
@@ -107,6 +124,14 @@ public final class HttpApi {
         if (http != null) {
             http.stop(0);
             http = null;
+        }
+        if (pool != null) {
+            pool.shutdownNow();
+            pool = null;
+        }
+        if (ssePool != null) {
+            ssePool.shutdownNow();
+            ssePool = null;
         }
     }
 
@@ -340,16 +365,31 @@ public final class HttpApi {
 
         if (loaded && want.contains("entities")) {
             JsonArray ents = new JsonArray();
-            AABB aabb = new AABB(min[0], min[1], min[2], max[0] + 1.0, max[1] + 1.0, max[2] + 1.0);
-            List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb, e -> e != player && e.isAlive());
             int n = 0;
-            for (Entity e : list) {
-                if (n >= maxItems) {
-                    truncated = true;
-                    break;
+            // Enforce player-dimension and range bounds so /snapshot cannot x-ray entities
+            // across dimensions or beyond the observer radius (matching EntityDiffTracker's 48 blocks).
+            if (player != null && player.serverLevel() == level) {
+                double px = player.getX();
+                double py = player.getY();
+                double pz = player.getZ();
+                double exMin = Math.max(min[0], px - 48.0);
+                double eyMin = Math.max(min[1], py - 48.0);
+                double ezMin = Math.max(min[2], pz - 48.0);
+                double exMax = Math.min(max[0] + 1.0, px + 48.0);
+                double eyMax = Math.min(max[1] + 1.0, py + 48.0);
+                double ezMax = Math.min(max[2] + 1.0, pz + 48.0);
+                if (exMin < exMax && eyMin < eyMax && ezMin < ezMax) {
+                    AABB aabb = new AABB(exMin, eyMin, ezMin, exMax, eyMax, ezMax);
+                    List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb, e -> e != player && e.isAlive());
+                    for (Entity e : list) {
+                        if (n >= maxItems) {
+                            truncated = true;
+                            break;
+                        }
+                        ents.add(JsonViews.entity(e, player));
+                        n += 1;
+                    }
                 }
-                ents.add(JsonViews.entity(e, player));
-                n += 1;
             }
             out.add("entities", ents);
             out.addProperty("entity_count", n);
@@ -455,6 +495,9 @@ public final class HttpApi {
         }
         ServerLevel level = player.serverLevel();
         double maxDistance = req.has("max_distance") ? req.get("max_distance").getAsDouble() : 5.0;
+        if (!Double.isFinite(maxDistance) || maxDistance <= 0 || maxDistance > 48.0) {
+            return error("invalid max_distance");
+        }
         Direction face = req.has("face") ? parseFace(req.get("face").getAsString()) : null;
         Vec3 from = player.getEyePosition();
 
@@ -462,7 +505,7 @@ public final class HttpApi {
         Vec3 aim;
         if (req.has("projection")) {
             JsonObject projection = req.getAsJsonObject("projection");
-            if (req.has("target_pos") || face != null || !Double.isFinite(maxDistance) || maxDistance <= 0 || maxDistance > 24
+            if (req.has("target_pos") || face != null || maxDistance > 24
                     || !level.dimension().location().toString().equals(str(projection, "dimension", ""))) {
                 return error("invalid projected ray");
             }
@@ -475,12 +518,39 @@ public final class HttpApi {
             aim = from.add(direction.scale(maxDistance));
         } else if (req.has("target_pos")) {
             targetBlock = BlockPos.containing(readVec3(req.getAsJsonArray("target_pos"), from));
+            int surfRadius = maxDistance > Surface.RADIUS ? 48 : Surface.RADIUS;
+            // Never load unloaded chunks or leak geometry of buried targets via aimAt().
+            if (!level.isLoaded(targetBlock) || !Surface.of(player, surfRadius).isExposed(targetBlock)) {
+                JsonObject blocked = new JsonObject();
+                blocked.addProperty("server_tick", ObserverMod.tick);
+                blocked.addProperty("clear_to_target", false);
+                return blocked;
+            }
             aim = aimAt(level, targetBlock, face);
         } else {
             aim = from.add(player.getViewVector(1.0F).scale(maxDistance));
         }
         double aimDistance = from.distanceTo(aim);
         Vec3 to = aimDistance > maxDistance ? from.add(aim.subtract(from).normalize().scale(maxDistance)) : aim;
+
+        int[] rayMin = new int[] {
+            (int) Math.floor(Math.min(from.x, to.x)),
+            (int) Math.floor(Math.min(from.y, to.y)),
+            (int) Math.floor(Math.min(from.z, to.z)),
+        };
+        int[] rayMax = new int[] {
+            (int) Math.floor(Math.max(from.x, to.x)),
+            (int) Math.floor(Math.max(from.y, to.y)),
+            (int) Math.floor(Math.max(from.z, to.z)),
+        };
+        if (!chunksLoaded(level, rayMin, rayMax)) {
+            JsonObject unloaded = new JsonObject();
+            unloaded.addProperty("server_tick", ObserverMod.tick);
+            if (targetBlock != null) {
+                unloaded.addProperty("clear_to_target", false);
+            }
+            return unloaded;
+        }
 
         BlockHitResult blockHit = level.clip(new ClipContext(from, to,
                 ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
@@ -665,7 +735,21 @@ public final class HttpApi {
         JsonArray inventoryOut = inventoryJson(player);
         JsonArray targetsOut = new JsonArray();
 
-        Surface surface = Surface.of(player, Surface.RADIUS);
+        int surfaceRadius = Surface.RADIUS;
+        for (JsonElement elem : reqTargets) {
+            if (elem.isJsonObject() && elem.getAsJsonObject().has("pos")
+                    && elem.getAsJsonObject().get("pos").isJsonArray()
+                    && elem.getAsJsonObject().getAsJsonArray("pos").size() == 3) {
+                JsonArray pArr = elem.getAsJsonObject().getAsJsonArray("pos");
+                double dx = player.getX() - (pArr.get(0).getAsInt() + 0.5);
+                double dz = player.getZ() - (pArr.get(2).getAsInt() + 0.5);
+                if (dx * dx + dz * dz > (double) Surface.RADIUS * Surface.RADIUS) {
+                    surfaceRadius = 48;
+                    break;
+                }
+            }
+        }
+        Surface surface = Surface.of(player, surfaceRadius);
         for (JsonElement elem : reqTargets) {
             if (!elem.isJsonObject()) {
                 return error("invalid target entry");

@@ -1,24 +1,15 @@
 package com.mcagent.client;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * A control primitive that spans multiple client ticks (goto / dig / attack / smelt ...).
+ * A control primitive that spans multiple client ticks (walk / mine / steer / track / hold / stream).
  *
  * <p>The client thread owns all world state, so the task is stepped once per tick by
- * {@link ControlDispatcher}. The HTTP thread that requested it waits on {@link #future()}.
- *
- * <p>Timeouts are <b>progress-based</b>, not a hard wall clock: every time the task makes progress
- * (broke a block, advanced a node, changed phase, …) it calls {@link #markProgress()}, which
- * resets the stall timer. The task only fails once it has made no progress for {@link #stallMs}.
- * A very generous absolute cap still guards against a truly hung task. Whatever progress was made
- * is attached to the result under {@code progress}.
+ * {@link ControlDispatcher}. The TCP socket thread waits on {@link #future()}.
  */
 public abstract class ControlTask {
 
@@ -29,10 +20,6 @@ public abstract class ControlTask {
     private final long startedMs;
     private long lastProgressMs;
     private volatile boolean cancelled;
-
-    private final List<String> broken = new ArrayList<>();
-    private int moved;
-    private String phase = "";
 
     protected ControlTask(String label, long stallMs) {
         this.label = label;
@@ -84,33 +71,11 @@ public abstract class ControlTask {
     }
 
     protected final void noteBroken(BlockPos pos) {
-        if (pos != null) {
-            broken.add(pos.toShortString());
-        }
         markProgress();
     }
 
     protected final void noteMoved() {
-        moved++;
         markProgress();
-    }
-
-    protected final void setPhase(String p) {
-        phase = p;
-        markProgress();
-    }
-
-    private JsonObject progressJson() {
-        JsonObject o = new JsonObject();
-        JsonArray a = new JsonArray();
-        for (String b : broken) {
-            a.add(b);
-        }
-        o.add("blocksBroken", a);
-        o.addProperty("moved", moved);
-        o.addProperty("phase", phase);
-        o.addProperty("elapsedMs", System.currentTimeMillis() - startedMs);
-        return o;
     }
 
     /** Called once per client tick; return {@code true} when the task is finished. */
@@ -130,15 +95,12 @@ public abstract class ControlTask {
         } catch (Throwable ignored) {
             // cancellation must never throw
         }
-        complete(Wire.rejected("cancelled"));
+        complete(Wire.cancelled("cancelled"));
     }
 
     protected void onCancel() {}
 
     public final void complete(JsonObject receipt) {
-        if (receipt != null && !receipt.has("progress")) {
-            receipt.add("progress", progressJson());
-        }
         future.complete(receipt);
     }
 }

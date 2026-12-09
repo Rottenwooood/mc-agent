@@ -121,7 +121,8 @@ public final class StreamHubIsolation {
         healthy.attach(fast);
 
         // Put the slow writer inside a blocking socket write before the disconnect callback runs.
-        hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":0}\\n\\n");
+        hub.sendToPlayer("slow", "block_changed", "{\\"seq\\":0}");
+        hub.sendToPlayer("healthy", "block_changed", "{\\"seq\\":0}");
         Thread.sleep(200L);
 
         long closeStart = System.nanoTime();
@@ -134,7 +135,8 @@ public final class StreamHubIsolation {
 
         long start = System.nanoTime();
         for (int i = 1; i <= 40; i++) {
-            hub.broadcastRaw("event: block_changed\\ndata: {\\"seq\\":" + i + "}\\n\\n");
+            hub.sendToPlayer("slow", "block_changed", "{\\"seq\\":" + i + "}");
+            hub.sendToPlayer("healthy", "block_changed", "{\\"seq\\":" + i + "}");
         }
         awaitWrites(fast.writes, 42, 3000L); // boundary + first frame + 40
         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;

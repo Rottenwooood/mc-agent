@@ -11,6 +11,7 @@ import type {
   InvItemStack,
   ItemMeta,
   ItemStackData,
+  PlacementEvaluation,
   RaycastResult,
   RecipeEntry,
   RecipesResponse,
@@ -33,6 +34,7 @@ import type {
   WireFrameData,
   WireHealth,
   WireItem,
+  WirePlaceEval,
   WireRaycast,
   WireRecipe,
   WireSnapshot,
@@ -409,4 +411,20 @@ export function frameCursor(frame: StreamFrame, current: EventCursor | undefined
     default:
       return { epoch: current?.epoch ?? 0, seq: Math.max(current?.seq ?? 0, frame.seq) };
   }
+}
+
+export function placeEval(w: WirePlaceEval): PlacementEvaluation {
+  return {
+    dimension: w.dimension,
+    item: w.item,
+    plans: w.plans.map((plan) => ({
+      refPos: plan.ref_pos,
+      face: plan.face,
+      hitUv: plan.hit_uv,
+      lookDir: plan.look_dir,
+      sneak: plan.sneak,
+      ...(plan.stand_at ? { standAt: plan.stand_at } : {}),
+    })),
+    ...(w.issue ? { issue: w.issue } : {}),
+  };
 }

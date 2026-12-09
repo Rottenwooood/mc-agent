@@ -33,7 +33,6 @@ public final class WalkTask extends ControlTask {
     private final ControlledInput input;
     private final GoalSource goal;
     private final double range;
-    private final long stopAtMs;
     private final int maxNodes;
     private final long thinkTimeoutMs;
     private final boolean allowSprint;
@@ -47,19 +46,13 @@ public final class WalkTask extends ControlTask {
     private int settle;
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, double range, long stopAtMs, int maxNodes, long thinkTimeoutMs) {
-        this(mc, input, label, budgetMs, goal, range, stopAtMs, maxNodes, thinkTimeoutMs, true, 3, false);
-    }
-
-    public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
-                    GoalSource goal, double range, long stopAtMs, int maxNodes, long thinkTimeoutMs,
+                    GoalSource goal, double range, int maxNodes, long thinkTimeoutMs,
                     boolean allowSprint, int maxDrop, boolean allowWater) {
         super(label, budgetMs);
         this.mc = mc;
         this.input = input;
         this.goal = goal;
         this.range = Math.max(0, range);
-        this.stopAtMs = stopAtMs;
         this.maxNodes = Math.max(1, maxNodes);
         this.thinkTimeoutMs = Math.max(10, thinkTimeoutMs);
         this.allowSprint = allowSprint;
@@ -79,11 +72,6 @@ public final class WalkTask extends ControlTask {
         if (p == null || level == null) {
             input.reset();
             complete(Wire.rejected("no player in world"));
-            return true;
-        }
-        if (stopAtMs > 0 && System.currentTimeMillis() >= stopAtMs) {
-            input.reset();
-            complete(Wire.accepted("duration elapsed"));
             return true;
         }
 
@@ -120,13 +108,13 @@ public final class WalkTask extends ControlTask {
             if (cancelled()) {
                 input.reset();
                 p.setSprinting(false);
-                complete(Wire.rejected("cancelled: path search interrupted"));
+                complete(Wire.cancelled("path search interrupted"));
                 return true;
             }
             if (path.isEmpty()) {
                 input.reset();
                 p.setSprinting(false);
-                JsonObject receipt = Wire.rejected(timedOut.get()
+                JsonObject receipt = Wire.rejected("no_path", timedOut.get()
                         ? "no_path: path search budget exceeded"
                         : "no_path: no walkable path to target");
                 JsonObject blocker = findBlocker(level, pblock, target, allowWater);

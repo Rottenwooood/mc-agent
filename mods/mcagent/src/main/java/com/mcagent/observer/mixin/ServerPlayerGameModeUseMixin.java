@@ -17,32 +17,34 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.ArrayDeque;
+
 /** Attributes player use-on-block state changes (stripping, tilling, path changes) to the player. */
 @Mixin(ServerPlayerGameMode.class)
 public abstract class ServerPlayerGameModeUseMixin {
     @Unique
-    private static final ThreadLocal<BlockState> mcagent$before = new ThreadLocal<>();
+    private record UseFrame(BlockPos pos, BlockState before) {}
 
     @Unique
-    private static final ThreadLocal<BlockPos> mcagent$pos = new ThreadLocal<>();
+    private static final ThreadLocal<ArrayDeque<UseFrame>> mcagent$frames =
+            ThreadLocal.withInitial(ArrayDeque::new);
 
     @Inject(method = "useItemOn", at = @At("HEAD"))
     private void mcagent$head(ServerPlayer player, Level level, ItemStack stack, InteractionHand hand,
                               BlockHitResult hit, CallbackInfoReturnable<InteractionResult> cir) {
-        mcagent$pos.set(hit.getBlockPos());
-        mcagent$before.set(level.getBlockState(hit.getBlockPos()));
+        BlockPos pos = hit.getBlockPos();
+        mcagent$frames.get().push(new UseFrame(pos, level.getBlockState(pos)));
     }
 
     @Inject(method = "useItemOn", at = @At("RETURN"))
     private void mcagent$return(ServerPlayer player, Level level, ItemStack stack, InteractionHand hand,
                                 BlockHitResult hit, CallbackInfoReturnable<InteractionResult> cir) {
-        BlockPos pos = mcagent$pos.get();
-        BlockState before = mcagent$before.get();
-        mcagent$pos.remove();
-        mcagent$before.remove();
-        if (pos == null || before == null || !(level instanceof ServerLevel server)) return;
-        BlockState after = level.getBlockState(pos);
-        if (before.equals(after)) return;
-        ObserverMod.recordBlockChange(server, pos, before, after, player.getName().getString());
+        ArrayDeque<UseFrame> stackFrames = mcagent$frames.get();
+        UseFrame frame = stackFrames.isEmpty() ? null : stackFrames.pop();
+        if (stackFrames.isEmpty()) mcagent$frames.remove();
+        if (frame == null || !(level instanceof ServerLevel server)) return;
+        BlockState after = level.getBlockState(frame.pos());
+        if (frame.before().equals(after)) return;
+        ObserverMod.recordBlockChange(server, frame.pos(), frame.before(), after, player.getName().getString());
     }
 }

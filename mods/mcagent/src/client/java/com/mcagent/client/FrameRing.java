@@ -32,8 +32,9 @@ public final class FrameRing {
         return t;
     });
     private static final LinkedHashMap<String, Frame> FRAMES = new LinkedHashMap<>();
-    private static final int CAPACITY = 256;
-    private static final long BYTE_CAPACITY = 384L * 1024 * 1024;
+    private static final int CAPACITY = 64;
+    private static final long BYTE_CAPACITY = 64L * 1024 * 1024;
+    private static boolean autoCaptureEnabled;
     private static long bytes;
     private static CompletableFuture<Frame> pendingCapture;
     private static int requested;
@@ -46,6 +47,7 @@ public final class FrameRing {
     private FrameRing() {}
 
     static synchronized void mark(int count) {
+        autoCaptureEnabled = true;
         requested = Math.max(requested, Math.max(1, Math.min(count, 3)));
         if (pendingCapture == null) pendingCapture = new CompletableFuture<>();
     }
@@ -66,7 +68,7 @@ public final class FrameRing {
                 || camera.getEntity() != mc.player || !Double.isFinite(fov) || fov <= 0 || fov >= 180) return;
         Vec3 pos = camera.getPosition();
         float yaw = camera.getYRot(), pitch = camera.getXRot();
-        boolean threshold = previousPos != null && (pos.distanceToSqr(previousPos) > 64
+        boolean threshold = autoCaptureEnabled && previousPos != null && (pos.distanceToSqr(previousPos) > 64
                 || Math.abs(Mth.wrapDegrees(yaw - previousYaw)) > 60 || Math.abs(pitch - previousPitch) > 60);
         if (inFlight || (!threshold && requested == 0)) return;
         // Only requests registered before this readback may share this frame.

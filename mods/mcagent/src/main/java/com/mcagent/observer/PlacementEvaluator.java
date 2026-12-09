@@ -123,7 +123,10 @@ final class PlacementEvaluator {
         Vec3 feet = stance.feet();
         if (new AABB(feet.x - 0.3, feet.y, feet.z - 0.3, feet.x + 0.3, feet.y + 1.8, feet.z + 0.3)
                 .intersects(new AABB(target))) return null;
-        double eyeHeight = stance.walkCell() == null ? player.getEyeHeight() : player.getEyeHeight(Pose.STANDING);
+        Pose pose = sneak ? Pose.CROUCHING : Pose.STANDING;
+        double eyeHeight = stance.walkCell() == null && player.isShiftKeyDown() == sneak
+                ? player.getEyeHeight()
+                : player.getEyeHeight(pose);
         Vec3 eye = feet.add(0, eyeHeight, 0);
         for (Reference ref : refs) {
             for (double u : UV) {

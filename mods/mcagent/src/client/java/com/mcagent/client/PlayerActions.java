@@ -7,22 +7,9 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
-import net.minecraft.world.inventory.Slot;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.crafting.Ingredient;
-import net.minecraft.world.item.crafting.Recipe;
-import net.minecraft.world.item.crafting.RecipeType;
-import net.minecraft.world.item.crafting.ShapedRecipe;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
@@ -34,7 +21,6 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 import com.mcagent.client.mixin.PlayerAccessor;
 
@@ -48,12 +34,10 @@ public final class PlayerActions {
     private String streamHand = "none";
     private BlockPos streamDig;
 
-    private static final int HOTBAR = 9;
-    private static final int MAIN = 36;
     private static final int DEFAULT_MAX_NODES = 20000;
     private static final int MAX_NODES_LIMIT = 60000;
     private static final long DEFAULT_THINK_TIMEOUT_MS = 300;
-    private static final long MAX_THINK_TIMEOUT_MS = 1500;
+    private static final long MAX_THINK_TIMEOUT_MS = 5000;
 
     private final Minecraft mc;
     private final ControlledInput input;
@@ -69,6 +53,7 @@ public final class PlayerActions {
 
     /** Install the controller input on the local player (idempotent). */
     public void ensureInput() {
+        streamTailUntil = 0;
         LocalPlayer p = mc.player;
         if (p != null && p.input != input) {
             input.reset();
@@ -118,37 +103,6 @@ public final class PlayerActions {
 
     // ---------------------------------------------------------------- helpers
 
-    public static Item itemByName(String name) {
-        if (name == null) {
-            return null;
-        }
-        String n = name.contains(":") ? name : "minecraft:" + name;
-        return BuiltInRegistries.ITEM.get(new ResourceLocation(n));
-    }
-
-    private static int invToMenuSlot(int invIndex) {
-        if (invIndex < HOTBAR) {
-            return 36 + invIndex;           // hotbar
-        }
-        if (invIndex < MAIN) {
-            return invIndex;                // main inventory
-        }
-        if (invIndex < MAIN + 4) {
-            return 5 + (invIndex - MAIN);   // armor
-        }
-        return 45;                          // offhand
-    }
-
-private int findInventorySlot(Item item) {
-        Inventory inv = p().getInventory();
-        for (int i = 0; i < MAIN; i++) {
-            if (inv.getItem(i).is(item)) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
     private Entity entityById(int id) {
         return mc.level == null ? null : mc.level.getEntity(id);
     }
@@ -164,14 +118,6 @@ private int findInventorySlot(Item item) {
             return null;
         }
         return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
-    }
-
-    private static BlockPos readPos(JsonObject args, String key) {
-        JsonArray a = args.getAsJsonArray(key);
-        if (a == null || a.size() < 3) {
-            return null;
-        }
-        return new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt());
     }
 
     private static int optInt(JsonObject o, String k, int def) {
@@ -267,7 +213,16 @@ private int findInventorySlot(Item item) {
                 if (chunk.has("pitchDelta")) p.setXRot(net.minecraft.util.Mth.clamp(
                         p.getXRot() + chunk.get("pitchDelta").getAsFloat() / ticks, -90, 90));
                 streamHand(p, chunk.has("hand") ? chunk.get("hand").getAsString() : "none");
-                if (++elapsed == ticks) { elapsed = 0; index++; }
+                if (++elapsed == ticks) {
+                    elapsed = 0;
+                    index++;
+                    if (index == chunks.size()) {
+                        if (hold) streamTailUntil = System.nanoTime() + 600_000_000L;
+                        else stopMotion();
+                        complete(Wire.accepted("stream batch complete"));
+                        return true;
+                    }
+                }
                 return false;
             }
 
@@ -311,51 +266,6 @@ private int findInventorySlot(Item item) {
     }
 
     // ---------------------------------------------------------------- inventory (inline)
-
-    /** Equip an item to hand / head / torso / legs / feet / off-hand (internal tool helper). */
-    public JsonObject equipItem(String name, String dest) {
-        LocalPlayer p = p();
-        Item item = itemByName(name);
-        if (item == null) {
-            return Wire.rejected("unknown item " + name);
-        }
-        Inventory inv = p.getInventory();
-        if ("hand".equals(dest)) {
-            if (p.getMainHandItem().is(item)) {
-                return Wire.accepted("already held");
-            }
-            for (int i = 0; i < HOTBAR; i++) {
-                if (inv.getItem(i).is(item)) {
-                    inv.selected = i;
-                    return Wire.accepted("equipped " + name);
-                }
-            }
-            for (int i = HOTBAR; i < MAIN; i++) {
-                if (inv.getItem(i).is(item)) {
-                    click(0, i, inv.selected, ClickType.SWAP);
-                    return Wire.accepted("equipped " + name);
-                }
-            }
-            return Wire.rejected("item not in inventory: " + name);
-        }
-        int target = switch (dest) {
-            case "head" -> 5;
-            case "torso", "chest" -> 6;
-            case "legs" -> 7;
-            case "feet" -> 8;
-            case "off-hand", "offhand" -> 45;
-            default -> -1;
-        };
-        if (target < 0) {
-            return Wire.rejected("unknown destination " + dest);
-        }
-        int src = findInventorySlot(item);
-        if (src < 0) {
-            return Wire.rejected("item not in inventory: " + name);
-        }
-        click(0, invToMenuSlot(src), 0, ClickType.QUICK_MOVE);
-        return Wire.accepted("equipped " + name + " -> " + dest);
-    }
 
     public JsonObject closeContainer(JsonObject args) {
         LocalPlayer p = mc.player;
@@ -433,7 +343,7 @@ private int findInventorySlot(Item item) {
         }
         long timeout = optLong(args, "timeoutMs", 15000);
         return new WalkTask(mc, input, "goto", timeout + 2000,
-                (pl, lv) -> goal, range, 0, maxNodes, thinkTimeoutMs,
+                (pl, lv) -> goal, range, maxNodes, thinkTimeoutMs,
                 allowSprint, maxDrop, allowWater);
     }
 
@@ -479,6 +389,7 @@ public ControlTask steerTask(JsonObject args) {
         BlockPos pos = readPos(args);
         return new ControlTask("dig", 20000) {
             final Digger digger = new Digger(mc);
+            boolean started;
 
             @Override
             public boolean autoProgress() {
@@ -494,9 +405,10 @@ public ControlTask steerTask(JsonObject args) {
                     return true;
                 }
                 if (level.getBlockState(pos).isAir()) {
-                    complete(Wire.accepted("dig completed"));
+                    complete(started ? Wire.accepted("dig completed") : Wire.rejected("blocked_by", "blocked_by: no_hit"));
                     return true;
                 }
+                started = true;
                 digger.setOnBreak(this::noteBroken);
                 digger.goal(pos, preferredFace);
                 if (digger.tick(p)) {
@@ -504,8 +416,19 @@ public ControlTask steerTask(JsonObject args) {
                         complete(Wire.accepted("dig completed"));
                     } else {
                         String reason = digger.reason();
-                        if ("no reachable face".equals(reason)) reason = "blocked_by: no reachable face";
-                        complete(Wire.rejected(reason != null ? reason : "dig failed"));
+                        String code = digger.code();
+                        if ("no reachable face".equals(reason)) {
+                            reason = "blocked_by: no reachable face";
+                            code = "blocked_by";
+                        }
+                        JsonObject receipt = Wire.rejected(code, reason != null ? reason : "dig failed");
+                        if (digger.blockerPos() != null) {
+                            JsonObject blocker = new JsonObject();
+                            blocker.add("pos", Wire.vec(digger.blockerPos().getX(), digger.blockerPos().getY(), digger.blockerPos().getZ()));
+                            if (digger.blockerId() != null) blocker.addProperty("id", digger.blockerId());
+                            receipt.add("blocker", blocker);
+                        }
+                        complete(receipt);
                     }
                     return true;
                 }
@@ -685,7 +608,7 @@ public ControlTask steerTask(JsonObject args) {
                 }
                 Entity e = entityById(id);
                 if (e == null) {
-                    complete(Wire.rejected("entity not found"));
+                    complete(Wire.accepted("entity gone"));
                     return true;
                 }
                 Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
@@ -764,16 +687,19 @@ public ControlTask steerTask(JsonObject args) {
 
     public JsonObject bodyWindowButton(JsonObject args) {
         LocalPlayer p = p();
-        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window", "invalid_window: window changed");
+        if (p.containerMenu.containerId == 0) {
+            return Wire.rejected("invalid_window", "invalid_window: no open window");
+        }
         mc.gameMode.handleInventoryButtonClick(p.containerMenu.containerId, optInt(args, "buttonId", 0));
         return Wire.accepted("button clicked");
     }
 
     public JsonObject bodyWindowRename(JsonObject args) {
         LocalPlayer p = p();
-        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window", "invalid_window: window changed");
         if (p.containerMenu.containerId == 0) {
-            return Wire.rejected("invalid_window: no open window");
+            return Wire.rejected("invalid_window", "invalid_window: no open window");
         }
         p.connection.send(new ServerboundRenameItemPacket(optStr(args, "text", "")));
         return Wire.accepted("renamed");
@@ -781,9 +707,9 @@ public ControlTask steerTask(JsonObject args) {
 
     public JsonObject bodyWindowTrade(JsonObject args) {
         LocalPlayer p = p();
-        if (!windowMatches(p, args)) return Wire.rejected("invalid_window: window changed");
+        if (!windowMatches(p, args)) return Wire.rejected("invalid_window", "invalid_window: window changed");
         if (p.containerMenu.containerId == 0) {
-            return Wire.rejected("invalid_window: no open window");
+            return Wire.rejected("invalid_window", "invalid_window: no open window");
         }
         p.connection.send(new ServerboundSelectTradePacket(optInt(args, "index", 0)));
         return Wire.accepted("trade selected");
@@ -801,7 +727,4 @@ public ControlTask steerTask(JsonObject args) {
         }
         return Wire.result(o);
     }
-
-// package-private helpers used by task classes
-/** Menu slot (in the currently open menu) of the first inventory stack matching an ingredient. */
 }

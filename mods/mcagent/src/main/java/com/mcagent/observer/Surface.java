@@ -42,7 +42,7 @@ final class Surface {
             pos.set(x + minX, y + minY, z + minZ);
             if (!level.isLoaded(pos)) continue;
             BlockState state = level.getBlockState(pos);
-            if (!state.isAir() && (state.getFluidState().isEmpty() || !state.getCollisionShape(level, pos).isEmpty())) continue;
+            if (!state.isAir() && (!state.getCollisionShape(level, pos).isEmpty() || state.isSolidRender(level, pos))) continue;
             open.set(cell);
             for (Direction dir : DIRECTIONS) {
                 int next = index(x + dir.getStepX(), y + dir.getStepY(), z + dir.getStepZ());

@@ -43,6 +43,9 @@ public final class Digger {
     private int ticks;
     private int goalTicks;
     private String reason;
+    private String code;
+    private BlockPos blockerPos;
+    private String blockerId;
     private Consumer<BlockPos> onBreak;
 
     public Digger(Minecraft mc) {
@@ -54,12 +57,20 @@ public final class Digger {
         this.onBreak = cb;
     }
 
-    public boolean digging() {
-        return goal != null;
-    }
-
     public String reason() {
         return reason;
+    }
+
+    public String code() {
+        return code;
+    }
+
+    public BlockPos blockerPos() {
+        return blockerPos;
+    }
+
+    public String blockerId() {
+        return blockerId;
     }
 
     public void goal(BlockPos g, Direction preferred) {
@@ -170,16 +181,23 @@ public final class Digger {
 
     /** Decide which block to break this tick. Sets {@link #reason} on failure. */
     private Plan plan(LocalPlayer p) {
+        code = null;
+        blockerPos = null;
+        blockerId = null;
         double reach = mc.gameMode.getPickRange();
         Vec3 eye = p.getEyePosition();
         BlockState goalState = mc.level.getBlockState(goal);
 
         if (goalState.getDestroySpeed(mc.level, goal) < 0) {
-            reason = "unbreakable: " + goal.toShortString();
+            code = "blocked_by";
+            reason = "blocked_by: unbreakable " + goal.toShortString();
+            blockerPos = goal;
+            blockerId = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(goalState.getBlock()).toString();
             return null;
         }
         VoxelShape shape = goalState.getShape(mc.level, goal);
         if (shape.isEmpty()) {
+            code = "blocked_by";
             reason = "blocked_by: no selectable shape at " + goal.toShortString();
             return null;
         }
@@ -188,21 +206,27 @@ public final class Digger {
         BlockHitResult hit = mc.level.clip(new ClipContext(eye, aim,
                 ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
         if (hit.getType() != HitResult.Type.BLOCK) {
+            code = "blocked_by";
             reason = "blocked_by: no actual hit at " + goal.toShortString();
             return null;
         }
         BlockPos hp = hit.getBlockPos();
         if (!hp.equals(goal)) {
+            code = "blocked_by";
             reason = "blocked_by: " + hp.toShortString();
+            blockerPos = hp;
+            blockerId = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(hp).getBlock()).toString();
             return null;
         }
         double d = eye.distanceTo(hit.getLocation());
         if (d > reach + 1.0E-6) {
+            code = "out_of_reach";
             reason = "out_of_reach: " + goal.toShortString();
             return null;
         }
         Direction chosen = hit.getDirection();
         if (preferredFace != null && chosen != preferredFace) {
+            code = "blocked_by";
             reason = "blocked_by: requested face " + preferredFace.getName();
             return null;
         }

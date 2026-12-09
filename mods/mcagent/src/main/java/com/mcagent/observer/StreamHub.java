@@ -257,15 +257,6 @@ public final class StreamHub {
         client.close();
     }
 
-    /** World frames (block changes) go to every subscriber; built once by the tick loop. */
-    public void broadcastRaw(String frame) {
-        synchronized (gate) {
-            for (Client client : clients) {
-                client.enqueue(frame);
-            }
-        }
-    }
-
     /** Player-private frames (self/inventory/window/entities) go only to that player's clients. */
     public void sendToPlayer(String player, String event, String data) {
         String frame = frame(event, data);

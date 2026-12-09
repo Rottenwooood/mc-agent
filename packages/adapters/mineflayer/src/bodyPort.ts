@@ -209,7 +209,7 @@ export class MineflayerBodyAdapter implements BodyPort {
         while (Date.now() < end) {
           if (op.signal.aborted) return cancelled();
           const e = bot.entities[entityId];
-          if (!e) return no('error', 'entity gone');
+          if (!e) return ok('entity gone');
           try {
             await bot.lookAt(e.position.offset(0, e.height ? e.height * 0.5 : 0.9, 0), true);
           } catch {
@@ -313,6 +313,7 @@ export class MineflayerBodyAdapter implements BodyPort {
       const op = this.begin(opts?.signal);
       const direction = FACE_VEC[face];
       const cursor = blockCursor(face, opts?.hitUv ?? [0.5, 0.5]);
+      const oldSneak = Boolean((bot as any).controlState?.sneak);
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
         await raceOp(
@@ -334,14 +335,13 @@ export class MineflayerBodyAdapter implements BodyPort {
             { timeoutMs: 5000, label: 'use_block.activate' },
           );
         }
-        await sleep(50, op.signal);
         return op.signal.aborted ? cancelled() : ok();
       } catch (e) {
         if (op.signal.aborted) return cancelled();
         return no('error', msg(e));
       } finally {
         if (opts?.sneak) {
-          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+          try { bot.setControlState('sneak', oldSneak); } catch { /* ignore */ }
         }
         op.end();
       }
@@ -352,8 +352,21 @@ export class MineflayerBodyAdapter implements BodyPort {
       const e = bot.entities[entityId];
       if (!e) return no('error', 'entity not found');
       const op = this.begin(opts?.signal);
+      const oldSneak = Boolean((bot as any).controlState?.sneak);
       try {
         if (opts?.sneak) bot.setControlState('sneak', true);
+        if (typeof bot.lookAt === 'function' && e.position) {
+          const targetPos = typeof e.position.offset === 'function'
+            ? e.position.offset(0, (e.height ?? 1.8) * 0.5, 0)
+            : e.position;
+          await raceOp(
+            bot.lookAt(targetPos, true),
+            op.signal,
+            () => {},
+            { timeoutMs: 3000, label: 'use_entity.lookAt' },
+          );
+          if (op.signal.aborted) return cancelled();
+        }
         if (opts?.hand === 'off') {
           bot._client.write('use_entity', {
             target: e.id,
@@ -368,14 +381,13 @@ export class MineflayerBodyAdapter implements BodyPort {
         } else {
           bot.useOn(e);
         }
-        await sleep(50, op.signal);
         return op.signal.aborted ? cancelled() : ok();
       } catch (err) {
         if (op.signal.aborted) return cancelled();
         return no('error', msg(err));
       } finally {
         if (opts?.sneak) {
-          try { bot.setControlState('sneak', false); } catch { /* ignore */ }
+          try { bot.setControlState('sneak', oldSneak); } catch { /* ignore */ }
         }
         op.end();
       }
@@ -442,7 +454,6 @@ export class MineflayerBodyAdapter implements BodyPort {
           timeoutMs: 5000,
           label: 'window.click',
         });
-        await sleep(50, opts?.signal);
         return opts?.signal?.aborted ? cancelled() : ok();
       } catch (e) {
         if (opts?.signal?.aborted) return cancelled();
@@ -458,24 +469,23 @@ export class MineflayerBodyAdapter implements BodyPort {
       const win = bot.currentWindow;
       if (!win) return no('invalid_window', 'no open window');
       bot._client.write('enchant_item', { windowId: win.id, enchantment: buttonId });
-      await sleep(50);
-      return ok();
+      return opts?.signal?.aborted ? cancelled() : ok();
     },
     rename: async (text, opts) => {
       const bot = this.b();
       const guard = windowGuard(bot, opts);
       if (guard) return guard;
+      if (!bot.currentWindow) return no('invalid_window', 'no open window');
       bot._client.write('name_item', { name: text });
-      await sleep(50);
-      return ok();
+      return opts?.signal?.aborted ? cancelled() : ok();
     },
     trade: async (index, opts) => {
       const bot = this.b();
       const guard = windowGuard(bot, opts);
       if (guard) return guard;
+      if (!bot.currentWindow) return no('invalid_window', 'no open window');
       bot._client.write('select_trade', { slot: index });
-      await sleep(50);
-      return ok();
+      return opts?.signal?.aborted ? cancelled() : ok();
     },
     close: async (opts) => {
       const bot = this.b();
@@ -648,9 +658,11 @@ export class MineflayerBodyAdapter implements BodyPort {
           const head = bot.blockAt?.(feetPos.offset(0, 1, 0), false);
           const below = bot.blockAt?.(feetPos.offset(0, -1, 0), false);
           if (!feet || !head || !below) return false;
+          const isWaterBlock = (b: any): boolean =>
+            waterIds.has(b.type) || b.getProperties?.()?.waterlogged === true;
           if (lavaIds.has(feet.type) || lavaIds.has(head.type) || lavaIds.has(below.type)) return false;
           if (waterIds.has(below.type)) return false;
-          if (waterIds.has(feet.type) || waterIds.has(head.type)) {
+          if (isWaterBlock(feet) || isWaterBlock(head)) {
             if (!profile.allowWater) return false;
             // Allow wading (including 2-deep water) only when supported by solid ground below; forbid swimming.
             if (below.boundingBox !== 'block') return false;
@@ -684,20 +696,29 @@ export class MineflayerBodyAdapter implements BodyPort {
       this.streamDig = undefined;
     }
     if (next !== 'attack') return;
+    const block = bot.blockAtCursor(4.5);
     const entity = bot.entityAtCursor(3);
-    const block = entity ? null : bot.blockAtCursor(4.5);
-    const key = block?.position.toString();
+    const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+    const blockDist = block ? eye.distanceTo(block.position.offset(0.5, 0.5, 0.5)) : Infinity;
+    const entityDist = entity ? eye.distanceTo(entity.position.offset(0, (entity.height ?? 1.8) * 0.5, 0)) : Infinity;
+    const hitEntity = entity && entityDist < blockDist ? entity : null;
+    const hitBlock = hitEntity ? null : block;
+    const key = hitBlock?.position.toString();
     if (key !== this.streamDig) {
       if (this.streamDig) bot.stopDigging();
       this.streamDig = key;
-      if (block && bot.canDigBlock(block)) {
-        void bot.dig(block, false, 'raycast').catch(() => {});
+      if (hitBlock && bot.canDigBlock(hitBlock)) {
+        void bot.dig(hitBlock, false, 'raycast').catch(() => {});
       }
     }
-    if (entity) bot.attack(entity);
+    if (hitEntity) bot.attack(hitEntity);
   }
 
   private begin(external?: AbortSignal): { signal: AbortSignal; end: () => void } {
+    if (this.streamTail) {
+      clearTimeout(this.streamTail);
+      this.streamTail = undefined;
+    }
     const internal = new AbortController();
     this.active.add(internal);
     const linked = anySignal(external, internal.signal);

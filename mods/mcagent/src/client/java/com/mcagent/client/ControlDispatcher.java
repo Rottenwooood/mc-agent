@@ -23,7 +23,7 @@ public final class ControlDispatcher {
      */
     public JsonObject submit(ControlTask task) {
         if (active != null) {
-            return Wire.rejected("busy: " + active.label());
+            return Wire.rejected("busy", "busy: " + active.label());
         }
         active = task;
         return null;
@@ -75,7 +75,7 @@ public final class ControlDispatcher {
         }
         if (t.stalled()) {
             active = null;
-            t.complete(Wire.rejected("no progress for " + (t.sinceProgressMs() / 1000) + "s"));
+            t.complete(Wire.rejected("stalled", "no progress for " + (t.sinceProgressMs() / 1000) + "s"));
         }
     }
 

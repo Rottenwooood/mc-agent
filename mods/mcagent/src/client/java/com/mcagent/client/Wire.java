@@ -4,9 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
-import java.util.concurrent.CompletableFuture;
-
-/** Wire-shape helpers for the control HTTP contract (docs/client-controller.md §4). */
+/** Wire-shape helpers for the TCP JSON-Lines client control protocol. */
 public final class Wire {
 
     private Wire() {}
@@ -15,6 +13,17 @@ public final class Wire {
     public static JsonObject accepted(String note) {
         JsonObject o = base();
         o.addProperty("accepted", true);
+        o.addProperty("code", "ok");
+        o.addProperty("level", "observed");
+        if (note != null) o.addProperty("note", note);
+        return o;
+    }
+
+    /** A cancelled control receipt (accepted: true, code: cancelled). */
+    public static JsonObject cancelled(String note) {
+        JsonObject o = base();
+        o.addProperty("accepted", true);
+        o.addProperty("code", "cancelled");
         o.addProperty("level", "observed");
         if (note != null) o.addProperty("note", note);
         return o;
@@ -26,6 +35,13 @@ public final class Wire {
         o.addProperty("accepted", false);
         o.addProperty("level", "sent");
         if (note != null) o.addProperty("note", note);
+        return o;
+    }
+
+    /** A raw rejected control receipt with an explicit structured receipt code. */
+    public static JsonObject rejected(String code, String note) {
+        JsonObject o = rejected(note);
+        if (code != null && !code.isEmpty()) o.addProperty("code", code);
         return o;
     }
 
@@ -42,20 +58,6 @@ public final class Wire {
         return o;
     }
 
-    public static JsonObject health(String mc, String modVersion, boolean inWorld,
-                                    String player, String dimension, String screen, int port) {
-        JsonObject o = new JsonObject();
-        o.addProperty("ok", true);
-        o.addProperty("mc", mc);
-        o.addProperty("mod_version", modVersion);
-        o.addProperty("in_world", inWorld);
-        o.addProperty("player", player);
-        o.addProperty("dimension", dimension);
-        o.addProperty("screen", screen);
-        o.addProperty("port", port);
-        return o;
-    }
-
     private static JsonObject base() {
         JsonObject o = new JsonObject();
         o.addProperty("ok", true);
@@ -68,10 +70,5 @@ public final class Wire {
         a.add(y);
         a.add(z);
         return a;
-    }
-
-    /** Boxes a completed value into a future for uniform plumbing. */
-    public static <T> CompletableFuture<T> done(T v) {
-        return CompletableFuture.completedFuture(v);
     }
 }

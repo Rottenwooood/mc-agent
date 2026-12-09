@@ -11,7 +11,6 @@
 import { SseDecoder, getJson, observerConfigFromEnv, postJson, type ObserverConfig } from '@mc-agent/foundation';
 import type {
   EventCursor,
-  Face,
   EventPage,
   MaybeFact,
   PlacementEvaluation,
@@ -24,12 +23,11 @@ import type {
   TagTable,
   ToolCapabilityFact,
   ToolCapabilityRequest,
-  Vec3,
   WorldPort,
   WorldSnapshot,
 } from '@mc-agent/schema';
 import { unknown } from '@mc-agent/schema';
-import { coverage, eventPage, frameCursor, health, raycast, recipes as convertRecipes, snapshot, streamFrame, tags, toolCapability } from './convert.js';
+import { coverage, eventPage, frameCursor, health, placeEval as convertPlaceEval, raycast, recipes as convertRecipes, snapshot, streamFrame, tags, toolCapability } from './convert.js';
 import type {
   WireEvents,
   WireHealth,
@@ -342,14 +340,7 @@ export class ObserverWorldPort implements WorldPort {
         clear_target: req.clearTarget, allow_move: req.allowMove, sneak: req.sneak,
       }));
       return {
-        value: {
-          dimension: w.dimension, item: w.item,
-          plans: w.plans.map((plan) => ({
-            refPos: plan.ref_pos, face: plan.face, hitUv: plan.hit_uv, lookDir: plan.look_dir, sneak: plan.sneak,
-            ...(plan.stand_at ? { standAt: plan.stand_at } : {}),
-          })),
-          ...(w.issue ? { issue: w.issue } : {}),
-        },
+        value: convertPlaceEval(w),
         source: 'authoritative', observedTick: w.server_tick, coverage: { loaded: true, truncated: false },
       };
     } catch (e) {

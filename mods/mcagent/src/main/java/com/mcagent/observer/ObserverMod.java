@@ -8,8 +8,6 @@ import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
@@ -189,7 +187,7 @@ public class ObserverMod implements ModInitializer {
             BlockPos pos = new BlockPos(change.x(), change.y(), change.z());
             var audience = new HashSet<String>();
             for (ServerPlayer p : level.players()) {
-                if (!pos.closerThan(BlockPos.containing(p.getEyePosition()), 38)) continue;
+                if (!pos.closerThan(BlockPos.containing(p.getEyePosition()), 42)) continue;
                 if (surfaces.computeIfAbsent(p, key -> Surface.of(key, Surface.RADIUS)).isExposed(pos)) {
                     audience.add(p.getName().getString());
                 }
@@ -212,11 +210,5 @@ public class ObserverMod implements ModInitializer {
             t.tick(p, h, tick, events);
             et.tick(p, h, tick, events);
         }
-    }
-
-    /** Registry id (e.g. minecraft:mangrove_log), consistent with /snapshot. */
-    public static String id(BlockState state) {
-        ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        return rl == null ? "unknown" : rl.toString();
     }
 }

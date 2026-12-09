@@ -30,11 +30,6 @@ public final class Nav {
 
     private Nav() {}
 
-    /** True when a position is a place a player can stand (feet+head free, solid support). */
-    public static boolean standable(ClientLevel level, BlockPos pos) {
-        return standable(level, pos, false);
-    }
-
     /** True when a position is standable under WalkProfile water rules (never allows swimming/lava). */
     public static boolean standable(ClientLevel level, BlockPos pos, boolean allowWater) {
         if (!level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
@@ -48,10 +43,6 @@ public final class Nav {
     }
 
     /** Free of collision and of unsafe fluids (when allowWater=true, only water is passable, never lava). */
-    public static boolean passable(ClientLevel level, BlockPos pos) {
-        return passable(level, pos, false);
-    }
-
     public static boolean passable(ClientLevel level, BlockPos pos, boolean allowWater) {
         BlockState st = level.getBlockState(pos);
         FluidState fs = st.getFluidState();
@@ -68,17 +59,6 @@ public final class Nav {
      *
      * @return ordered path of standable nodes, excluding {@code start}; empty if none found.
      */
-    public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
-                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs) {
-        return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs, 3, false);
-    }
-
-    public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
-                                          double range, int maxNodes, double maxDist, long thinkTimeoutMs,
-                                          int maxDrop, boolean allowWater) {
-        return findPath(level, start, goal, range, maxNodes, maxDist, thinkTimeoutMs, maxDrop, allowWater, null, null);
-    }
-
     public static List<BlockPos> findPath(ClientLevel level, BlockPos start, BlockPos goal,
                                           double range, int maxNodes, double maxDist, long thinkTimeoutMs,
                                           int maxDrop, boolean allowWater,
@@ -141,6 +121,10 @@ public final class Nav {
                     for (int dy = -dropLimit; dy <= 1; dy++) {
                         BlockPos next = cur.pos.offset(dx, dy, dz);
                         if (!standable(level, next, allowWater) || !level.hasChunk(next.getX() >> 4, next.getZ() >> 4)) {
+                            continue;
+                        }
+                        if (diagonal && dy != 0 && (!clearColumn(level, new BlockPos(cur.pos.getX() + dx, next.getY(), cur.pos.getZ()), allowWater)
+                                || !clearColumn(level, new BlockPos(cur.pos.getX(), next.getY(), cur.pos.getZ() + dz), allowWater))) {
                             continue;
                         }
                         if (dy == 1 && (!clearColumn(level, cur.pos, allowWater) || !passable(level, cur.pos.above(2), allowWater))) {
@@ -219,10 +203,6 @@ public final class Nav {
     }
 
     /** Closest standable node to {@code origin} within {@code radius} (inclusive of origin). */
-    public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius) {
-        return nearestStandable(level, origin, radius, false);
-    }
-
     public static BlockPos nearestStandable(ClientLevel level, BlockPos origin, int radius, boolean allowWater) {
         if (standable(level, origin, allowWater)) {
             return origin;
@@ -259,7 +239,6 @@ public final class Nav {
         }
     }
 
-    /** Weighted A*: inflate the heuristic so the search is guided (greedy) and stays tractable
-     * inside uniform solid rock, where every cell is traversable and a 1x heuristic explodes. */
+    /** Weighted A*: bias heuristic toward goal to keep open-world walking searches bounded. */
     private static final double HEURISTIC_WEIGHT = 2.5;
 }

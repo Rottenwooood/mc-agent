@@ -7,13 +7,8 @@ import type {
   AbortOpts,
   BodyPort,
   BodyState,
-  ClickMode,
   ConnectOptions,
-  ControlFlags,
-  Face,
-  Hand,
   Receipt,
-  Vec3,
 } from '@mc-agent/schema';
 import { resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
@@ -47,7 +42,6 @@ interface WireFrame {
   error?: string;
 }
 
-const ok = (detail?: string): Receipt => ({ accepted: true, code: 'ok', ...(detail ? { detail } : {}) });
 const cancelled = (): Receipt => ({ accepted: true, code: 'cancelled' });
 const error = (detail: string): Receipt => ({ accepted: false, code: 'error', detail });
 
@@ -112,8 +106,14 @@ export class ClientModBodyAdapter implements BodyPort {
   readonly hand: BodyPort['hand'] = {
     select: (slot) => this.call('hand.select', { slot }),
     mine: (pos, face, opts) => this.call('hand.mine', { pos, face }, opts),
-    useBlock: (pos, face, opts) => this.call('hand.useBlock', { pos, face, ...opts }),
-    useEntity: (entityId, opts) => this.call('hand.useEntity', { entityId, ...opts }),
+    useBlock: (pos, face, opts) => {
+      const { signal, ...wireOpts } = opts ?? {};
+      return this.call('hand.useBlock', { pos, face, ...wireOpts }, signal ? { signal } : undefined);
+    },
+    useEntity: (entityId, opts) => {
+      const { signal, ...wireOpts } = opts ?? {};
+      return this.call('hand.useEntity', { entityId, ...wireOpts }, signal ? { signal } : undefined);
+    },
     attack: (entityId) => this.call('hand.attack', { entityId }),
     hold: (hand, maxTicks, opts) => this.call('hand.hold', { hand, maxTicks }, opts),
   };
