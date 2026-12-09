@@ -313,22 +313,20 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
       self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
       threats: [], dropsNear: [], alerts: [],
     };
-    const steerCalls: Array<{ controls: Record<string, boolean>; hasUntil: boolean }> = [];
+    const streamCalls: Array<{ streamId: string; chunks: Array<{ ticks: number; keys: Record<string, boolean> }> }> = [];
     const invoker: FlowActionInvoker = {
-      names: ['act.nav.goto', 'body.motion.aim', 'body.motion.steer'],
-      has: (n) => ['act.nav.goto', 'body.motion.aim', 'body.motion.steer'].includes(n),
+      names: ['act.nav.goto', 'body.motion.aim', 'body.motion.stream'],
+      has: (n) => ['act.nav.goto', 'body.motion.aim', 'body.motion.stream'].includes(n),
       invoke: async (name, args) => {
-        if (name === 'body.motion.steer') {
-          const controls = args.controls as Record<string, boolean>;
-          steerCalls.push({ controls, hasUntil: args.until !== undefined });
-          if (controls.jump) {
-            feet = [3, 64, 0];
-            port.frames.push({
-              kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld',
-              self: selfState({ pos: [3.5, 64, 0.5], feetCell: [3, 64, 0], onGround: true }),
-            });
-            await new Promise((r) => setTimeout(r, 10));
-          }
+        if (name === 'body.motion.stream') {
+          const chunks = args.chunks as Array<{ ticks: number; keys: Record<string, boolean> }>;
+          streamCalls.push({ streamId: String(args.streamId), chunks });
+          feet = [3, 64, 0];
+          port.frames.push({
+            kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld',
+            self: selfState({ pos: [3.5, 64, 0.5], feetCell: [3, 64, 0], onGround: true }),
+          });
+          await new Promise((r) => setTimeout(r, 10));
         }
         return { tool: name, effectStatus: 'pass', controlStatus: 'completed', evidence: [{ claim: 'state_changed', source: 'authoritative', value: true }], hud };
       },
@@ -339,16 +337,17 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
       // Impossible 8-block gap fails pre-flight check before any body motion
       const tooFar = await flow.run('lib.std.parkour_jump', { target: [8, 64, 0] });
       expect(tooFar.effectStatus).toBe('fail');
-      expect(steerCalls).toHaveLength(0);
+      expect(streamCalls).toHaveLength(0);
 
-      // Valid 3-block gap runs closed-loop sprint run-up + sprint-jump with `until` predicates
+      // Valid 3-block gap runs unbroken tick-aligned sprint run-up -> 2-tick jump -> air carry -> sneak brake
       const okJump = await flow.run('lib.std.parkour_jump', { target: [3, 64, 0] });
       expect(okJump.effectStatus).toBe('pass');
-      expect(steerCalls).toEqual([
-        { controls: { forward: true, sprint: true }, hasUntil: true },
-        { controls: { forward: true, sprint: true, jump: true }, hasUntil: false },
-        { controls: { forward: true, sprint: true }, hasUntil: true },
-        { controls: { sneak: true }, hasUntil: true },
+      expect(streamCalls).toHaveLength(1);
+      expect(streamCalls[0]?.chunks).toEqual([
+        { ticks: 3, keys: { forward: true, sprint: true } },
+        { ticks: 2, keys: { forward: true, sprint: true, jump: true } },
+        { ticks: 1, keys: { forward: true, sprint: true } },
+        { ticks: 10, keys: { sneak: true } },
       ]);
     } finally {
       port.frames.end();

@@ -532,86 +532,119 @@ export const PARKOUR_JUMP: FlowProgram = {
       onFail: 'abort',
     },
     { op: 'let', name: 'takeoffCenter', value: { op: 'vec_add', args: [{ var: 'startPos' }, { array: [0.5, 0, 0.5] }] } },
-    { op: 'let', name: 'targetCenter', value: { op: 'vec_add', args: [{ var: 'target' }, { array: [0.5, 0, 0.5] }] } },
+    // Center near the takeoff block before launching so run-up distance is consistent.
+    {
+      op: 'branch',
+      cond: {
+        op: '>',
+        args: [
+          {
+            op: 'dist',
+            args: [
+              { array: [{ op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 0] }, 0, { op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 2] }] },
+              { array: [{ op: 'at', args: [{ var: 'takeoffCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'takeoffCenter' }, 2] }] },
+            ],
+          },
+          0.25,
+        ],
+      },
+      then: [
+        { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: { var: 'startPos' } } }, range: 0.2, allowMine: false, allowBridge: false }, report: 'compact' },
+      ],
+      else: [],
+    },
     { op: 'call', action: 'body.motion.aim', args: { target: { object: { kind: 'cell', pos: { var: 'target' } } } }, report: 'compact' },
-    // 1. Sprint forward until reaching the front edge of the takeoff block (>= 0.35 from block center).
+    // Execute unbroken tick-aligned run-up -> 2-tick sprint-jump -> air carry -> touchdown sneak brake.
     {
-      op: 'call',
-      action: 'body.motion.steer',
-      args: {
-        controls: { object: { forward: true, sprint: true } },
-        ticks: 20,
-        until: {
-          op: 'or',
-          args: [
-            { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, false] },
+      op: 'branch',
+      cond: { op: '==', args: [{ var: 'dy' }, 1] },
+      then: [
+        {
+          op: 'call',
+          action: 'body.motion.stream',
+          args: {
+            streamId: 'parkour_jump_up',
+            holdTail: false,
+            chunks: {
+              array: [
+                { object: { ticks: 3, keys: { object: { forward: true, sprint: true } } } },
+                { object: { ticks: 2, keys: { object: { forward: true, sprint: true, jump: true } } } },
+                { object: { ticks: 5, keys: { object: { forward: true, sprint: true } } } },
+                { object: { ticks: 5, keys: { object: { sneak: true } } } },
+              ],
+            },
+          },
+          report: 'compact',
+        },
+      ],
+      else: [
+        {
+          op: 'branch',
+          cond: { op: '<=', args: [{ var: 'hDist' }, 2.5] },
+          then: [
             {
-              op: '>=',
-              args: [
-                {
-                  op: 'dist',
-                  args: [
-                    { array: [{ op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 0] }, 0, { op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 2] }] },
-                    { array: [{ op: 'at', args: [{ var: 'takeoffCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'takeoffCenter' }, 2] }] },
+              op: 'call',
+              action: 'body.motion.stream',
+              args: {
+                streamId: 'parkour_jump_short',
+                holdTail: false,
+                chunks: {
+                  array: [
+                    { object: { ticks: 2, keys: { object: { forward: true, sprint: true } } } },
+                    { object: { ticks: 2, keys: { object: { forward: true, sprint: true, jump: true } } } },
+                    { object: { ticks: 9, keys: { object: { sneak: true } } } },
                   ],
                 },
-                0.35,
+              },
+              report: 'compact',
+            },
+          ],
+          else: [
+            {
+              op: 'branch',
+              cond: { op: '<=', args: [{ var: 'hDist' }, 3.5] },
+              then: [
+                {
+                  op: 'call',
+                  action: 'body.motion.stream',
+                  args: {
+                    streamId: 'parkour_jump_mid',
+                    holdTail: false,
+                    chunks: {
+                      array: [
+                        { object: { ticks: 3, keys: { object: { forward: true, sprint: true } } } },
+                        { object: { ticks: 2, keys: { object: { forward: true, sprint: true, jump: true } } } },
+                        { object: { ticks: 1, keys: { object: { forward: true, sprint: true } } } },
+                        { object: { ticks: 10, keys: { object: { sneak: true } } } },
+                      ],
+                    },
+                  },
+                  report: 'compact',
+                },
+              ],
+              else: [
+                {
+                  op: 'call',
+                  action: 'body.motion.stream',
+                  args: {
+                    streamId: 'parkour_jump_long',
+                    holdTail: false,
+                    chunks: {
+                      array: [
+                        { object: { ticks: 3, keys: { object: { forward: true, sprint: true } } } },
+                        { object: { ticks: 2, keys: { object: { forward: true, sprint: true, jump: true } } } },
+                        { object: { ticks: 7, keys: { object: { forward: true, sprint: true } } } },
+                        { object: { ticks: 6, keys: { object: { sneak: true } } } },
+                      ],
+                    },
+                  },
+                  report: 'compact',
+                },
               ],
             },
           ],
         },
-      },
-      report: 'compact',
-    },
-    // 2. Single jump launch (2 ticks only so jump is never still held on landing).
-    {
-      op: 'call',
-      action: 'body.motion.steer',
-      args: {
-        controls: { object: { forward: true, sprint: true, jump: true } },
-        ticks: 2,
-      },
-      report: 'compact',
-    },
-    // 3. Mid-air forward sprint without jump until directly over target center (<= 0.4) or landed.
-    {
-      op: 'call',
-      action: 'body.motion.steer',
-      args: {
-        controls: { object: { forward: true, sprint: true } },
-        ticks: 18,
-        until: {
-          op: 'or',
-          args: [
-            { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
-            {
-              op: '<=',
-              args: [
-                {
-                  op: 'dist',
-                  args: [
-                    { array: [{ op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 0] }, 0, { op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 2] }] },
-                    { array: [{ op: 'at', args: [{ var: 'targetCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'targetCenter' }, 2] }] },
-                  ],
-                },
-                0.4,
-              ],
-            },
-          ],
-        },
-      },
-      report: 'compact',
-    },
-    // 4. Touchdown brake: sneak briefly until settled on ground so we do not slide off a 1x1 pad.
-    {
-      op: 'call',
-      action: 'body.motion.steer',
-      args: {
-        controls: { object: { sneak: true } },
-        ticks: 12,
-        until: { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
-      },
-      report: 'compact',
+      ],
     },
     {
       op: 'assert',

@@ -315,7 +315,7 @@ describe('S14 Flow static validation', () => {
     const validator = new StaticValidator(new Set([
       ...L2_ACTIONS,
       'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
-      'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
+      'body.motion.aim', 'body.motion.steer', 'body.motion.stream', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
       'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
       'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
       'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
