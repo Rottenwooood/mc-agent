@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as convert from '../../packages/adapters/observer/src/convert.js';
 import { classifyBlock, EventBus, ObservationProjector, WorldStore } from '@mc-agent/world/v2';
 import { evalExpr } from '@mc-agent/kernel';
-import { BLUEPRINT3D, FlowEvaluator, type FlowActionInvoker } from '@mc-agent/flow';
+import { BLUEPRINT3D, FlowEvaluator, PARKOUR_JUMP, REFLEX_SURVIVAL, type FlowActionInvoker } from '@mc-agent/flow';
 import type { AmbientHud, BlockSpec, Vec3 } from '@mc-agent/schema';
 import { FakeWorldPort, emptySnapshot, fact, selfState } from '../helpers/fakePort.js';
 
@@ -183,7 +183,7 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
             self: selfState({ pos: [feet[0] + 0.5, feet[1], feet[2] + 0.5], feetCell: feet }),
           });
           await new Promise((r) => setTimeout(r, 5));
-          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', hud };
+          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', evidence: [{ claim: 'state_changed', source: 'authoritative', value: true }], hud };
         }
         const pos = (args.target as { pos: Vec3 }).pos;
         const spec = args.block as BlockSpec;
@@ -215,19 +215,139 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
       const flow = new FlowEvaluator({ store, actions: invoker, hud });
       flow.define(BLUEPRINT3D);
       const stone = { id: 'minecraft:stone' };
-      // Layer 0: [1,64,0], Layer 1..2: empty, Layer 3: [2,67,0] (3 blocks above initial feet y=64)
+      // Layer 0: [1,64,0], Layer 1: [2,65,0] (head-level relative to initial feet y=64 -> must climb onto [1,64,0] first!)
       const res = await flow.run('lib.std.blueprint3d', {
         origin: [1, 64, 0],
         grid: [
           [[stone, null]],
-          [[null, null]],
-          [[null, null]],
           [[null, stone]],
         ],
       });
       expect(res.effectStatus).toBe('pass');
-      expect(placed).toEqual(['1,64,0', '2,67,0']);
+      expect(placed).toEqual(['1,64,0', '2,65,0']);
       expect(navTargets).toContainEqual([1, 65, 0]);
+    } finally {
+      port.frames.end();
+      bus.stop();
+      store.stop();
+    }
+  });
+
+  it('REFLEX_SURVIVAL equips shield to offhand when only in main inventory, and holds directly when already in offhand', async () => {
+    const hud: AmbientHud = {
+      tick: 100, observationVersion: 1, timeOfDay: 'day', weather: 'clear',
+      self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
+      threats: [], dropsNear: [], alerts: [],
+    };
+    const makeEnv = async (inv: Array<{ invSlot: number; item: string; count: number }>) => {
+      const port = new FakeWorldPort();
+      port.tagResult = fact({ blocks: {}, entities: {}, items: {} }, 0);
+      port.snapshotHandler = () => fact(emptySnapshot({ serverTick: 100, self: selfState(), inventory: inv }));
+      const bus = new EventBus(port, { retryMs: 5 });
+      const store = new WorldStore(port, bus, { freshnessMs: 999_999 });
+      await store.bootstrap();
+      const calls: string[] = [];
+      const invoker: FlowActionInvoker = {
+        names: ['act.inv.equip', 'body.hand.hold'],
+        has: (n) => n === 'act.inv.equip' || n === 'body.hand.hold',
+        invoke: async (name) => {
+          calls.push(name);
+          return { tool: name, effectStatus: 'pass', controlStatus: 'completed', evidence: [{ claim: 'state_changed', source: 'authoritative', value: true }], hud };
+        },
+      };
+      const flow = new FlowEvaluator({ store, actions: invoker, hud });
+      flow.define(REFLEX_SURVIVAL);
+      return { bus, store, flow, calls };
+    };
+
+    const mainInv = await makeEnv([{ invSlot: 9, item: 'minecraft:shield', count: 1 }]);
+    try {
+      const r1 = await mainInv.flow.run('lib.std.reflex_survival', {});
+      expect(r1.effectStatus).toBe('pass');
+      expect(mainInv.calls).toEqual(['act.inv.equip', 'body.hand.hold']);
+    } finally {
+      mainInv.bus.stop();
+      mainInv.store.stop();
+    }
+
+    const offInv = await makeEnv([{ invSlot: 40, item: 'minecraft:shield', count: 1 }]);
+    try {
+      const r2 = await offInv.flow.run('lib.std.reflex_survival', {});
+      expect(r2.effectStatus).toBe('pass');
+      expect(offInv.calls).toEqual(['body.hand.hold']);
+    } finally {
+      offInv.bus.stop();
+      offInv.store.stop();
+    }
+  });
+
+  it('PARKOUR_JUMP validates solid landing + range and runs closed-loop edge-triggered sprint-jump', async () => {
+    const blocks = new Map<string, BlockSpec>([
+      ['0,63,0', { id: 'minecraft:stone' }],
+      ['3,63,0', { id: 'minecraft:stone' }],
+      ['3,64,0', { id: 'minecraft:air' }],
+      ['3,65,0', { id: 'minecraft:air' }],
+      ['8,63,0', { id: 'minecraft:stone' }],
+      ['8,64,0', { id: 'minecraft:air' }],
+      ['8,65,0', { id: 'minecraft:air' }],
+    ]);
+    let feet: Vec3 = [0, 64, 0];
+    const port = new FakeWorldPort();
+    port.tagResult = fact({ blocks: {}, entities: {}, items: {} }, 0);
+    port.snapshotHandler = (req) => {
+      if (req.want.includes('blocks')) {
+        const list = [...blocks.entries()].map(([k, spec]) => {
+          const [x, y, z] = k.split(',').map(Number) as [number, number, number];
+          return { pos: [x, y, z] as Vec3, spec, exposed: true, solid: spec.id !== 'minecraft:air' };
+        });
+        return fact(emptySnapshot({ serverTick: 100, blocks: list }));
+      }
+      return fact(emptySnapshot({ serverTick: 100, self: selfState({ pos: [feet[0] + 0.5, feet[1], feet[2] + 0.5], feetCell: feet, onGround: true }) }));
+    };
+    const bus = new EventBus(port, { retryMs: 5 });
+    const store = new WorldStore(port, bus, { freshnessMs: 999_999 });
+    await store.bootstrap();
+    bus.start();
+    const hud: AmbientHud = {
+      tick: 100, observationVersion: 1, timeOfDay: 'day', weather: 'clear',
+      self: { pos: [0.5, 64, 0.5], biome: 'plains', hp: 20, maxHp: 20, food: 20, airPct: 100, light: 15, onGround: true, held: null, windowOpen: null },
+      threats: [], dropsNear: [], alerts: [],
+    };
+    const steerCalls: Array<{ controls: Record<string, boolean>; hasUntil: boolean }> = [];
+    const invoker: FlowActionInvoker = {
+      names: ['act.nav.goto', 'body.motion.aim', 'body.motion.steer'],
+      has: (n) => ['act.nav.goto', 'body.motion.aim', 'body.motion.steer'].includes(n),
+      invoke: async (name, args) => {
+        if (name === 'body.motion.steer') {
+          const controls = args.controls as Record<string, boolean>;
+          steerCalls.push({ controls, hasUntil: args.until !== undefined });
+          if (controls.jump) {
+            feet = [3, 64, 0];
+            port.frames.push({
+              kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld',
+              self: selfState({ pos: [3.5, 64, 0.5], feetCell: [3, 64, 0], onGround: true }),
+            });
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        }
+        return { tool: name, effectStatus: 'pass', controlStatus: 'completed', evidence: [{ claim: 'state_changed', source: 'authoritative', value: true }], hud };
+      },
+    };
+    try {
+      const flow = new FlowEvaluator({ store, actions: invoker, hud });
+      flow.define(PARKOUR_JUMP);
+      // Impossible 8-block gap fails pre-flight check before any body motion
+      const tooFar = await flow.run('lib.std.parkour_jump', { target: [8, 64, 0] });
+      expect(tooFar.effectStatus).toBe('fail');
+      expect(steerCalls).toHaveLength(0);
+
+      // Valid 3-block gap runs closed-loop sprint run-up + sprint-jump with `until` predicates
+      const okJump = await flow.run('lib.std.parkour_jump', { target: [3, 64, 0] });
+      expect(okJump.effectStatus).toBe('pass');
+      expect(steerCalls).toEqual([
+        { controls: { forward: true, sprint: true }, hasUntil: true },
+        { controls: { forward: true, sprint: true, jump: true }, hasUntil: true },
+      ]);
     } finally {
       port.frames.end();
       bus.stop();

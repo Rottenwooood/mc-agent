@@ -37,6 +37,8 @@ export const BLUEPRINT3D: FlowProgram = {
           else: [
             // Candidate scaffolding stands: already-placed solid lower blueprint cells with
             // 2-high headroom above them, non-overlapping with target, within reach (<= 4.2).
+            // Ordered by highest elevation first so feet reach leg-level (cell.pos.y) immediately,
+            // breaking ties by shortest distance to cell.pos.
             {
               op: 'let',
               name: 'scaffolds',
@@ -60,29 +62,52 @@ export const BLUEPRINT3D: FlowProgram = {
                   },
                 },
                 as: 'c',
-                expr: { op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
+                expr: {
+                  op: '+',
+                  args: [
+                    { op: '*', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, -100] },
+                    { op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
+                  ],
+                },
                 order: 'asc',
               },
             },
-            // Proactively climb onto freshly placed lower blocks when building >= 3 blocks above feet.
+            // Leg-level placement invariant: never place at head height (cell.pos.y > feet.y)
+            // when a higher standable block is available; climb up layer-by-layer so each step
+            // stays within 1-block walkability and placement stays at leg height.
             {
               op: 'branch',
               cond: {
                 op: 'and',
                 args: [
                   { var: 'useScaffolding' },
-                  { op: '>=', args: [{ op: '-', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] }, 3] },
+                  { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
                   { op: '>', args: [{ op: 'len', args: [{ var: 'scaffolds' }] }, 0] },
                 ],
               },
               onUnknown: 'skip',
               then: [{
-                op: 'try',
-                body: [
-                  { op: 'let', name: 'topScaf', value: { op: 'at', args: [{ var: 'scaffolds' }, 0] } },
-                  { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'topScaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
-                ],
-                catch: [],
+                op: 'for_each',
+                source: { var: 'scaffolds' },
+                as: 'scaf',
+                indexAs: 'scafIdx',
+                onItemFail: 'continue',
+                body: [{
+                  op: 'branch',
+                  cond: {
+                    op: 'and',
+                    args: [
+                      { op: '<', args: [{ var: 'scafIdx' }, 3] },
+                      { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                      { op: '>', args: [{ op: '+', args: [{ op: 'at', args: [{ var: 'scaf.pos' }, 1] }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                    ],
+                  },
+                  onUnknown: 'skip',
+                  then: [
+                    { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
+                  ],
+                  else: [],
+                }],
               }],
               else: [],
             },
@@ -465,12 +490,108 @@ export const SMELT_PIPELINE: FlowProgram = {
 
 export const PARKOUR_JUMP: FlowProgram = {
   name: 'lib.std.parkour_jump',
-  params: { target: { kind: 'target', required: true } },
+  description: 'Closed-loop sprint-jump across a gap onto a full solid standable block (target = landing feet cell).',
+  params: {
+    target: { kind: 'vec3', required: true, description: 'Landing feet cell [x,y,z] directly above a full solid block' },
+    takeoff: { kind: 'vec3', nullable: true, default: null, description: 'Optional takeoff feet cell [x,y,z]; defaults to current feet_cell' },
+  },
   steps: [
-    { op: 'call', action: 'body.motion.aim', args: { target: { var: 'target' } } },
-    { op: 'call', action: 'body.motion.steer', args: { controls: { object: { forward: true, sprint: true } }, ticks: 20 } },
-    { op: 'call', action: 'body.motion.steer', args: { controls: { object: { forward: true, sprint: true, jump: true } }, ticks: 10 } },
-    { op: 'assert', predicate: { query: { kind: 'self', field: 'on_ground' } }, retries: 2, onFail: 'abort' },
+    {
+      op: 'branch',
+      cond: { op: '!=', args: [{ var: 'takeoff' }, null] },
+      then: [
+        { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: { var: 'takeoff' } } }, range: 0.35, allowMine: false, allowBridge: false }, report: 'compact' },
+      ],
+      else: [],
+    },
+    { op: 'let', name: 'startPos', value: { query: { kind: 'self', field: 'feet_cell' } } },
+    { op: 'let', name: 'landFloor', value: { op: 'vec_sub', args: [{ var: 'target' }, { array: [0, 1, 0] }] } },
+    { op: 'let', name: 'landHead', value: { op: 'vec_add', args: [{ var: 'target' }, { array: [0, 1, 0] }] } },
+    { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'landFloor' }, prop: 'is_solid' } }, true] }, message: 'landing cell does not have a solid block underneath', onFail: 'abort' },
+    { op: 'assert', predicate: { op: 'and', args: [{ op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'target' }, prop: 'is_air' } }, true] }, { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'landHead' }, prop: 'is_air' } }, true] }] }, message: 'landing cell lacks 2-block headroom', onFail: 'abort' },
+    { op: 'let', name: 'dy', value: { op: '-', args: [{ op: 'at', args: [{ var: 'target' }, 1] }, { op: 'at', args: [{ var: 'startPos' }, 1] }] } },
+    { op: 'assert', predicate: { op: '<=', args: [{ var: 'dy' }, 1] }, message: 'parkour jump cannot climb more than 1 block', onFail: 'abort' },
+    { op: 'let', name: 'hDist', value: { op: 'dist', args: [{ array: [{ op: 'at', args: [{ var: 'startPos' }, 0] }, 0, { op: 'at', args: [{ var: 'startPos' }, 2] }] }, { array: [{ op: 'at', args: [{ var: 'target' }, 0] }, 0, { op: 'at', args: [{ var: 'target' }, 2] }] }] } },
+    {
+      op: 'assert',
+      predicate: {
+        op: 'and',
+        args: [
+          { op: '>=', args: [{ var: 'hDist' }, 1.5] },
+          {
+            op: 'or',
+            args: [
+              { op: 'and', args: [{ op: '==', args: [{ var: 'dy' }, 1] }, { op: '<=', args: [{ var: 'hDist' }, 3.3] }] },
+              { op: 'and', args: [{ op: '==', args: [{ var: 'dy' }, 0] }, { op: '<=', args: [{ var: 'hDist' }, 4.8] }] },
+              { op: 'and', args: [{ op: '<', args: [{ var: 'dy' }, 0] }, { op: '<=', args: [{ var: 'hDist' }, 5.5] }] },
+            ],
+          },
+        ],
+      },
+      message: 'target jump distance out of solid-block sprint-jump range',
+      onFail: 'abort',
+    },
+    { op: 'let', name: 'takeoffCenter', value: { op: 'vec_add', args: [{ var: 'startPos' }, { array: [0.5, 0, 0.5] }] } },
+    { op: 'call', action: 'body.motion.aim', args: { target: { object: { kind: 'cell', pos: { var: 'target' } } } }, report: 'compact' },
+    // Sprint forward until reaching the front edge of the takeoff block (>= 0.38 from block center).
+    {
+      op: 'call',
+      action: 'body.motion.steer',
+      args: {
+        controls: { object: { forward: true, sprint: true } },
+        ticks: 20,
+        until: {
+          op: 'or',
+          args: [
+            { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, false] },
+            {
+              op: '>=',
+              args: [
+                {
+                  op: 'dist',
+                  args: [
+                    { array: [{ op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 0] }, 0, { op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 2] }] },
+                    { array: [{ op: 'at', args: [{ var: 'takeoffCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'takeoffCenter' }, 2] }] },
+                  ],
+                },
+                0.38,
+              ],
+            },
+          ],
+        },
+      },
+      report: 'compact',
+    },
+    // Jump and sprint until landing on the target cell.
+    {
+      op: 'call',
+      action: 'body.motion.steer',
+      args: {
+        controls: { object: { forward: true, sprint: true, jump: true } },
+        ticks: 25,
+        until: {
+          op: 'and',
+          args: [
+            { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
+            { op: '<=', args: [{ op: 'dist', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'target' }] }, 1.0] },
+          ],
+        },
+      },
+      report: 'compact',
+    },
+    {
+      op: 'assert',
+      predicate: {
+        op: 'and',
+        args: [
+          { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
+          { op: '<=', args: [{ op: 'dist', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'target' }] }, 1.2] },
+        ],
+      },
+      retries: 2,
+      message: 'did not land on target block',
+      onFail: 'abort',
+    },
   ],
 };
 
@@ -497,15 +618,32 @@ export const COMBAT_MELEE: FlowProgram = {
 
 export const REFLEX_SURVIVAL: FlowProgram = {
   name: 'lib.std.reflex_survival',
-  description: 'Bounded survival reflex: hold an available shield; otherwise stay put.',
-  steps: [{
-    op: 'branch',
-    cond: { op: '>', args: [{ query: { kind: 'inv_count', item: 'minecraft:shield' } }, 0] },
-    then: [
-      { op: 'call', action: 'body.hand.hold', args: { hand: 'off', ticks: 10 }, report: 'compact' },
-    ],
-    else: [],
-  }],
+  description: 'Bounded survival reflex: equip shield to offhand if needed and raise it; otherwise stay put.',
+  params: {
+    shieldItem: { kind: 'string', default: 'minecraft:shield' },
+    holdTicks: { kind: 'integer', default: 10 },
+  },
+  steps: [
+    { op: 'let', name: 'offhand', value: { query: { kind: 'inv_slot', invSlot: 40 } } },
+    {
+      op: 'branch',
+      cond: { op: 'and', args: [{ op: '!=', args: [{ var: 'offhand' }, null] }, { op: '==', args: [{ op: 'at', args: [{ var: 'offhand' }, 'item'] }, { var: 'shieldItem' }] }] },
+      onUnknown: 'else',
+      then: [
+        { op: 'call', action: 'body.hand.hold', args: { hand: 'off', ticks: { var: 'holdTicks' } }, report: 'compact' },
+      ],
+      else: [{
+        op: 'branch',
+        cond: { op: '>', args: [{ query: { kind: 'inv_count', item: { var: 'shieldItem' } } }, 0] },
+        onUnknown: 'skip',
+        then: [
+          { op: 'call', action: 'act.inv.equip', args: { item: { var: 'shieldItem' }, dest: 'offhand' }, report: 'compact' },
+          { op: 'call', action: 'body.hand.hold', args: { hand: 'off', ticks: { var: 'holdTicks' } }, report: 'compact' },
+        ],
+        else: [],
+      }],
+    },
+  ],
 };
 
 export const STDLIB_FLOWS = Object.freeze({
