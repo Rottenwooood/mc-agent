@@ -7,7 +7,6 @@ import type { ExposedCell } from './types.js';
 import { add } from './util.js';
 
 const HAZARD_TAGS = ['minecraft:fire', 'minecraft:campfires'] as const;
-const WITHER_IMMUNE_TAG = 'minecraft:wither_immune';
 
 /** Explicit damage blocks that are not covered by a damage tag. */
 const EXPLICIT_HAZARDS = new Set([
@@ -36,7 +35,6 @@ export interface HazardCellSource {
 export class HazardRegistry {
   private tags: TagTable | undefined;
   private tagSets = new Map<string, Set<string>>();
-  private witherImmune = new Set<string>();
 
   constructor(tags?: TagTable) {
     if (tags) this.setTags(tags);
@@ -48,7 +46,6 @@ export class HazardRegistry {
     for (const [tag, ids] of Object.entries(tags.blocks)) {
       this.tagSets.set(tag, new Set(ids.map((id) => normalizeId(id))));
     }
-    this.witherImmune = this.tagSets.get(WITHER_IMMUNE_TAG) ?? new Set();
   }
 
   isFluid(spec: BlockSpec): boolean {
@@ -65,32 +62,58 @@ export class HazardRegistry {
     return EXPLICIT_LAVA.has(normalizeId(spec.id));
   }
 
-  isFire(spec: BlockSpec): boolean {
+  /** Three-valued fire check: respects campfire `lit` state and returns `undefined` when tags are unloaded. */
+  isFireTri(spec: BlockSpec): boolean | undefined {
     const id = normalizeId(spec.id);
-    if (id === 'minecraft:fire' || id === 'minecraft:soul_fire' || id.endsWith('campfire')) return true;
-    if (!this.tags) return false;
-    return this.tagSets.get('minecraft:fire')?.has(id) === true
-      || this.tagSets.get('minecraft:campfires')?.has(id) === true;
+    if (id === 'minecraft:fire' || id === 'minecraft:soul_fire') return true;
+    const campfireLit = spec.props?.lit;
+    if (this.tags) {
+      if (this.tagSets.get('minecraft:fire')?.has(id) === true) return true;
+      if (this.tagSets.get('minecraft:campfires')?.has(id) === true) {
+        return campfireLit === 'false' ? false : true;
+      }
+      return false;
+    }
+    return undefined;
   }
 
-  /** HazardRegistry is the single matcher behind hazard_adjacent's kindFilter. */
-  matchesKind(spec: BlockSpec, kind: 'any' | 'lava' | 'fire' | 'fluid' = 'any'): boolean {
+  isFire(spec: BlockSpec): boolean {
+    return this.isFireTri(spec) === true;
+  }
+
+  /** Three-valued hazard check: never collapses unloaded tags to `false`, and honors active block props (`lit`). */
+  isHazardTri(spec: BlockSpec): boolean | undefined {
+    if (spec.fluid?.kind === 'lava') return true;
+    if (spec.fluid?.kind === 'water') return false;
+    const id = normalizeId(spec.id);
+    if (EXPLICIT_HAZARDS.has(id)) return true;
+    const fire = this.isFireTri(spec);
+    if (fire === true) return true;
+    if (!this.tags) return undefined;
+    for (const tag of HAZARD_TAGS) {
+      if (tag === 'minecraft:campfires') {
+        if (this.tagSets.get(tag)?.has(id)) return spec.props?.lit !== 'false';
+      } else if (this.tagSets.get(tag)?.has(id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** HazardRegistry is the single matcher behind hazard_adjacent's kindFilter (tri-valued). */
+  matchesKindTri(spec: BlockSpec, kind: 'any' | 'lava' | 'fire' | 'fluid' = 'any'): boolean | undefined {
     if (kind === 'fluid') return this.isFluid(spec);
     if (kind === 'lava') return this.isLava(spec);
-    if (kind === 'fire') return this.isFire(spec);
-    return this.isHazard(spec);
+    if (kind === 'fire') return this.isFireTri(spec);
+    return this.isHazardTri(spec);
+  }
+
+  matchesKind(spec: BlockSpec, kind: 'any' | 'lava' | 'fire' | 'fluid' = 'any'): boolean {
+    return this.matchesKindTri(spec, kind) === true;
   }
 
   isHazard(spec: BlockSpec): boolean {
-    if (spec.fluid?.kind === 'lava') return true;
-    const id = normalizeId(spec.id);
-    if (EXPLICIT_HAZARDS.has(id)) return true;
-    if (!this.tags) return false;
-    if (this.witherImmune.has(id)) return false;
-    for (const tag of HAZARD_TAGS) {
-      if (this.tagSets.get(tag)?.has(id)) return true;
-    }
-    return false;
+    return this.isHazardTri(spec) === true;
   }
 
   /**

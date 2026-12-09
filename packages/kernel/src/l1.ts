@@ -30,7 +30,8 @@ import type {
 } from '@mc-agent/schema';
 import {
   DEFAULT_ACTION_BUDGET,
-  invSlotToMenuSlot,
+  deltaHasChange,
+  FAILURE_REASONS,
   isUnknown,
   matchBlockSelector,
   normalizeId,
@@ -39,8 +40,7 @@ import {
   resolveWalkProfile,
   resolveWalkSearch,
 } from '@mc-agent/schema';
-import { planRecipe, type ObservationProjector, type StateCheckpoint, type StateDiffEngine, type WorldStore, type WorldDiff } from '@mc-agent/world/v2';
-import { dist } from '@mc-agent/world/v2';
+import { dist, isAirSpec, planRecipe, type ObservationProjector, type StateCheckpoint, type StateDiffEngine, type WorldStore, type WorldDiff } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
 import { evalTri } from './expr.js';
 import type { GuardEngine, GuardTrip, SafetyCheck } from './guards.js';
@@ -118,7 +118,6 @@ function isIntentExempt(tool: string): boolean {
   return tool.startsWith('obs.')
     || tool.startsWith('watch.')
     || tool === 'body.motion.stop'
-    || tool === 'body.session.respawn'
     || tool.startsWith('body.session.');
 }
 function isLifecycleExempt(tool: string): boolean {
@@ -358,7 +357,10 @@ export class L1Kernel {
       ...(opts.byIngredient !== undefined ? { byIngredient: opts.byIngredient } : {}),
     });
     if (isUnknown(f)) return this.read('obs.recipes', f);
-    const inventory = this.deps.store.inventory?.value ?? [];
+    if (!this.deps.store.isFresh() || !this.deps.store.inventory) {
+      return this.fail('obs.recipes', 'insufficient_evidence', 'inventory not observed');
+    }
+    const inventory = this.deps.store.inventory.value;
     const plan = planRecipe(f.value, inventory, item, 1, {
       ...(opts.recipeIndex !== undefined ? { recipeIndex: opts.recipeIndex } : {}),
       ...(opts.preferIngredients !== undefined ? { preferIngredients: opts.preferIngredients } : {}),
@@ -685,6 +687,15 @@ export class L1Kernel {
   }
 
   // ---- session ----
+
+  async sessionState(): Promise<ActionResult> {
+    try {
+      const state = await this.deps.body.session.state();
+      return this.ok('body.session.state', state, true);
+    } catch (e) {
+      return this.fail('body.session.state', 'backend_error', String((e as Error)?.message ?? e));
+    }
+  }
 
   async chat(message: string): Promise<ActionResult> {
     return this.bodyAction('body.session.chat', 3, 'chat', true, null, async () => this.deps.body.session.chat(message));
@@ -1028,7 +1039,7 @@ export class L1Kernel {
     target: Vec3 | undefined,
     abortReason: unknown,
     untilHit: boolean,
-  ): Pick<ActionResult, 'tool' | 'effectStatus' | 'controlStatus' | 'reason' | 'reasonDetail' | 'evidence' | 'delta'> {
+  ): Pick<ActionResult, 'tool' | 'effectStatus' | 'controlStatus' | 'controlOnly' | 'attribution' | 'reason' | 'reasonDetail' | 'evidence' | 'delta'> {
     const info = abortInfo(abortReason);
     const r = receiptCodeToReason(receipt.code ?? 'ok');
     if (!receipt.accepted && !info.reason) {
@@ -1036,6 +1047,8 @@ export class L1Kernel {
         tool,
         effectStatus: 'fail',
         controlStatus: r === 'cancelled' ? 'cancelled' : 'blocked',
+        ...(controlOnly ? { controlOnly: true } : {}),
+        attribution: 'unknown',
         ...(r ? { reason: r } : { reason: 'precondition_failed' }),
         ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
         ...(receipt.blocker ? { evidence: [{ claim: 'driver_blocker', source: 'authoritative', value: receipt.blocker }] } : {}),
@@ -1044,13 +1057,40 @@ export class L1Kernel {
     }
     if (info.reason) {
       if (untilHit && info.reason === 'cancelled') {
-        return { tool, effectStatus: 'pass', controlStatus: 'completed', reasonDetail: 'until satisfied', delta };
+        if (!cp.fresh || delta.incomplete) {
+          return {
+            tool,
+            effectStatus: 'unobservable',
+            controlStatus: 'completed',
+            attribution: 'unknown',
+            reason: 'insufficient_evidence',
+            reasonDetail: delta.incomplete ?? 'stale checkpoint',
+            evidence: [{ claim: 'delta_complete', source: 'authoritative', value: false }],
+            delta,
+          };
+        }
+        const changed = controlOnly
+          || deltaHasChange(delta)
+          || delta.self.hpDelta !== 0
+          || delta.self.foodDelta !== 0
+          || delta.self.airTicksDelta !== 0;
+        return {
+          tool,
+          effectStatus: changed ? 'pass' : 'no_op',
+          controlStatus: 'completed',
+          ...(controlOnly ? { controlOnly: true } : {}),
+          attribution: changed ? 'self_temporal' : 'unknown',
+          reasonDetail: 'until satisfied',
+          delta,
+        };
       }
       const stopFailure = this.deps.lease.lastStopFailure;
       return {
         tool,
         effectStatus: 'unobservable',
         controlStatus: info.reason === 'cancelled' ? 'cancelled' : 'interrupted',
+        ...(controlOnly ? { controlOnly: true } : {}),
+        attribution: 'unknown',
         reason: info.reason,
         ...((info.detail ?? receipt.detail) !== undefined || stopFailure
           ? { reasonDetail: `${info.detail ?? receipt.detail ?? ''}${stopFailure ? `${(info.detail ?? receipt.detail) ? '; ' : ''}stop failed: ${stopFailure.message}` : ''}` }
@@ -1064,6 +1104,8 @@ export class L1Kernel {
         tool,
         effectStatus: 'unobservable',
         controlStatus: untilHit ? 'completed' : 'cancelled',
+        ...(controlOnly ? { controlOnly: true } : {}),
+        attribution: 'unknown',
         ...(untilHit ? {} : { reason: 'cancelled' as const }),
         ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
         delta,
@@ -1074,6 +1116,8 @@ export class L1Kernel {
         tool,
         effectStatus: 'unobservable',
         controlStatus: 'completed',
+        ...(controlOnly ? { controlOnly: true } : {}),
+        attribution: 'unknown',
         reason: 'insufficient_evidence',
         reasonDetail: delta.incomplete ?? 'stale checkpoint',
         evidence: [{ claim: 'delta_complete', source: 'authoritative', value: false }],
@@ -1081,28 +1125,26 @@ export class L1Kernel {
       };
     }
     if (controlOnly) {
-      return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+      return { tool, effectStatus: 'pass', controlStatus: 'completed', controlOnly: true, attribution: 'self_temporal', delta };
     }
     if (mode === 'mine') {
-      if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', delta };
+      if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', attribution: 'unknown', reason: 'insufficient_evidence', delta };
       const change = delta.blocks.changes.find((c) => sameCell(c.pos, target));
       let finalSpec = change?.after;
       if (!finalSpec) {
         const observed = this.deps.store.blockAt(target);
         if (isUnknown(observed)) {
-          return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: observed.reason, delta };
+          return { tool, effectStatus: 'unobservable', controlStatus: 'completed', attribution: 'unknown', reason: 'insufficient_evidence', reasonDetail: observed.reason, delta };
         }
         finalSpec = observed.value;
       }
-      const removed = finalSpec.id === 'minecraft:air'
-        || finalSpec.id === 'minecraft:cave_air'
-        || finalSpec.id === 'minecraft:water'
-        || finalSpec.id === 'minecraft:lava';
+      const removed = isAirSpec(finalSpec) || finalSpec.fluid !== undefined;
       if (!removed) {
         return {
           tool,
           effectStatus: 'fail',
           controlStatus: 'completed',
+          attribution: 'unknown',
           reason: 'effect_not_observed',
           reasonDetail: 'target still present',
           evidence: [{ claim: 'mine_target_final', source: 'authoritative', value: finalSpec }],
@@ -1115,6 +1157,7 @@ export class L1Kernel {
           tool,
           effectStatus: 'unobservable',
           controlStatus: 'completed',
+          attribution: 'unattributed',
           reason: 'attribution_uncertain',
           reasonDetail: 'no actor evidence for the target change',
           evidence: [{ claim: 'mine_actor', source: 'authoritative', value: actor ?? null }],
@@ -1126,29 +1169,30 @@ export class L1Kernel {
           tool,
           effectStatus: 'fail',
           controlStatus: 'completed',
+          attribution: 'foreign',
           reason: 'attribution_uncertain',
           reasonDetail: `target changed by ${actor}`,
           evidence: [{ claim: 'mine_actor', source: 'authoritative', value: actor }],
           delta,
         };
       }
-      return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+      return { tool, effectStatus: 'pass', controlStatus: 'completed', attribution: 'self_confirmed', delta };
     }
     if (mode === 'window') {
       const w = delta.window;
       if (w && cp.window && w.windowId === cp.window.windowId && w.slotDiffs.length > 0) {
-        return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
+        return { tool, effectStatus: 'pass', controlStatus: 'completed', attribution: 'self_temporal', delta };
       }
-      return { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
+      return { tool, effectStatus: 'no_op', controlStatus: 'completed', attribution: 'unknown', delta };
     }
     if (mode === 'close') {
       const after = this.deps.store.window?.value;
       if (!after || !cp.window) {
-        return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'window state lost after close', delta };
+        return { tool, effectStatus: 'unobservable', controlStatus: 'completed', attribution: 'unknown', reason: 'insufficient_evidence', reasonDetail: 'window state lost after close', delta };
       }
       if (after.windowId !== cp.window.windowId) {
-        if (after.windowId === 0) return { tool, effectStatus: 'pass', controlStatus: 'completed', delta };
-        return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window changed to a new container', delta };
+        if (after.windowId === 0) return { tool, effectStatus: 'pass', controlStatus: 'completed', attribution: 'self_temporal', delta };
+        return { tool, effectStatus: 'fail', controlStatus: 'completed', attribution: 'unknown', reason: 'effect_not_observed', reasonDetail: 'window changed to a new container', delta };
       }
       if (cp.window.windowId === 0 && after.windowId === 0) {
         // Player inventory is already the terminal menu. Cursor cleanup may have
@@ -1157,10 +1201,10 @@ export class L1Kernel {
           || delta.drops.spawned.length > 0
           || (cp.window.carried !== null && after.carried === null);
         return moved
-          ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
-          : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
+          ? { tool, effectStatus: 'pass', controlStatus: 'completed', attribution: 'self_temporal', delta }
+          : { tool, effectStatus: 'no_op', controlStatus: 'completed', attribution: 'unknown', delta };
       }
-      return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: 'window still open', delta };
+      return { tool, effectStatus: 'fail', controlStatus: 'completed', attribution: 'unknown', reason: 'effect_not_observed', reasonDetail: 'window still open', delta };
     }
     const changed = delta.inventory.slotDiffs.length > 0
       || delta.drops.spawned.length > 0
@@ -1169,8 +1213,8 @@ export class L1Kernel {
       || delta.self.movedFrom !== undefined
       || delta.self.heldChanged !== undefined;
     return changed
-      ? { tool, effectStatus: 'pass', controlStatus: 'completed', delta }
-      : { tool, effectStatus: 'no_op', controlStatus: 'completed', delta };
+      ? { tool, effectStatus: 'pass', controlStatus: 'completed', attribution: 'self_temporal', delta }
+      : { tool, effectStatus: 'no_op', controlStatus: 'completed', attribution: 'unknown', delta };
   }
 
   private waitForWindow(pred: (w: WindowState | undefined) => boolean, ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -1246,8 +1290,7 @@ function abortInfo(reason: unknown): { reason?: FailureReason; detail?: string }
   if (!reason || typeof reason !== 'object') return {};
   const r = reason as { reason?: unknown; detail?: unknown; until?: unknown };
   if (typeof r.reason !== 'string') return {};
-  const valid: FailureReason[] = ['precondition_failed', 'effect_not_observed', 'insufficient_evidence', 'attribution_uncertain', 'blocked_by_obstacle', 'out_of_reach', 'no_path', 'stalled', 'guard_tripped', 'reflex_triggered', 'watch_preempted', 'stale_intent', 'budget_exceeded', 'cancelled', 'backend_error'];
-  if (!valid.includes(r.reason as FailureReason)) return {};
+  if (!(FAILURE_REASONS as readonly string[]).includes(r.reason)) return {};
   return { reason: r.reason as FailureReason, ...(typeof r.detail === 'string' ? { detail: r.detail } : {}) };
 }
 
@@ -1274,8 +1317,10 @@ export function resolveTarget(store: WorldStore, target: Target): Vec3 | undefin
     }
     case 'block': {
       if (!self) return undefined;
+      const shell = store.activeShell;
+      if (!shell?.ready) return undefined;
       const radius = target.radius ?? 16;
-      const cells = store.activeShell?.all() ?? [];
+      const cells = shell.all();
       for (const cell of cells) {
         if (dist(cell.pos, self.pos) > radius) continue;
         if (matchesSelector(store, target.match, cell.spec.id)) return cell.pos;
@@ -1312,15 +1357,6 @@ function directionDelta(dir: string): Vec3 {
     case 'south-west': return [-1, 0, 1];
     default: return [0, 0, 0];
   }
-}
-
-function findEmptyInventorySlot(store: WorldStore): number | undefined {
-  const used = new Set((store.inventory?.value ?? []).map((s) => s.invSlot));
-  for (let i = 0; i <= 40; i += 1) {
-    if (i === 36 || i === 37 || i === 38 || i === 39) continue;
-    if (!used.has(i)) return i;
-  }
-  return undefined;
 }
 
 export type { GuardTrip };

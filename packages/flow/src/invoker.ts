@@ -1,5 +1,5 @@
 import type { ActionBudget, ActionResult, CompoundActionResult, Expr, GuardSpec, Target, Vec3, WalkProfile, WatchSpec } from '@mc-agent/schema';
-import { formatOpSignature, validateOpArgs } from '@mc-agent/schema';
+import { formatOpSignature, OP_CATALOG, validateOpArgs } from '@mc-agent/schema';
 import { L1Kernel } from '@mc-agent/kernel';
 import type { WorldStore } from '@mc-agent/world/v2';
 import { L2_ACTIONS, StdlibActions } from '@mc-agent/stdlib';
@@ -64,6 +64,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'obs.raycast': return k.raycast(args);
       case 'obs.recipes': return k.recipes(String(args.item), args as never);
       case 'obs.memory': return k.memory(args);
+      case 'body.motion.stream': return k.stream(args as never);
       case 'body.motion.aim': return k.aim(args.target as never);
       case 'body.motion.steer': return k.steer(args.controls as never, Number(args.ticks ?? 100), 'generic', args.until as Expr | undefined, args.budget as ActionBudget | undefined);
       case 'body.motion.walk': return k.walk(
@@ -95,6 +96,7 @@ export class KernelActionInvoker implements FlowActionInvoker {
       case 'body.window.rename': return k.rename(String(args.text));
       case 'body.window.trade': return k.trade(Number(args.index));
       case 'body.window.close': return k.close((args.onCursorFull as 'abort' | 'drop') ?? 'abort');
+      case 'body.session.state': return k.sessionState();
       case 'body.session.chat': return k.chat(String(args.message));
       case 'body.session.command': return k.command(String(args.command));
       case 'body.session.respawn': return k.respawn();
@@ -130,11 +132,8 @@ function isVec3(value: unknown): value is Vec3 {
   return Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number' && Number.isFinite(n));
 }
 
-const L1_NAMES = new Set([
-  'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
-  'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
-  'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
-  'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
-  'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
-  'watch.add', 'watch.remove', 'watch.list', 'watch.await',
-]);
+const L1_NAMES = new Set(
+  OP_CATALOG
+    .filter((c) => c.name.startsWith('obs.') || c.name.startsWith('body.') || c.name.startsWith('watch.'))
+    .map((c) => c.name),
+);

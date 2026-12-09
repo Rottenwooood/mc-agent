@@ -158,6 +158,9 @@ export class StateDiffEngine {
         if (sameStack(a, b)) continue;
         slotDiffs.push({ menuSlot: slot, before: a, after: b });
       }
+      if (slotDiffs.length === 0 && !sameStack(before.carried, after.carried)) {
+        slotDiffs.push({ menuSlot: -999, before: before.carried, after: after.carried });
+      }
     }
     if (!after) return undefined;
     return {

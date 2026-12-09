@@ -152,7 +152,7 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       if (args[0] === undefined || args[1] === undefined) return undefined;
       if (Array.isArray(args[0])) return args[0].some((v: unknown) => deepEqual(v, args[1]));
       if (typeof args[0] === 'string') return args[0].includes(String(args[1]));
-      return false;
+      return undefined;
     case 'vec_add':
     case 'vec_sub': {
       const a = vec(args[0]);
@@ -289,7 +289,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const spec = f.value;
       if (q.prop === 'is_air') return isAirSpec(spec);
       if (q.prop === 'is_fluid') return spec.fluid !== undefined;
-      if (q.prop === 'is_hazard') return store.hazards.isHazard(spec);
+      if (q.prop === 'is_hazard') return store.hazards.isHazardTri(spec);
       if (q.prop === 'is_ore') return classifyBlock(normalizeId(spec.id), spec) === 'ore';
       return store.solidAt?.(pos);
     }
@@ -364,12 +364,13 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
     }
     case 'area_cells': {
       const anchor = vec(evalExpr(q.anchor, ctx));
-      if (!anchor) return [];
+      if (!anchor) return undefined;
       const raw = evalExpr(q.size, ctx);
+      if (raw === undefined) return undefined;
       const size = Array.isArray(raw) ? raw.map((v) => Math.floor(Number(v))) : [raw, raw, raw].map((v) => Math.floor(Number(v)));
-      if (size.length !== 3 || size.some((n) => !Number.isFinite(n) || n < 0)) return [];
+      if (size.length !== 3 || size.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
       const off = q.offset ? vec(evalExpr(q.offset, ctx)) : [0, 0, 0];
-      if (!off) return [];
+      if (!off) return undefined;
       const out: Array<{ pos: Vec3; spec?: BlockSpec; index: number }> = [];
       for (let y = 0; y < size[1]!; y += 1) for (let z = 0; z < size[2]!; z += 1) for (let x = 0; x < size[0]!; x += 1) {
         const pos: Vec3 = [anchor[0] + off[0] + x, anchor[1] + off[1] + y, anchor[2] + off[2] + z];
@@ -473,6 +474,7 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       const [x, y, z] = self.feetCell;
       const unknownPositions: Vec3[] = [];
       let centerOpen: boolean | undefined;
+      let anyUnknownHazard = false;
       for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
         const pos: Vec3 = [x + dx, y + dy, z + dz];
         const f = store.blockAt(pos);
@@ -481,11 +483,14 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
           continue;
         }
         // Known evidence wins even when the centre cell is still unknown.
-        if (store.hazards.matchesKind(f.value, q.kindFilter ?? 'any')) return true;
+        const matched = store.hazards.matchesKindTri(f.value, q.kindFilter ?? 'any');
+        if (matched === true) return true;
+        if (matched === undefined) anyUnknownHazard = true;
         if (dx === 0 && dy === 0 && dz === 0) {
-          centerOpen = normalizeId(f.value.id).endsWith('air') || f.value.fluid !== undefined;
+          centerOpen = isAirSpec(f.value) || f.value.fluid !== undefined;
         }
       }
+      if (anyUnknownHazard) return undefined;
       if (unknownPositions.length === 0) return false;
       if (centerOpen !== true) return undefined;
       // The observer only emits air touching an exposed solid. When the self cell is known

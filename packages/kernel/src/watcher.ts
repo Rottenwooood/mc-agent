@@ -230,8 +230,25 @@ export class WatcherManager {
         this.watches.delete(record.id);
         continue;
       }
+      if (record.spec.kind === 'any_of') {
+        const leaves = flattenLeaves(record.spec);
+        const levels = leaves.map((branch) => this.evaluateSpec(branch, record, tick));
+        const rising = levels.some((level, i) => level === true && record.lastBranches?.[i] !== true);
+        const next = (record.lastBranches ?? []).slice();
+        levels.forEach((level, i) => {
+          if (level !== undefined) next[i] = level;
+        });
+        record.lastBranches = next;
+        if (levels.every((level) => level === false)) record.fired = false;
+        if (rising) {
+          record.fired = true;
+          this.fire(record, tick);
+        }
+        continue;
+      }
       const rising = value === true && record.lastValue !== true;
-      record.lastValue = value;
+      // Preserve last determined state across Unknown samples (spec §6.1-6).
+      if (value !== undefined) record.lastValue = value;
       if (value === false) record.fired = false;
       if (rising) {
         record.fired = true;
@@ -247,7 +264,7 @@ export class WatcherManager {
       case 'timer': {
         const raw = typeof spec.afterTicks === 'number' ? spec.afterTicks : evalExpr(spec.afterTicks, { store: this.store });
         const after = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : undefined;
-        return after !== undefined && tick >= record.createdAtTick + after;
+        return after === undefined ? undefined : tick >= record.createdAtTick + after;
       }
       case 'at_tick': {
         const raw = typeof spec.serverTick === 'number' ? spec.serverTick : evalExpr(spec.serverTick, { store: this.store });

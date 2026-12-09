@@ -242,17 +242,19 @@ export class StaticValidator {
       if (rec.params !== undefined) {
         if (!rec.params || typeof rec.params !== 'object' || Array.isArray(rec.params)) {
           issues.push({ path: `${path}.params`, message: 'guard params must be an object' });
-        } else {
-          for (const [k, v] of Object.entries(rec.params as Record<string, unknown>)) {
-            this.expr(v as Expr, scope, `${path}.params.${k}`, issues);
-          }
-          if (tmpl?.params) {
-            const supplied = rec.params as Record<string, unknown>;
-            for (const [pName, schema] of Object.entries(tmpl.params)) {
-              if (schema.required && !(pName in supplied)) {
-                issues.push({ path: `${path}.params`, message: `missing required parameter ${pName} for guard ${rec.ref}` });
-              }
-            }
+          return;
+        }
+        for (const [k, v] of Object.entries(rec.params as Record<string, unknown>)) {
+          this.expr(v as Expr, scope, `${path}.params.${k}`, issues);
+        }
+      }
+      if (tmpl?.params) {
+        const supplied = (rec.params && typeof rec.params === 'object' && !Array.isArray(rec.params))
+          ? rec.params as Record<string, unknown>
+          : {};
+        for (const [pName, schema] of Object.entries(tmpl.params)) {
+          if (schema.required && !(pName in supplied)) {
+            issues.push({ path: `${path}.params`, message: `missing required parameter ${pName} for guard ${rec.ref}` });
           }
         }
       }

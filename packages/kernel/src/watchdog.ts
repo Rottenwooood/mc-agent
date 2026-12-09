@@ -68,32 +68,21 @@ export class ProgressWatchdog {
         } else if (this.opts.mode === 'mine' && this.opts.target && this.store.isFresh()) {
           const block = this.store.blockAt(this.opts.target);
           if (block && 'value' in block && block.value.id === 'minecraft:air' && lastProgressTick === startTick) progress(f.tick);
-        } else if (this.opts.mode === 'generic') {
-          lastProgressTick = f.tick;
         }
         tick(f.tick);
       }),
     );
 
-    if (this.opts.mode === 'motion' || this.opts.mode === 'generic') {
-      unsubs.push(
-        this.store.eventBus.on('block_changed', (f) => {
-          if (done || !this.opts.target) return;
-          if (f.pos[0] === this.opts.target[0] && f.pos[1] === this.opts.target[1] && f.pos[2] === this.opts.target[2]) {
-            progress(f.tick);
-          }
-          tick(f.tick);
-        }),
-      );
-    }
-
-    if (this.opts.mode === 'mine' || this.opts.mode === 'generic') {
+    if (this.opts.mode === 'motion' || this.opts.mode === 'mine' || this.opts.mode === 'generic') {
       unsubs.push(
         this.store.eventBus.on('block_changed', (f) => {
           if (done) return;
-          if (!this.opts.target || (f.pos[0] === this.opts.target[0] && f.pos[1] === this.opts.target[1] && f.pos[2] === this.opts.target[2])) {
-            if (this.opts.target) progress(f.tick);
-            else lastProgressTick = f.tick;
+          if (this.opts.target) {
+            if (f.pos[0] === this.opts.target[0] && f.pos[1] === this.opts.target[1] && f.pos[2] === this.opts.target[2]) {
+              progress(f.tick);
+            }
+          } else if (this.opts.mode !== 'motion') {
+            progress(f.tick);
           }
           tick(f.tick);
         }),

@@ -1,7 +1,7 @@
 // Sparse, explicitly-stale discovery memory (planning only, never postcondition evidence).
 
 import type { Vec3 } from '@mc-agent/schema';
-import { dist, key } from './util.js';
+import { dist } from './util.js';
 
 export type DiscoveryKind = 'resource' | 'structure' | 'waypoint' | 'terrain';
 
@@ -62,7 +62,7 @@ export class DiscoveryGraph {
 
   static fromModel(entries: readonly DiscoveryEntry[]): DiscoveryGraph {
     const g = new DiscoveryGraph();
-    for (const e of entries) g.entries.set(key(e.pos) + ':' + e.kind + ':' + e.id, e);
+    for (const e of entries) g.entries.set(e.id, e);
     return g;
   }
 }

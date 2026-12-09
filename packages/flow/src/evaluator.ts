@@ -13,7 +13,7 @@ import type {
   Stmt,
   StepTraceEntry,
 } from '@mc-agent/schema';
-import { bindExprVars, DEFAULT_FLOW_IDLE_TIMEOUT_MS, DELAYED_ACTION_ARGS, deltaHasChange, normalizeGuardSpec, validateFlowParams } from '@mc-agent/schema';
+import { bindExprVars, DEFAULT_FLOW_IDLE_TIMEOUT_MS, DELAYED_ACTION_ARGS, deltaHasChange, normalizeGuardSpec, OP_CATALOG, validateFlowParams } from '@mc-agent/schema';
 import { ActionBudgetExceededError, evalExpr, evalTri, type BodyLease, type GuardEngine, type GuardTrip, type LeasePriority } from '@mc-agent/kernel';
 import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agent/world/v2';
 import { formatReport } from '@mc-agent/stdlib';
@@ -94,7 +94,6 @@ export class FlowEvaluator {
   private startWall = 0;
   private readonly trace: StepTraceEntry[] = [];
   private hud: AmbientHud;
-  private cancelled = false;
   private positive = false;
   private mergedHuds = new WeakSet<object>();
   private activeSignal: AbortSignal = new AbortController().signal;
@@ -153,7 +152,9 @@ export class FlowEvaluator {
   }
 
   remove(name: string): boolean {
-    return this.flows.delete(name);
+    const removed = this.flows.delete(name);
+    if (removed && !this.baseActions.has(name)) this.knownActions.delete(name);
+    return removed;
   }
 
   async run(
@@ -321,7 +322,6 @@ export class FlowEvaluator {
     this.startTick = this.opts.store.serverTick;
     this.startWall = Date.now();
     this.trace.length = 0;
-    this.cancelled = false;
     this.positive = false;
     this.mergedHuds = new WeakSet<object>();
     try {
@@ -400,7 +400,7 @@ export class FlowEvaluator {
       if (this.haltChecks.some((fn) => fn())) {
         return { halted: true, ...(lastResult ? { result: lastResult } : {}) };
       }
-      if (this.cancelled || this.activeSignal.aborted) {
+      if (this.activeSignal.aborted) {
         return { failed: true, reason: interruptionReason(undefined, this.activeSignal) };
       }
       this.steps += 1;
@@ -456,7 +456,7 @@ export class FlowEvaluator {
             return { failed: true, reason: tri === undefined ? 'insufficient_evidence' : 'precondition_failed' };
           }
           const subOut = await this.execSteps(sub.steps, subVars, sub.name ?? stmt.action);
-          if (subOut.failed || (subOut.result && !actionSucceeded(subOut.result))) return subOut;
+          if (subOut.halted || subOut.failed || (subOut.result && !actionSucceeded(subOut.result))) return subOut;
           for (const [i, expr] of (sub.postconditions ?? []).entries()) {
             const tri = evalTri(expr, { store: this.opts.store, vars: subVars });
             if (tri === true) continue;
@@ -468,7 +468,7 @@ export class FlowEvaluator {
             };
           }
           const subData = subOut.result?.data;
-          result = subOut.result ?? this.raw(stmt.action, 'pass', 'completed', subData);
+          result = subOut.result ?? this.raw(stmt.action, 'no_op', 'completed', subData);
         } else {
           result = await this.opts.actions.invoke(stmt.action, args, { report: stmt.report, signal: this.activeSignal });
         }
@@ -499,7 +499,10 @@ export class FlowEvaluator {
             if (out.halted || isInterruption(out, this.activeSignal)) return out;
             if (!out.failed && (!out.result || actionSucceeded(out.result))) break;
             if (stmt.onItemFail === 'continue') break;
-            if (stmt.onItemFail === 'retry' && attempt < Math.min(3, stmt.maxRetries ?? 0)) { attempt += 1; continue; }
+            if (stmt.onItemFail === 'retry') {
+              if (attempt < Math.min(3, stmt.maxRetries ?? 0)) { attempt += 1; continue; }
+              return out;
+            }
             if (stmt.onItemFail === 'abort' || stmt.onItemFail === undefined) return out;
             break;
           }
@@ -544,10 +547,12 @@ export class FlowEvaluator {
           if (tri === true) return {};
         }
         const reason = tri === undefined ? 'insufficient_evidence' : 'effect_not_observed';
+        const res = this.raw(tool, tri === undefined ? 'unobservable' : 'fail', 'completed', undefined, reason);
+        if (stmt.message) res.reasonDetail = stmt.message;
         return {
           failed: true,
           reason,
-          result: this.raw(tool, tri === undefined ? 'unobservable' : 'fail', 'completed', undefined, reason),
+          result: res,
         };
       }
       case 'guard': {
@@ -793,10 +798,6 @@ function actionSucceeded(result: FlowActionResult): boolean {
     && (result.effectStatus === 'pass' || result.effectStatus === 'no_op');
 }
 
-function isGuard(value: unknown): value is GuardSpec {
-  return !!value && typeof value === 'object' && 'id' in value && 'when' in value;
-}
-
 function defaults(params: Record<string, ParamSchema> | undefined, args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...args };
   for (const [name, schema] of Object.entries(params ?? {})) {
@@ -805,11 +806,6 @@ function defaults(params: Record<string, ParamSchema> | undefined, args: Record<
   return out;
 }
 
-const L1_ACTION_NAMES = [
-  'obs.look', 'obs.inventory', 'obs.inspect', 'obs.raycast', 'obs.recipes', 'obs.memory',
-  'body.motion.aim', 'body.motion.steer', 'body.motion.walk', 'body.motion.track', 'body.motion.stop',
-  'body.hand.select', 'body.hand.mine', 'body.hand.use_block', 'body.hand.use_entity', 'body.hand.attack', 'body.hand.hold',
-  'body.window.click', 'body.window.button', 'body.window.rename', 'body.window.trade', 'body.window.close',
-  'body.session.chat', 'body.session.command', 'body.session.respawn', 'body.session.join', 'body.session.leave',
-  'watch.add', 'watch.remove', 'watch.list', 'watch.await',
-];
+const L1_ACTION_NAMES = OP_CATALOG
+  .filter((c) => c.name.startsWith('obs.') || c.name.startsWith('body.') || c.name.startsWith('watch.'))
+  .map((c) => c.name);

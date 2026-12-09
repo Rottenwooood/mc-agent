@@ -290,11 +290,16 @@ export class SessionRuleEngine {
     const preempt = response.kind === 'preempt'
       ? busy
       : response.kind === 'reflex' && busy && response.whenBusy === 'preempt';
+    const reason = response.kind === 'notify'
+      ? 'session_rule'
+      : response.kind === 'preempt' || (response.kind === 'reflex' && busy && response.whenBusy === 'preempt')
+        ? 'guard_tripped'
+        : 'reflex_triggered';
     this.alerts.push({
       watchId: record.id,
       tick,
       policy: preempt ? 'preempt' : 'notify',
-      reason: response.kind === 'notify' ? 'session_rule' : response.kind === 'preempt' ? 'guard_tripped' : 'reflex_triggered',
+      reason,
       data: { ruleId: record.id },
     });
   }

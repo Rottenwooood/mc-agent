@@ -899,7 +899,8 @@ export class WorldStore implements ShellSource {
   // ---- reads used by the projector/diff ----
 
   getCell(pos: Vec3): ExposedCell | undefined {
-    return this.isFresh() ? this.activeShell?.get(pos) : undefined;
+    const shell = this.activeShell;
+    return this.isFresh() && shell?.ready ? shell.get(pos) : undefined;
   }
 
   /** Resolve an object handle against the current dimension's live exposed shell only. */

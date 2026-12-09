@@ -141,7 +141,8 @@ export function deltaHasChange(delta: WorldDelta): boolean {
   if (delta.drops.spawned.length > 0) return true;
   if (delta.entities.damaged.length > 0 || delta.entities.killed.length > 0) return true;
   const self = delta.self;
-  return !!self.movedFrom || !!self.movedTo || self.hpDelta !== 0 || self.foodDelta !== 0 || self.airTicksDelta !== 0 || !!self.heldChanged;
+  // Ambient self-harm or hunger/air ticks are not action-caused world progress.
+  return !!self.movedFrom || !!self.movedTo || !!self.heldChanged;
 }
 
 /** L2/L3 (act/flow/lib) result: adds report folding and phase info. */
