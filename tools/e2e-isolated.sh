@@ -96,6 +96,8 @@ cmd_up() {
 
   systemd-run --user --unit=mc-e2e-xephyr \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/xephyr99.log" \
     --property=StandardError=file:"$LOGDIR/xephyr99.log" \
     /usr/bin/Xephyr :99 -screen 854x480 -ac -noreset -no-host-grab -title mc-agent-isolated
@@ -111,6 +113,8 @@ cmd_up() {
     --setenv=DISPLAY=:99 \
     --setenv=SESSION_MANAGER= \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/openbox99.log" \
     --property=StandardError=file:"$LOGDIR/openbox99.log" \
     /usr/bin/openbox
@@ -118,6 +122,8 @@ cmd_up() {
   systemd-run --user --unit=mc-e2e-server \
     --setenv=PATH="$PATH" \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/mc-server.log" \
     --property=StandardError=file:"$LOGDIR/mc-server.log" \
     /bin/sh "$REPO/tools/server-up.sh"
@@ -136,6 +142,8 @@ cmd_up() {
     --setenv=PULSE_SINK="$SINK_NAME" \
     --setenv=PATH="$PATH" \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/mc-client.log" \
     --property=StandardError=file:"$LOGDIR/mc-client.log" \
     "$NODE_BIN" "$REPO/tools/launch-client.mjs" --server 127.0.0.1:25565 --username Agent --width 854 --height 480
@@ -170,6 +178,8 @@ cmd_up() {
 
   systemd-run --user --unit=mc-e2e-ffmpeg \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/ffmpeg.log" \
     --property=StandardError=file:"$LOGDIR/ffmpeg.log" \
     /usr/bin/ffmpeg -y \
@@ -183,6 +193,8 @@ cmd_up() {
   systemd-run --user --unit=mc-e2e-resident \
     --setenv=PATH="$PATH" \
     --property=WorkingDirectory="$REPO" \
+    --property=MemoryHigh=5G \
+    --property=MemoryMax=7G \
     --property=StandardOutput=file:"$LOGDIR/resident.log" \
     --property=StandardError=file:"$LOGDIR/resident.log" \
     /bin/sh "$REPO/tools/agent-up.sh" --backend client-mod --user Agent
