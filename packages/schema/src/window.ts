@@ -13,6 +13,15 @@ export interface WindowSlot {
   section: SlotSection;
   /** Only player-side slots carry this (0..40). */
   invIndex?: number;
+  /** GUI coordinates from AbstractContainerMenu Slot (works for vanilla and modded UIs). */
+  x?: number;
+  y?: number;
+  /** Server-evaluated Slot.mayPickup(player). */
+  mayPickup?: boolean;
+  /** Server-evaluated Slot.getMaxStackSize(). */
+  maxStackSize?: number;
+  /** Server-evaluated Slot.mayPlace(carried) when the cursor is non-empty. */
+  mayPlaceCarried?: boolean;
   stack: ItemStackData | null;
 }
 
@@ -24,6 +33,8 @@ export interface WindowState {
   /** The stack currently held by the cursor. */
   carried: ItemStackData | null;
   slots: WindowSlot[];
+  /** Universal menu DataSlot values synced by any vanilla or modded AbstractContainerMenu. */
+  dataSlots?: number[];
   furnace?: { litTime: number; litDuration: number; cookProgress: number; cookTotal: number };
   enchant?: { options: Array<{ cost: number; clueEnchant?: string; clueLevel?: number }> };
   merchant?: {

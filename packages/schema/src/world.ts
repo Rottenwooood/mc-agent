@@ -63,12 +63,14 @@ export interface RaycastRequest {
   projection?: { eye: Vec3; dimension: string; direction: Vec3 };
 }
 
-export type RecipeKind = 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
+export type RecipeKind = 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking' | (string & {});
 
 export interface RecipeEntry {
   /** Authoritative RecipeManager registration id; server recipes are sorted by this id. */
   id?: string;
   kind: RecipeKind;
+  /** Authoritative RecipeType registry key (e.g. "minecraft:stonecutting", "create:milling"). */
+  recipeType?: string;
   result: { item: string; count: number };
   requiresTable: boolean;
   width?: number;

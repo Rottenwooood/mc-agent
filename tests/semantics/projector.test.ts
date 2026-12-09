@@ -98,7 +98,16 @@ function resync(): MaybeFact<WorldSnapshot> {
 async function make() {
   const port = new FakeWorldPort();
   port.tagResult = {
-    value: { blocks: { 'minecraft:fire': ['minecraft:fire'] }, entities: {}, items: {} },
+    value: {
+      blocks: {
+        'minecraft:fire': ['minecraft:fire'],
+        'minecraft:logs': ['minecraft:oak_log', 'minecraft:birch_log'],
+        'minecraft:diamond_ores': ['minecraft:diamond_ore'],
+        'minecraft:coal_ores': ['minecraft:coal_ore'],
+      },
+      entities: {},
+      items: {},
+    },
     source: 'authoritative',
     observedTick: 0,
     coverage: { loaded: true, truncated: false },

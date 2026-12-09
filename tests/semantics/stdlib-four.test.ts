@@ -1393,8 +1393,8 @@ describe('S15 L2 interaction and furnace regressions', () => {
     const target = { kind: 'cell', pos: [0, 64, 1] } as const;
     const key = target.pos.join(',');
     for (const spec of [
-      { id: 'minecraft:wheat', props: { age: '6' } },
-      { id: 'minecraft:beetroots', props: { age: '2' } },
+      { id: 'minecraft:wheat', props: { age: '6' }, maxAge: 7, isMature: false },
+      { id: 'minecraft:beetroots', props: { age: '2' }, maxAge: 3, isMature: false },
       { id: 'minecraft:cocoa' },
       { id: 'minecraft:dirt' },
     ]) {
@@ -1404,8 +1404,8 @@ describe('S15 L2 interaction and furnace regressions', () => {
       });
       expect(store.blocks.get(key)).toBe(spec);
     }
-    for (const [id, age] of [['minecraft:wheat', '7'], ['minecraft:beetroots', '3'], ['minecraft:cocoa', '2']]) {
-      store.blocks.set(key, { id: id!, props: { age: age! } });
+    for (const [id, age] of [['minecraft:wheat', '7'], ['minecraft:beetroots', '3'], ['minecraft:cocoa', '2'], ['farmersdelight:tomatoes', '3']]) {
+      store.blocks.set(key, { id: id!, props: { age: age! }, maxAge: Number(age), isMature: true });
       expect((await stdlib.invoke('act.farm.harvest', { target })).effectStatus).toBe('pass');
       expect(store.blocks.get(key)?.id).toBe('minecraft:air');
     }
@@ -2056,12 +2056,12 @@ describe('S15 batch4 built-in flows', () => {
 
   it('harvests only mature crops, picks up, and replants the same cell', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 4 }]);
-    store.blocks.set('0,65,0', { id: 'minecraft:wheat', props: { age: '7' } });
-    store.blocks.set('1,65,0', { id: 'minecraft:wheat', props: { age: '2' } });
+    store.blocks.set('0,65,0', { id: 'minecraft:wheat', props: { age: '7' }, maxAge: 7, isMature: true });
+    store.blocks.set('1,65,0', { id: 'minecraft:wheat', props: { age: '2' }, maxAge: 7, isMature: false });
     const calls: string[] = [];
     (store as unknown as { objectCells: () => unknown[] }).objectCells = () => [
-      { pos: [0, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '7' } } },
-      { pos: [1, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '2' } } },
+      { pos: [0, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '7' }, maxAge: 7, isMature: true } },
+      { pos: [1, 65, 0], spec: { id: 'minecraft:wheat', props: { age: '2' }, maxAge: 7, isMature: false } },
     ];
     const invoker: FlowActionInvoker = {
       names: ['act.farm.harvest', 'act.inv.collect', 'act.farm.plant'],
@@ -2355,7 +2355,7 @@ describe('S15 batch4 built-in flows', () => {
   it('locates the crop above a farmland handle cell', async () => {
     const store = new FakeStore([{ invSlot: 0, item: 'minecraft:wheat_seeds', count: 1 }]);
     store.blocks.set('0,64,0', { id: 'minecraft:farmland' });
-    store.blocks.set('0,65,0', { id: 'minecraft:wheat', props: { age: '7' } });
+    store.blocks.set('0,65,0', { id: 'minecraft:wheat', props: { age: '7' }, maxAge: 7, isMature: true });
     (store as unknown as { objectCells: () => unknown[] }).objectCells = () => [
       { pos: [0, 64, 0], spec: { id: 'minecraft:farmland' } },
     ];
@@ -2528,6 +2528,7 @@ describe('S15 batch4 strip completion boundary', () => {
   function makeStrip() {
     const store = new StripStore([{ invSlot: 0, item: 'minecraft:iron_axe', count: 1 }]);
     store.blocks.set('0,64,0', { id: 'minecraft:oak_log' });
+    store.tags.value.blocks['minecraft:logs'] = ['minecraft:oak_log', 'minecraft:stripped_oak_log'];
     store.tags.value.items['minecraft:axes'] = ['minecraft:iron_axe'];
     const kernel = new StripKernel(store);
     const signal = new AbortController();

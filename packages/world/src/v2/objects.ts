@@ -3,51 +3,32 @@
 // the dimension plus a fingerprint of the exact exposed cell set, so an old handle
 // cannot survive a dimension switch or an object change through cached memory.
 
-import type { BlockSpec, Vec3 } from '@mc-agent/schema';
-import { normalizeId } from '@mc-agent/schema';
+import type { BlockSpec, TagSelector, TagTable, Vec3 } from '@mc-agent/schema';
+import { matchBlockSelector, normalizeId } from '@mc-agent/schema';
 import type { ExposedCell, WorldObject } from './types.js';
 import { bboxOf, cardinalOf, dist, key } from './util.js';
-
-export const BACKGROUND = new Set([
-  'minecraft:stone',
-  'minecraft:dirt',
-  'minecraft:grass_block',
-  'minecraft:deepslate',
-  'minecraft:netherrack',
-  'minecraft:sand',
-  'minecraft:gravel',
-  'minecraft:andesite',
-  'minecraft:diorite',
-  'minecraft:granite',
-  'minecraft:tuff',
-  'minecraft:calcite',
-  'minecraft:snow_block',
-  'minecraft:ice',
-]);
-
-export const FUNCTIONAL = new Set([
-  'minecraft:crafting_table',
-  'minecraft:furnace',
-  'minecraft:blast_furnace',
-  'minecraft:smoker',
-  'minecraft:chest',
-  'minecraft:barrel',
-  'minecraft:hopper',
-  'minecraft:anvil',
-  'minecraft:enchanting_table',
-  'minecraft:brewing_stand',
-  'minecraft:stonecutter',
-  'minecraft:loom',
-  'minecraft:cartography_table',
-  'minecraft:smithing_table',
-  'minecraft:grindstone',
-  'minecraft:composter',
-  'minecraft:cauldron',
-]);
 
 const NEIGHBOURS: ReadonlyArray<Vec3> = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
 ];
+
+const ORE_TAG_SUFFIXES = [':ores', '_ores'] as const;
+const LOG_TAG_SUFFIXES = [':logs'] as const;
+const LEAF_TAG_SUFFIXES = [':leaves'] as const;
+const CROP_TAG_SUFFIXES = [':crops'] as const;
+const FUNCTIONAL_TAG_SUFFIXES = [':workbenches', ':chests', ':barrels', ':shulker_boxes', ':anvil', ':cauldrons'] as const;
+
+function hasMatchingTag(blockTags: Record<string, string[]> | undefined, id: string, suffixes: readonly string[]): boolean {
+  if (!blockTags) return false;
+  for (const [tag, members] of Object.entries(blockTags)) {
+    const normTag = normalizeId(tag);
+    if (!suffixes.some((s) => normTag.endsWith(s))) continue;
+    for (const m of members) {
+      if (normalizeId(m) === id) return true;
+    }
+  }
+  return false;
+}
 
 export interface ParsedObjectHandle {
   kind: string;
@@ -68,15 +49,18 @@ export interface ObjectBuildStats {
   componentVisits: number;
 }
 
-export function classifyBlock(id: string, spec: BlockSpec): string {
+/** Authoritative property- and tag-driven block classification (zero hardcoded vanilla IDs). */
+export function classifyBlock(id: string, spec: BlockSpec, tags?: TagTable): string {
+  const norm = normalizeId(id);
   if (spec.fluid) return 'fluid';
-  if (id.endsWith('_ore') || id === 'minecraft:ancient_debris') return 'ore';
-  if (id.endsWith('_log') || id.endsWith('_wood')) return 'log';
-  if (/wheat|carrots|potatoes|beetroots|_crop/.test(id)) return 'crop';
-  if (id === 'minecraft:farmland') return 'farmland';
-  if (FUNCTIONAL.has(id)) return 'functional';
-  if (id.endsWith('_leaves')) return 'foliage';
-  if (BACKGROUND.has(id)) return 'terrain';
+  if (spec.hasBlockEntity || spec.hasMenu) return 'functional';
+  if (spec.isMature !== undefined || spec.maxAge !== undefined) return 'crop';
+  const bt = tags?.blocks;
+  if (hasMatchingTag(bt, norm, ORE_TAG_SUFFIXES)) return 'ore';
+  if (hasMatchingTag(bt, norm, LOG_TAG_SUFFIXES)) return 'log';
+  if (hasMatchingTag(bt, norm, CROP_TAG_SUFFIXES)) return 'crop';
+  if (hasMatchingTag(bt, norm, FUNCTIONAL_TAG_SUFFIXES)) return 'functional';
+  if (hasMatchingTag(bt, norm, LEAF_TAG_SUFFIXES)) return 'foliage';
   return 'object';
 }
 
@@ -146,6 +130,7 @@ export function resolveObjectHandle(
   handle: string,
   dimension: string,
   cells: readonly ExposedCell[],
+  tags?: TagTable,
 ): ResolvedObject | undefined {
   const parsed = parseObjectHandle(handle);
   if (!parsed || parsed.dimensionHash !== hashText(dimension)) return undefined;
@@ -154,7 +139,7 @@ export function resolveObjectHandle(
   if (!seed) return undefined;
   const component = componentCells(cells, seed, byKey);
   if (fingerprintCells(component) !== parsed.fingerprint) return undefined;
-  if (classifyBlock(normalizeId(seed.spec.id), seed.spec) !== parsed.kind) return undefined;
+  if (classifyBlock(normalizeId(seed.spec.id), seed.spec, tags) !== parsed.kind) return undefined;
   return { kind: parsed.kind, anchor: seed.pos, cells: component };
 }
 
@@ -169,11 +154,14 @@ export function projectObjects(
   visible?: ReadonlySet<string>,
   stats?: ObjectBuildStats,
   toolCapability?: (pos: Vec3) => { requiresCorrectToolForDrops: boolean; tools: ReadonlyArray<{ invSlot: number | null; correctForDrops: boolean }> } | undefined,
+  tags?: TagTable,
+  categories?: Record<string, TagSelector>,
+  focusWeights?: Record<string, number>,
 ): WorldObject[] {
   const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
   if (stats) stats.indexBuilds += 1;
   const seen = new Set<string>();
-  const objects: WorldObject[] = [];
+  const objects: Array<{ obj: WorldObject; weight: number }> = [];
   for (const cell of cells) {
     if (seen.has(key(cell.pos))) continue;
     const component = componentCells(cells, cell, byKey, stats);
@@ -181,12 +169,12 @@ export function projectObjects(
     if (visible && !component.some((member) => visible.has(key(member.pos)))) continue;
     const anchorCell = component.reduce((best, c) => dist(c.pos, self.pos) < dist(best.pos, self.pos) ? c : best);
     const id = normalizeId(anchorCell.spec.id);
-    const kind = classifyBlock(id, anchorCell.spec);
+    const kind = classifyBlock(id, anchorCell.spec, tags);
     const [min, max] = bboxOf(component.map((c) => c.pos));
     const d = dist(anchorCell.pos, self.pos);
     const cap = toolCapability?.(anchorCell.pos);
     const danger = component.some((c) => hazards.isHazard(c.spec)) || component.some((c) => adjacentHazard(c.pos));
-    objects.push({
+    const obj: WorldObject = {
       handle: objectHandle(kind, anchorCell.pos, self.dimension, component),
       label: `${shortId(id)}×${component.length}`,
       kind,
@@ -202,12 +190,19 @@ export function projectObjects(
       ...(stateSummary(anchorCell.spec) ? { stateSummary: stateSummary(anchorCell.spec)! } : {}),
       hazardsAdjacent: danger,
       cells: component.length,
-    });
+    };
+    const customCat = categories
+      ? Object.entries(categories).find(([, sel]) => matchBlockSelector(id, sel, tags?.blocks) === true)?.[0]
+      : undefined;
+    const weight = focusWeight(obj, focus, customCat, focusWeights);
+    objects.push({ obj, weight });
   }
-  return objects.sort((a, b) => {
-    const weight = focusWeight(b, focus) - focusWeight(a, focus);
-    return weight !== 0 ? weight : a.edgeDist - b.edgeDist;
-  });
+  return objects
+    .sort((a, b) => {
+      const diff = b.weight - a.weight;
+      return diff !== 0 ? diff : a.obj.edgeDist - b.obj.edgeDist;
+    })
+    .map((e) => e.obj);
 }
 
 function round(n: number): number {
@@ -224,20 +219,29 @@ function stateSummary(spec: BlockSpec): string | undefined {
   return entries.slice(0, 4).map(([k, v]) => `${k}=${v}`).join(',');
 }
 
-function focusWeight(obj: WorldObject, focus: string): number {
+function focusWeight(
+  obj: WorldObject,
+  focus: string,
+  customCategory?: string,
+  focusWeights?: Record<string, number>,
+): number {
+  if (focusWeights) {
+    if (customCategory && typeof focusWeights[customCategory] === 'number') return focusWeights[customCategory]!;
+    if (typeof focusWeights[obj.kind] === 'number') return focusWeights[obj.kind]!;
+  }
   if (focus === 'mining') {
     if (obj.kind === 'ore') return 100;
     if (obj.kind === 'fluid' || obj.hazardsAdjacent) return 80;
     if (obj.kind === 'log') return 30;
   } else if (focus === 'farming') {
-    if (obj.kind === 'crop' || obj.kind === 'farmland') return 100;
+    if (obj.kind === 'crop') return 100;
     if (obj.kind === 'fluid') return 70;
   } else if (focus === 'building') {
     if (obj.kind === 'functional') return 90;
     if (obj.kind === 'object') return 60;
   } else if (focus === 'combat') {
     if (obj.hazardsAdjacent) return 50;
-    if (obj.kind === 'object' || obj.kind === 'terrain') return 40;
+    if (obj.kind === 'object') return 40;
   }
   return 10 - obj.edgeDist;
 }

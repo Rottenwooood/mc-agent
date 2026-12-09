@@ -68,6 +68,10 @@ export function blockSpec(s: WireBlockSpec): BlockSpec {
       source: s.fluid.source,
     };
   }
+  if (s.has_block_entity) out.hasBlockEntity = true;
+  if (s.has_menu) out.hasMenu = true;
+  if (s.is_mature !== undefined) out.isMature = s.is_mature;
+  if (s.max_age !== undefined) out.maxAge = s.max_age;
   return out;
 }
 
@@ -163,6 +167,11 @@ function windowSlot(s: WireWindowSlot): WindowSlot {
     stack: itemStack(s.stack),
   };
   if (s.inv_index !== undefined) out.invIndex = s.inv_index;
+  if (s.x !== undefined) out.x = s.x;
+  if (s.y !== undefined) out.y = s.y;
+  if (s.may_pickup !== undefined) out.mayPickup = s.may_pickup;
+  if (s.max_stack_size !== undefined) out.maxStackSize = s.max_stack_size;
+  if (s.may_place_carried !== undefined) out.mayPlaceCarried = s.may_place_carried;
   return out;
 }
 
@@ -174,6 +183,7 @@ export function windowState(w: WireWindow): WindowState {
     slots: w.slots.map(windowSlot),
   };
   if (w.title !== undefined) out.title = w.title;
+  if (w.data_slots !== undefined) out.dataSlots = [...w.data_slots];
   if (w.furnace) {
     out.furnace = {
       litTime: w.furnace.lit_time,
@@ -293,6 +303,7 @@ export function recipe(r: WireRecipe): RecipeEntry {
   const out: RecipeEntry = {
     ...(r.id !== undefined ? { id: r.id } : {}),
     kind: r.kind,
+    ...(r.recipe_type !== undefined ? { recipeType: r.recipe_type } : {}),
     result: { item: r.result.item, count: r.result.count },
     requiresTable: r.requires_table,
     ingredients: r.ingredients.map((i) => {

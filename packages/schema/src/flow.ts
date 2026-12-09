@@ -19,11 +19,12 @@ export type QuerySpec =
   | { kind: 'self'; field: SelfField }
   | { kind: 'block'; pos: Expr }
   | { kind: 'match_block'; pos: Expr; expect: Expr }
-  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' | 'is_ore' }
+  | { kind: 'block_prop'; pos: Expr; prop: 'is_solid' | 'is_fluid' | 'is_air' | 'is_hazard' | 'is_ore' | 'is_mature' | 'has_block_entity' }
   | { kind: 'crosshair'; maxDist?: Expr }
   | { kind: 'inv_count'; item: Expr }
   | { kind: 'inv_slot'; invSlot: Expr }
   | { kind: 'window_slot'; menuSlot: Expr }
+  | { kind: 'window_data'; index: Expr }
   | { kind: 'cursor' }
   | { kind: 'find_slot'; scope: 'inv' | 'window_container' | 'window_player'; item?: Expr; empty?: boolean; exclude?: Expr }
   | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }

@@ -1,6 +1,7 @@
 package com.mcagent.observer;
 
 import com.google.gson.JsonArray;
+import com.mcagent.observer.mixin.AbstractContainerMenuAccessor;
 import com.mcagent.observer.mixin.AbstractFurnaceMenuAccessor;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
@@ -41,7 +42,9 @@ import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
@@ -69,10 +72,19 @@ public final class JsonViews {
         return o;
     }
 
-    /** Wire projection including the authoritative collision presence at one cell. */
+    /** Wire projection including the authoritative collision presence and menu provider at one cell. */
     public static JsonObject spec(ServerLevel level, BlockPos pos, BlockState state, boolean includeProps) {
         JsonObject o = spec(state, includeProps);
         o.addProperty("solid", !state.getCollisionShape(level, pos).isEmpty());
+        if (!state.hasBlockEntity()) {
+            try {
+                if (state.getMenuProvider(level, pos) != null) {
+                    o.addProperty("has_menu", true);
+                }
+            } catch (Throwable ignored) {
+                // Read-only observer must never fail if a modded block assumes client/live interaction context.
+            }
+        }
         return o;
     }
 
@@ -86,6 +98,26 @@ public final class JsonViews {
             }
             if (props.size() > 0) {
                 o.add("props", props);
+            }
+        }
+        if (state.hasBlockEntity()) {
+            o.addProperty("has_block_entity", true);
+        }
+        if (state.getBlock() instanceof CropBlock crop) {
+            o.addProperty("max_age", crop.getMaxAge());
+            o.addProperty("is_mature", crop.isMaxAge(state));
+        } else {
+            for (Property<?> p : state.getProperties()) {
+                if ("age".equals(p.getName()) && p instanceof IntegerProperty ip) {
+                    int maxAge = 0;
+                    for (int v : ip.getPossibleValues()) {
+                        if (v > maxAge) maxAge = v;
+                    }
+                    int curAge = state.getValue(ip);
+                    o.addProperty("max_age", maxAge);
+                    o.addProperty("is_mature", curAge >= maxAge);
+                    break;
+                }
             }
         }
         FluidState fs = state.getFluidState();
@@ -327,7 +359,8 @@ public final class JsonViews {
         JsonObject o = new JsonObject();
         o.addProperty("window_id", menu.containerId);
         o.addProperty("type", windowType(menu));
-        o.add("carried", item(menu.getCarried()));
+        ItemStack carried = menu.getCarried();
+        o.add("carried", item(carried));
         JsonArray slots = new JsonArray();
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
@@ -338,10 +371,25 @@ public final class JsonViews {
             if (inv != null) {
                 s.addProperty("inv_index", inv);
             }
+            s.addProperty("x", slot.x);
+            s.addProperty("y", slot.y);
+            s.addProperty("may_pickup", slot.mayPickup(p));
+            s.addProperty("max_stack_size", slot.getMaxStackSize());
+            if (!carried.isEmpty()) {
+                s.addProperty("may_place_carried", slot.mayPlace(carried));
+            }
             s.add("stack", item(slot.getItem()));
             slots.add(s);
         }
         o.add("slots", slots);
+        var dataSlots = ((AbstractContainerMenuAccessor) menu).mcagent$dataSlots();
+        if (dataSlots != null && !dataSlots.isEmpty()) {
+            JsonArray ds = new JsonArray();
+            for (var d : dataSlots) {
+                ds.add(d.get());
+            }
+            o.add("data_slots", ds);
+        }
         if (menu instanceof AbstractFurnaceMenu furnace) {
             ContainerData data = ((AbstractFurnaceMenuAccessor) furnace).mcagent$data();
             JsonObject f = new JsonObject();

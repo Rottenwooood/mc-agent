@@ -909,7 +909,7 @@ export class WorldStore implements ShellSource {
     if (!self) return undefined;
     const shell = this.shells.get(self.dimension);
     if (!shell?.ready) return undefined;
-    return resolveObjectHandle(handle, self.dimension, shell.all());
+    return resolveObjectHandle(handle, self.dimension, shell.all(), this.tags?.value);
   }
 
   /** Object cells in the same order and membership as a successful handle resolution. */

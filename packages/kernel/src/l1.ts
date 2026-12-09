@@ -1003,9 +1003,11 @@ export class L1Kernel {
           detachUntil?.();
         }
       });
+      const fastEvent = tool.startsWith('body.window.') ? 'window_changed' as const : undefined;
       await this.settle(
         tool === 'body.hand.use_block' || tool === 'body.hand.use_entity' ? 2 : 1,
         TERRAIN_OR_MOTION_TOOLS.has(tool),
+        fastEvent,
       );
       const delta = this.deps.diff.diff(cp);
       const effect = this.effect(tool, receipt, delta, controlOnly, cp, effectMode, target, abortReason, untilHit);
@@ -1249,20 +1251,24 @@ export class L1Kernel {
       }
     });
   }
-  private async settle(ticks: number, waitShell: boolean): Promise<void> {
+  private async settle(ticks: number, waitShell: boolean, fastEvent?: 'window_changed' | 'inventory_changed'): Promise<void> {
     await new Promise<void>((resolve) => {
       let done = false;
+      const unsubs: Array<() => void> = [];
       const finish = (): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        unsub();
+        for (const u of unsubs) u();
         resolve();
       };
       const timer = setTimeout(finish, this.cfg.settleMs + (ticks - 1) * 50);
-      const unsub = this.deps.store.eventBus.on('self_tick', () => {
+      unsubs.push(this.deps.store.eventBus.on('self_tick', () => {
         if (--ticks === 0) finish();
-      });
+      }));
+      if (fastEvent) {
+        unsubs.push(this.deps.store.eventBus.on(fastEvent, () => finish()));
+      }
     });
     if (waitShell) {
       await this.deps.store.activeShell?.whenIdle?.();

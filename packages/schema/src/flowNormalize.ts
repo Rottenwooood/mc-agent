@@ -387,6 +387,9 @@ function normalizeQuery(value: unknown, path: string): QuerySpec {
     case 'window_slot':
       onlyKeys(value, Object.keys(value), ['kind', 'menuSlot'], path);
       return { kind: 'window_slot', menuSlot: normalizeExpr(value.menuSlot, `${path}.menuSlot`) };
+    case 'window_data':
+      onlyKeys(value, Object.keys(value), ['kind', 'index'], path);
+      return { kind: 'window_data', index: normalizeExpr(value.index, `${path}.index`) };
     case 'find_slot':
       onlyKeys(value, Object.keys(value), ['kind', 'scope', 'item', 'empty', 'exclude'], path);
       return {

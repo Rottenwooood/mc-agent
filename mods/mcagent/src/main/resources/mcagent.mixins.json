@@ -8,6 +8,7 @@
     "PlacementLevelReadMixin",
     "LevelChunkSetBlockMixin",
     "AbstractFurnaceMenuAccessor",
+    "AbstractContainerMenuAccessor",
     "ServerPlayerGameModeUseMixin",
     "ServerPacketObservationMixin"
   ],

@@ -27,10 +27,13 @@ import type {
   WorldObject,
 } from './types.js';
 import { clampText, directionOf, dist, heldLabel, key, timeOfDay } from './util.js';
-import { BACKGROUND, FUNCTIONAL, projectObjects } from './objects.js';
+import { classifyBlock, projectObjects } from './objects.js';
 
 export class ObservationProjector {
   private readonly config: {
+    background?: TagSelector;
+    categories?: Record<string, TagSelector>;
+    focusWeights?: Record<string, number>;
     hudRadius: number;
     hudDropRadius: number;
     hudMaxChars: number;
@@ -39,6 +42,9 @@ export class ObservationProjector {
 
   constructor(private readonly store: WorldStore, config: Partial<ProjectionConfig> = {}) {
     this.config = {
+      ...(config.background ? { background: config.background } : {}),
+      ...(config.categories ? { categories: config.categories } : {}),
+      ...(config.focusWeights ? { focusWeights: config.focusWeights } : {}),
       hudRadius: config.hudRadius ?? 12,
       hudDropRadius: config.hudDropRadius ?? 8,
       hudMaxChars: config.hudMaxChars ?? 600,
@@ -54,7 +60,7 @@ export class ObservationProjector {
     const dropsNear = this._drops(self).slice(0, 12);
     const inventory = this.store.inventory?.value;
     const sounds = this.store.recentSounds()
-      .filter((sound) => ALERT_SOUNDS.has(sound.soundId))
+      .filter((sound) => sound.category === 'hostile' || sound.category === 'weather' || (sound.category === 'ambient' && sound.dist <= 16))
       .slice(-3)
       .map(({ soundId, dist, relDir }) => ({ soundId, dist: round(dist), ...(relDir ? { relDir } : {}) }));
     const hud: AmbientHud = {
@@ -132,7 +138,7 @@ export class ObservationProjector {
     if (detail === 'slots') {
       return { value: { detail: 'slots', slots, text: slotsText(slots) }, source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
     }
-    const summary = summarizeInventory(slots);
+    const summary = summarizeInventory(slots, this.store.tags?.value.items);
     return { value: { detail: 'summary', summary }, source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
   }
 
@@ -221,15 +227,17 @@ export class ObservationProjector {
     let logs = 0;
     let fluids = 0;
     let functional = 0;
+    const tags = this.store.tags?.value;
     for (const cell of cells) {
       const dy = cell.pos[1] - self.feetCell[1];
       if (dy > 2) up.n += 1;
       if (dy < -2) down.n += 1;
       const id = normalizeId(cell.spec.id);
-      if (id.endsWith('_ore') || id === 'minecraft:ancient_debris') ores += 1;
-      if (id.endsWith('_log') || id.endsWith('_wood')) logs += 1;
+      const kind = classifyBlock(id, cell.spec, tags);
+      if (kind === 'ore') ores += 1;
+      if (kind === 'log') logs += 1;
       if (cell.spec.fluid) fluids += 1;
-      if (FUNCTIONAL.has(id)) functional += 1;
+      if (kind === 'functional') functional += 1;
       const sector = sectorOf(cell.pos[0] - self.feetCell[0], cell.pos[2] - self.feetCell[2]);
       let agg = sectors.get(sector);
       if (!agg) {
@@ -259,11 +267,24 @@ export class ObservationProjector {
   // ---- standard ----
 
   private _standard(self: SelfState, cells: ExposedCell[], identityCells: ExposedCell[], params: LookParams, base: Omit<LookResult, 'text'>): LookResult {
+    const tags = this.store.tags?.value;
     const counts = new Map<string, number>();
-    for (const cell of cells) counts.set(normalizeId(cell.spec.id), (counts.get(normalizeId(cell.spec.id)) ?? 0) + 1);
+    const sampleSpec = new Map<string, BlockSpec>();
+    for (const cell of cells) {
+      const id = normalizeId(cell.spec.id);
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      if (!sampleSpec.has(id)) sampleSpec.set(id, cell.spec);
+    }
     const folded = new Set<string>();
+    const threshold = Math.max(8, cells.length * 0.1);
     for (const [id, n] of counts) {
-      if (BACKGROUND.has(id) && n >= Math.max(8, cells.length * 0.1)) folded.add(id);
+      const spec = sampleSpec.get(id)!;
+      const kind = classifyBlock(id, spec, tags);
+      const explicitBg = this.config.background
+        ? matchBlockSelector(id, this.config.background, tags?.blocks) === true
+        : false;
+      const autoFoldable = kind === 'object' || kind === 'foliage';
+      if ((explicitBg && n >= 4) || (autoFoldable && n >= threshold)) folded.add(id);
     }
     const remaining = cells.filter((c) => !folded.has(normalizeId(c.spec.id)));
     const backgroundSummary = folded.size
@@ -306,6 +327,9 @@ export class ObservationProjector {
       visible,
       undefined,
       (pos) => this.store.peekToolCapability(pos),
+      this.store.tags?.value,
+      this.config.categories,
+      this.config.focusWeights,
     );
   }
 
@@ -399,12 +423,6 @@ export class ObservationProjector {
   }
 }
 
-const ALERT_SOUNDS = new Set([
-  'minecraft:entity.creeper.primed', 'minecraft:block.lava.pop', 'minecraft:block.lava.ambient',
-  'minecraft:entity.ghast.warn', 'minecraft:entity.ghast.shoot', 'minecraft:entity.skeleton.shoot',
-  'minecraft:entity.item.break',
-]);
-
 function emptyHud(tick: number, alerts: WatchAlert[], observationVersion: AmbientHud['observationVersion']): AmbientHud {
   return {
     tick,
@@ -460,7 +478,7 @@ function objectLine(obj: WorldObject): string {
     .join(' ');
 }
 
-function summarizeInventory(slots: readonly InvItemStack[]): InventorySummary {
+function summarizeInventory(slots: readonly InvItemStack[], itemTags?: Record<string, string[]>): InventorySummary {
   const counts: Record<string, number> = {};
   let totalItems = 0;
   for (const s of slots) {
@@ -470,7 +488,7 @@ function summarizeInventory(slots: readonly InvItemStack[]): InventorySummary {
   const hotbar = slots.filter((s) => s.invSlot >= 0 && s.invSlot <= 8).map((s) => ({ invSlot: s.invSlot, item: s.item, count: s.count }));
   const equipment = slots.filter((s) => s.invSlot >= 36 && s.invSlot <= 39).map((s) => ({ invSlot: s.invSlot, item: s.item, count: s.count }));
   const tools = slots
-    .filter((s) => toolLike(s.item) || s.meta?.maxDamage !== undefined)
+    .filter((s) => (s.meta?.maxDamage !== undefined && s.meta.maxDamage > 0) || hasToolTag(s.item, itemTags))
     .map((s) => ({
       item: s.item,
       count: s.count,
@@ -498,8 +516,19 @@ function slotsText(slots: readonly InvItemStack[]): string {
   ].join('\n');
 }
 
-function toolLike(id: string): boolean {
-  return /pickaxe|axe|shovel|sword|hoe|shears|bow|crossbow|trident|fishing_rod|flint_and_steel/.test(id);
+const TOOL_TAG_SUFFIXES = [':tools', ':pickaxes', ':axes', ':shovels', ':hoes', ':swords'] as const;
+
+function hasToolTag(id: string, itemTags?: Record<string, string[]>): boolean {
+  if (!itemTags) return false;
+  const norm = normalizeId(id);
+  for (const [tag, members] of Object.entries(itemTags)) {
+    const normTag = normalizeId(tag);
+    if (!TOOL_TAG_SUFFIXES.some((s) => normTag.endsWith(s))) continue;
+    for (const m of members) {
+      if (normalizeId(m) === norm) return true;
+    }
+  }
+  return false;
 }
 
 function shortId(id: string): string {

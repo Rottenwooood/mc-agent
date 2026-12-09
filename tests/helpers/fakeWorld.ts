@@ -8,7 +8,16 @@ export function kernelWorld(opts: { freshnessMs?: number } = {}) {
   const port = new FakeWorldPort();
   const cells = floorCells(-40, 40, 64, -40, 40);
   port.tagResult = {
-    value: { blocks: {}, entities: {}, items: {} },
+    value: {
+      blocks: {
+        'minecraft:logs': ['minecraft:oak_log', 'minecraft:birch_log', 'minecraft:spruce_log', 'minecraft:stripped_oak_log'],
+        'minecraft:coal_ores': ['minecraft:coal_ore', 'minecraft:deepslate_coal_ore'],
+        'minecraft:iron_ores': ['minecraft:iron_ore', 'minecraft:deepslate_iron_ore'],
+        'minecraft:diamond_ores': ['minecraft:diamond_ore', 'minecraft:deepslate_diamond_ore'],
+      },
+      entities: {},
+      items: {},
+    },
     source: 'authoritative',
     observedTick: 0,
     coverage: { loaded: true, truncated: false },

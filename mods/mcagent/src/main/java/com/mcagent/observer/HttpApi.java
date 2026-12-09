@@ -664,10 +664,20 @@ public final class HttpApi {
             ItemStack result = recipe.getResultItem(s.registryAccess());
             String recipeId = recipe.getId().toString();
             if (byIngredient) {
-                if (!includeSmelting || probe == null || !(recipe instanceof AbstractCookingRecipe cooking)) continue;
-                if (!ingredientMatches(cooking, probe)) continue;
-                JsonObject cooked = cookingJson(recipeId, cooking, result);
-                if (cooked != null) recipeList.add(cooked);
+                if (probe == null) continue;
+                if (recipe instanceof AbstractCookingRecipe cooking) {
+                    if (!includeSmelting || !ingredientMatches(cooking, probe)) continue;
+                    JsonObject cooked = cookingJson(recipeId, cooking, result);
+                    if (cooked != null) recipeList.add(cooked);
+                } else if (includeSmelting && ingredientMatchesAny(recipe, probe)) {
+                    if (recipe instanceof ShapedRecipe shaped) {
+                        recipeList.add(shapedJson(recipeId, shaped, result));
+                    } else if (recipe instanceof ShapelessRecipe shapeless) {
+                        recipeList.add(shapelessJson(recipeId, shapeless, result));
+                    } else if (!result.isEmpty()) {
+                        recipeList.add(genericRecipeJson(recipeId, recipe, result));
+                    }
+                }
                 continue;
             }
             if (result.isEmpty() || !normalize(itemId(result)).equals(wanted)) continue;
@@ -675,9 +685,13 @@ public final class HttpApi {
                 recipeList.add(shapedJson(recipeId, shaped, result));
             } else if (recipe instanceof ShapelessRecipe shapeless) {
                 recipeList.add(shapelessJson(recipeId, shapeless, result));
-            } else if (includeSmelting && recipe instanceof AbstractCookingRecipe cooking) {
-                JsonObject cooked = cookingJson(recipeId, cooking, result);
-                if (cooked != null) recipeList.add(cooked);
+            } else if (recipe instanceof AbstractCookingRecipe cooking) {
+                if (includeSmelting) {
+                    JsonObject cooked = cookingJson(recipeId, cooking, result);
+                    if (cooked != null) recipeList.add(cooked);
+                }
+            } else {
+                recipeList.add(genericRecipeJson(recipeId, recipe, result));
             }
         }
         recipeList.sort(java.util.Comparator.comparing(o -> o.get("id").getAsString()));
@@ -935,10 +949,34 @@ public final class HttpApi {
     }
 
     private static boolean ingredientMatches(AbstractCookingRecipe recipe, ItemStack probe) {
+        return ingredientMatchesAny(recipe, probe);
+    }
+
+    private static boolean ingredientMatchesAny(Recipe<?> recipe, ItemStack probe) {
         for (Ingredient ing : recipe.getIngredients()) {
             if (!ing.isEmpty() && ing.test(probe)) return true;
         }
         return false;
+    }
+
+    private static String recipeTypeId(Recipe<?> recipe) {
+        ResourceLocation key = BuiltInRegistries.RECIPE_TYPE.getKey(recipe.getType());
+        return key == null ? "unknown" : key.toString();
+    }
+
+    private static JsonObject genericRecipeJson(String id, Recipe<?> recipe, ItemStack result) {
+        JsonArray ingredients = new JsonArray();
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (ing.isEmpty()) continue;
+            JsonObject e = new JsonObject();
+            e.add("items", itemsOf(ing));
+            e.addProperty("count", 1);
+            ingredients.add(e);
+        }
+        String rType = recipeTypeId(recipe);
+        JsonObject o = recipeJson(id, rType, result, false, ingredients, null, null, null);
+        o.addProperty("recipe_type", rType);
+        return o;
     }
 
     private static JsonObject cookingJson(String id, AbstractCookingRecipe recipe, ItemStack result) {
@@ -950,11 +988,13 @@ public final class HttpApi {
             e.addProperty("count", 1);
             ingredients.add(e);
         }
+        String rType = recipeTypeId(recipe);
         String kind = recipe.getType() == RecipeType.SMELTING ? "smelting"
                 : recipe.getType() == RecipeType.BLASTING ? "blasting"
-                : recipe.getType() == RecipeType.SMOKING ? "smoking" : null;
-        if (kind == null) return null;
-        return recipeJson(id, kind, result, false, ingredients, null, null, recipe.getCookingTime());
+                : recipe.getType() == RecipeType.SMOKING ? "smoking" : rType;
+        JsonObject o = recipeJson(id, kind, result, false, ingredients, null, null, recipe.getCookingTime());
+        o.addProperty("recipe_type", rType);
+        return o;
     }
 
     private static JsonObject recipeJson(String id, String kind, ItemStack result, boolean requiresTable,

@@ -21,6 +21,10 @@ export interface WireBlockSpec {
   fluid?: WireFluid;
   /** Authoritative collision presence sampled by the server observer. */
   solid?: boolean;
+  has_block_entity?: boolean;
+  has_menu?: boolean;
+  is_mature?: boolean;
+  max_age?: number;
 }
 
 export interface WireItem {
@@ -97,6 +101,11 @@ export interface WireWindowSlot {
   menu_slot: number;
   section: string;
   inv_index?: number;
+  x?: number;
+  y?: number;
+  may_pickup?: boolean;
+  max_stack_size?: number;
+  may_place_carried?: boolean;
   stack: WireItem | null;
 }
 
@@ -106,6 +115,7 @@ export interface WireWindow {
   title?: string;
   carried: WireItem | null;
   slots: WireWindowSlot[];
+  data_slots?: number[];
   furnace?: {
     lit_time: number;
     lit_duration: number;
@@ -179,7 +189,8 @@ export interface WireRaycast {
 
 export interface WireRecipe {
   id?: string;
-  kind: 'crafting_shaped' | 'crafting_shapeless' | 'smelting' | 'blasting' | 'smoking';
+  kind: string;
+  recipe_type?: string;
   result: { item: string; count: number };
   requires_table: boolean;
   width?: number;

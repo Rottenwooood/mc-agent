@@ -290,7 +290,9 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       if (q.prop === 'is_air') return isAirSpec(spec);
       if (q.prop === 'is_fluid') return spec.fluid !== undefined;
       if (q.prop === 'is_hazard') return store.hazards.isHazardTri(spec);
-      if (q.prop === 'is_ore') return classifyBlock(normalizeId(spec.id), spec) === 'ore';
+      if (q.prop === 'is_ore') return store.tags ? classifyBlock(normalizeId(spec.id), spec, store.tags.value) === 'ore' : undefined;
+      if (q.prop === 'is_mature') return spec.isMature;
+      if (q.prop === 'has_block_entity') return Boolean(spec.hasBlockEntity || spec.hasMenu);
       return store.solidAt?.(pos);
     }
     case 'crosshair': {
@@ -325,6 +327,13 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
       if (!store.isFresh() || !store.window) return undefined;
       const slot = num(evalExpr(q.menuSlot, ctx));
       return slot === undefined ? undefined : store.window.value.slots.find((s) => s.menuSlot === slot)?.stack ?? null;
+    }
+    case 'window_data': {
+      if (!store.isFresh() || !store.window) return undefined;
+      const idx = num(evalExpr(q.index, ctx));
+      if (idx === undefined || !Number.isInteger(idx) || idx < 0) return undefined;
+      const slots = store.window.value.dataSlots;
+      return slots && idx < slots.length ? slots[idx] : undefined;
     }
     case 'cursor':
       return store.isFresh() && store.window ? store.window.value.carried : undefined;

@@ -101,16 +101,65 @@ const FACE_DELTA: Record<Face, Vec3> = {
   west: [-1, 0, 0],
 };
 
-const FURNACE_RECIPE_KIND: Record<string, 'smelting' | 'blasting' | 'smoking'> = {
-  'minecraft:furnace': 'smelting',
-  'minecraft:blast_furnace': 'blasting',
-  'minecraft:smoker': 'smoking',
-};
+function furnaceRecipeKindFromWindow(windowType: string, blockId: string): string {
+  const normWin = normalizeId(windowType);
+  const normBlock = normalizeId(blockId);
+  if (normWin.includes('blast') || normBlock.includes('blast')) return 'blasting';
+  if (normWin.includes('smoker') || normBlock.includes('smoker')) return 'smoking';
+  if (normWin === 'minecraft:furnace' || normBlock === 'minecraft:furnace') return 'smelting';
+  return normWin;
+}
 
-function furnaceKind(id: string): { id: string; recipeKind: 'smelting' | 'blasting' | 'smoking' } | undefined {
-  const normalized = normalizeId(id);
-  const recipeKind = FURNACE_RECIPE_KIND[normalized];
-  return recipeKind ? { id: normalized, recipeKind } : undefined;
+function isLogBlock(ctx: L2Context, id: string): boolean {
+  const norm = normalizeId(id);
+  const blockTags = ctx.store.tags?.value.blocks ?? {};
+  for (const [tag, members] of Object.entries(blockTags)) {
+    if (!normalizeId(tag).endsWith(':logs')) continue;
+    if (members.some((m) => normalizeId(m) === norm)) return true;
+  }
+  return false;
+}
+
+/**
+ * Event-driven wait on WorldStore's EventBus (wakes immediately on matching SSE frame)
+ * with a lightweight fallback check for synthetic test stores that mutate state directly.
+ */
+async function waitForEvent(
+  ctx: L2Context,
+  events: ReadonlyArray<'self_tick' | 'block_changed' | 'inventory_changed' | 'window_changed' | 'entity_delta'>,
+  check: () => boolean,
+  ms: number,
+  respectAbort = true,
+): Promise<boolean> {
+  if (respectAbort && ctx.signal.aborted) return false;
+  if (check()) return true;
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const unsubs: Array<() => void> = [];
+    const finish = (value: boolean): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(fallback);
+      for (const u of unsubs) u();
+      if (respectAbort) ctx.signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = (): void => finish(false);
+    const evaluate = (): void => {
+      if (respectAbort && ctx.signal.aborted) { finish(false); return; }
+      if (check()) finish(true);
+    };
+    const bus = ctx.store.eventBus;
+    if (bus && typeof bus.on === 'function') {
+      for (const ev of events) {
+        unsubs.push(bus.on(ev, evaluate));
+      }
+    }
+    const fallback = setInterval(evaluate, 50);
+    const timer = setTimeout(() => finish(!respectAbort || !ctx.signal.aborted ? check() : false), ms);
+    if (respectAbort) ctx.signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function itemTagEntries(ctx: L2Context, tag: string): string[] {
@@ -215,16 +264,16 @@ async function clickMenu(
 }
 
 async function waitCursorEmpty(ctx: L2Context, windowId: number, ms: number): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const win = windowState(ctx);
-    if (!win) return false;
-    if (win.windowId !== windowId) return false;
-    if (win.carried === null) return true;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  const win = windowState(ctx);
-  return !!win && win.windowId === windowId && win.carried === null;
+  return waitForEvent(
+    ctx,
+    ['window_changed', 'self_tick'],
+    () => {
+      const win = windowState(ctx);
+      return !!win && win.windowId === windowId && win.carried === null;
+    },
+    ms,
+    false,
+  );
 }
 
 /**
@@ -416,16 +465,18 @@ export async function distribute(
   }
 
   // The last click's authoritative window/inventory update may trail the receipt by a tick.
-  const deadline = Date.now() + 1500;
-  while (Date.now() < deadline) {
-    checkActive(ctx);
-    const win = windowState(ctx);
-    const inv2 = inventory(ctx);
-    const ready = win !== undefined && win.carried === null
-      && args.layout.every((l) => (inv2.find((s) => s.invSlot === l.slot)?.count ?? 0) === l.count);
-    if (ready) break;
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  await waitForEvent(
+    ctx,
+    ['window_changed', 'inventory_changed', 'self_tick'],
+    () => {
+      const win = windowState(ctx);
+      const inv2 = inventory(ctx);
+      return win !== undefined && win.carried === null
+        && args.layout.every((l) => (inv2.find((s) => s.invSlot === l.slot)?.count ?? 0) === l.count);
+    },
+    1500,
+  );
+  checkActive(ctx);
   const win = windowState(ctx);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'window not observed after distribute');
   if (win.carried !== null) {
@@ -1054,6 +1105,9 @@ export async function placeBlock(
   const item = normalizeId(evaluated.value.item);
   const stack = inventory(ctx).find((s) => sameItem(s, item) && s.count > 0);
   if (!stack) return fail(tool, hud, 'precondition_failed', `no ${item} in inventory`);
+  const evalPos = [...self.pos] as Vec3;
+  let moved = false;
+  let cleared = false;
   let plan = evaluated.value.plans.find((p) => !p.standAt);
   if (!plan) {
     for (const candidate of evaluated.value.plans) {
@@ -1061,6 +1115,7 @@ export async function placeBlock(
       const walked = await ctx.kernel.walk({ kind: 'cell', pos: candidate.standAt }, 0.2);
       if (ctx.signal.aborted || walked.controlStatus === 'interrupted' || walked.controlStatus === 'cancelled') return { ...walked, tool };
       if (!succeeded(walked)) continue;
+      moved = true;
       const atStance = await evaluate(false, clearTarget);
       if (isUnknown(atStance)) continue;
       plan = atStance.value.plans.find((p) => !p.standAt);
@@ -1081,17 +1136,25 @@ export async function placeBlock(
     if (!await waitBlock(ctx, pos, (spec) => AIR.has(normalizeId(spec.id)), 1500)) {
       return fail(tool, hud, 'effect_not_observed', 'target did not clear before placement');
     }
+    cleared = true;
   }
+  let swapped = false;
   if (stack.invSlot >= 9) {
     await bringInvSlotToHotbar0(ctx, stack.invSlot);
+    swapped = true;
   }
   const selected = await ctx.kernel.select(stack.invSlot < 9 ? stack.invSlot : 0);
   if (!succeeded(selected)) return fail(tool, hud, 'precondition_failed', selected.reasonDetail ?? 'select block failed');
 
-  const ready = await evaluate(false, false);
-  if (isUnknown(ready)) return fail(tool, hud, 'insufficient_evidence', ready.reason);
-  plan = ready.value.plans.find((p) => !p.standAt);
-  if (!plan) return fail(tool, hud, 'precondition_failed', 'placement stance or reference changed before use');
+  const selfAfter = ctx.store.self?.value;
+  const drifted = !selfAfter
+    || Math.hypot(selfAfter.pos[0] - evalPos[0], selfAfter.pos[1] - evalPos[1], selfAfter.pos[2] - evalPos[2]) > 0.05;
+  if (moved || cleared || swapped || drifted) {
+    const ready = await evaluate(false, false);
+    if (isUnknown(ready)) return fail(tool, hud, 'insufficient_evidence', ready.reason);
+    plan = ready.value.plans.find((p) => !p.standAt);
+    if (!plan) return fail(tool, hud, 'precondition_failed', 'placement stance or reference changed before use');
+  }
   const placed = await ctx.kernel.useBlock(plan.refPos, plan.face, { hitUv: plan.hitUv, sneak: plan.sneak });
   if (!succeeded(placed)) return fail(tool, placed.hud, placed.reason ?? 'effect_not_observed', placed.reasonDetail ?? 'place rejected');
   const after = await waitBlock(ctx, pos, (spec) => matchBlockSpec(spec, blockSpec), 1500);
@@ -1571,10 +1634,7 @@ export async function craft(
     openedWindowId = windowState(ctx)?.windowId;
     // Opening a menu can deliver window_id before the player inventory snapshot; wait for
     // the authoritative player-side stacks before planning clicks.
-    const invDeadline = Date.now() + 1000;
-    while (Date.now() < invDeadline && inventory(ctx).length === 0) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await waitForEvent(ctx, ['inventory_changed', 'window_changed', 'self_tick'], () => inventory(ctx).length > 0, 1000);
   } else if (windowState(ctx)?.windowId !== 0) {
     const currentId = windowState(ctx)?.windowId;
     const closed = await closeWindowCleanup(ctx, currentId);
@@ -1589,9 +1649,15 @@ export async function craft(
     // Place each recipe position once; a position may require several items and those
     // items may arrive as several inventory stacks. Keep the cursor return in a finally
     // so a rejected grid click cannot leave items held.
+    const activeWin = windowState(ctx);
+    const craftInSlots = activeWin?.slots
+      .filter((s) => s.section === 'craft_in')
+      .map((s) => s.menuSlot)
+      .sort((a, b) => a - b) ?? [];
+    const craftOutSlot = activeWin?.slots.find((s) => s.section === 'craft_out')?.menuSlot ?? 0;
     for (const [index, ing] of plan.ingredients.entries()) {
       checkActive(ctx);
-      const targetSlot = craftSlot(plan, ing.slot, index);
+      const targetSlot = craftSlot(plan, ing.slot, index, craftInSlots);
       // Reuse the same window-slot confirmation as furnace loading: each source stack
       // must leave the cursor and land in the grid slot before the next stack is chosen.
       await loadSlot(ctx, targetSlot, ing.item, ing.count, openedWindowId);
@@ -1599,7 +1665,7 @@ export async function craft(
     // shift-click the output once; vanilla expands that one receipt into as many
     // crafts as the grouped grid ingredients allow. Clicking once per craft would
     // return a partial product for a batched request and inflate the click budget.
-    await clickMenu(ctx, 0, 'shift_left', undefined, openedWindowId);
+    await clickMenu(ctx, craftOutSlot, 'shift_left', undefined, openedWindowId);
     await waitInventory(ctx, (inv) => itemCount(inv, args.item) >= beforeCount + count, 2000);
     const after = inventory(ctx);
     const gained = itemCount(after, args.item) - beforeCount;
@@ -1659,13 +1725,17 @@ export async function craft(
   }
 }
 
-function craftSlot(plan: { recipe: { width?: number }; requiresTable?: boolean }, slot: number | undefined, fallback: number): number {
+function craftSlot(
+  plan: { recipe: { width?: number }; requiresTable?: boolean },
+  slot: number | undefined,
+  fallback: number,
+  craftInSlots: readonly number[] = [],
+): number {
   const grid = plan.requiresTable ? 3 : 2;
-  if (slot !== undefined) {
-    const width = plan.recipe.width ?? grid;
-    return 1 + Math.floor(slot / width) * grid + (slot % width);
-  }
-  return 1 + fallback;
+  const gridIdx = slot !== undefined
+    ? Math.floor(slot / (plan.recipe.width ?? grid)) * grid + (slot % (plan.recipe.width ?? grid))
+    : fallback;
+  return craftInSlots[gridIdx] ?? (1 + gridIdx);
 }
 
 export async function smeltLoad(
@@ -1684,8 +1754,7 @@ export async function smeltLoad(
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
   const target = ctx.store.blockAt(pos);
   if (isUnknown(target)) return fail(tool, hud, 'insufficient_evidence', target.reason);
-  const furnace = furnaceKind(target.value.id);
-  if (!furnace) return fail(tool, hud, 'precondition_failed', `target is not a furnace: ${normalizeId(target.value.id)}`);
+  const blockId = normalizeId(target.value.id);
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
@@ -1693,8 +1762,11 @@ export async function smeltLoad(
   const win = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
     && w.slots.some((s) => s.section === 'input') && w.slots.some((s) => s.section === 'fuel'), 1500);
   if (!win) return fail(tool, hud, 'insufficient_evidence', 'furnace window did not open');
-  const openedWindowId = windowState(ctx)?.windowId;
+  const openedWindow = windowState(ctx);
+  const openedWindowId = openedWindow?.windowId;
   if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'furnace window id missing');
+  const recipeKind = furnaceRecipeKindFromWindow(openedWindow!.type, blockId);
+  const furnace = { id: blockId, recipeKind };
   let loadedInput = args.input?.count ?? 0;
   let observedInput: { item: string; count: number } | undefined;
   let observedFuel: { item: string; count: number } | undefined;
@@ -1767,8 +1839,9 @@ export async function smeltLoad(
   if (recipeItem) {
     const rec = await ctx.kernel.recipes(recipeItem, { includeSmelting: true, byIngredient: true });
     if (succeeded(rec)) {
-      const recipes = (rec.data as { recipes?: Array<{ kind: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
-      const found = recipes.find((r) => r.kind === furnace.recipeKind)?.cookingTicks;
+      const recipes = (rec.data as { recipes?: Array<{ kind: string; recipeType?: string; cookingTicks?: number }> } | undefined)?.recipes ?? [];
+      const exact = recipes.find((r) => r.kind === furnace.recipeKind || r.recipeType === furnace.recipeKind);
+      const found = exact?.cookingTicks ?? recipes.find((r) => typeof r.cookingTicks === 'number' && r.cookingTicks > 0)?.cookingTicks;
       if (typeof found === 'number' && Number.isFinite(found) && found > 0) {
         cookingTicks = found;
       }
@@ -1817,8 +1890,6 @@ export async function smeltTake(
   if (!pos) return fail(tool, hud, 'precondition_failed', 'furnace target did not resolve');
   const target = ctx.store.blockAt(pos);
   if (isUnknown(target)) return fail(tool, hud, 'insufficient_evidence', target.reason);
-  const furnace = furnaceKind(target.value.id);
-  if (!furnace) return fail(tool, hud, 'precondition_failed', `target is not a furnace: ${normalizeId(target.value.id)}`);
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
   const opened = await ctx.kernel.useBlock(pos, 'up');
@@ -1940,23 +2011,11 @@ async function loadSlot(
 }
 
 async function waitInventory(ctx: L2Context, pred: (inv: InvItemStack[]) => boolean, ms: number): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (ctx.signal.aborted) return false;
-    if (pred(inventory(ctx))) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return pred(inventory(ctx));
+  return waitForEvent(ctx, ['inventory_changed', 'self_tick'], () => pred(inventory(ctx)), ms);
 }
 
 async function waitWindow(ctx: L2Context, pred: (w: WindowState | undefined) => boolean, ms: number): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (ctx.signal.aborted) return false;
-    if (pred(windowState(ctx))) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return pred(windowState(ctx));
+  return waitForEvent(ctx, ['window_changed', 'self_tick'], () => pred(windowState(ctx)), ms);
 }
 
 function findNearby(store: WorldStore, id: string, radius: number): Vec3 | undefined {
@@ -1975,19 +2034,20 @@ function findNearby(store: WorldStore, id: string, radius: number): Vec3 | undef
 }
 
 async function waitBlock(ctx: L2Context, pos: Vec3, pred: (spec: BlockSpec) => boolean, ms: number): Promise<BlockSpec | undefined> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const f = ctx.store.blockAt(pos);
-    if (!isUnknown(f) && pred(f.value)) {
-      // Wait for any 3x3x3 SurfaceShell patch triggered by this block_changed so subsequent
-      // staircase/vein steps immediately observe newly exposed adjacent/underlying blocks.
-      await ctx.store.activeShell?.whenIdle?.();
-      return f.value;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  const matched = await waitForEvent(
+    ctx,
+    ['block_changed', 'self_tick'],
+    () => {
+      const f = ctx.store.blockAt(pos);
+      return !isUnknown(f) && pred(f.value);
+    },
+    ms,
+  );
+  if (!matched) return undefined;
   const f = ctx.store.blockAt(pos);
   if (!isUnknown(f) && pred(f.value)) {
+    // Wait for any 3x3x3 SurfaceShell patch triggered by this block_changed so subsequent
+    // staircase/vein steps immediately observe newly exposed adjacent/underlying blocks.
     await ctx.store.activeShell?.whenIdle?.();
     return f.value;
   }
@@ -2010,13 +2070,9 @@ export async function stripLog(
   const before = ctx.store.blockAt(pos);
   if (isUnknown(before)) return fail(tool, hud, 'insufficient_evidence', before.reason);
   const beforeId = normalizeId(before.value.id);
-  if (beforeId.includes('stripped_')) return noOp(tool, hud, { resolvedPos: pos, block: before.value });
-  if (!/(_log|_wood)$/.test(beforeId)) {
-    return fail(tool, hud, 'precondition_failed', `target is not a log: ${beforeId}`);
+  if (!isLogBlock(ctx, beforeId)) {
+    return fail(tool, hud, 'precondition_failed', `target is not in *:logs tag: ${beforeId}`);
   }
-  const expectedId = beforeId.includes(':')
-    ? `${beforeId.slice(0, beforeId.indexOf(':') + 1)}stripped_${beforeId.slice(beforeId.indexOf(':') + 1)}`
-    : `minecraft:stripped_${beforeId}`;
   if (args.autoApproach !== false) {
     const approached = await approach(ctx, tool, hud, pos, 3.5, 4.5, args.allowModifyApproach === true);
     if (approached) return approached;
@@ -2042,36 +2098,55 @@ export async function stripLog(
       hud: used.hud ?? hud,
     };
   }
-  const deadline = Date.now() + 1500;
+  let resolved: RawExecutionResult | undefined;
   let lastId = beforeId;
-  while (Date.now() < deadline) {
-    if (ctx.signal.aborted) {
-      const aborted = abortedFailure(ctx);
-      return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'strip cancelled'), controlStatus: 'interrupted' };
-    }
-    const delta = ctx.diff.diff(checkpoint);
-    if (delta.incomplete || delta.blocks.truncated) {
-      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'strip confirmation has an evidence gap', hud };
-    }
-    const current = ctx.store.blockAt(pos);
-    if (!isUnknown(current)) lastId = normalizeId(current.value.id);
-    const change = delta.blocks.changes.find((entry) => samePos(entry.pos, pos));
-    if (change) {
-      if (normalizeId(change.before.id) !== beforeId || normalizeId(change.after.id) !== expectedId || change.actor !== ctx.selfName) {
-        return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`, hud };
+  await waitForEvent(
+    ctx,
+    ['block_changed', 'self_tick'],
+    () => {
+      if (ctx.signal.aborted) {
+        const aborted = abortedFailure(ctx);
+        resolved = { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'strip cancelled'), controlStatus: 'interrupted' };
+        return true;
       }
-      if (!isUnknown(current) && normalizeId(current.value.id) === expectedId) {
-        const result = ok(tool, hud, { resolvedPos: pos, block: current.value, from: before.value.id });
-        result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
-        return result;
+      const delta = ctx.diff!.diff(checkpoint);
+      if (delta.incomplete || delta.blocks.truncated) {
+        resolved = { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'strip confirmation has an evidence gap', hud };
+        return true;
       }
-    }
-    await new Promise((r) => setTimeout(r, 50));
+      const current = ctx.store.blockAt(pos);
+      if (!isUnknown(current)) lastId = normalizeId(current.value.id);
+      const change = delta.blocks.changes.find((entry) => samePos(entry.pos, pos));
+      if (change) {
+        const afterId = normalizeId(change.after.id);
+        if (normalizeId(change.before.id) !== beforeId || change.actor !== ctx.selfName) {
+          resolved = { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'attribution_uncertain', reasonDetail: `target event ${normalizeId(change.before.id)}->${afterId} by ${change.actor ?? 'unknown'}`, hud };
+          return true;
+        }
+        if (afterId === beforeId || !isLogBlock(ctx, afterId)) {
+          resolved = { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `target changed to non-log ${afterId}`, hud };
+          return true;
+        }
+        if (!isUnknown(current) && normalizeId(current.value.id) === afterId) {
+          const result = ok(tool, hud, { resolvedPos: pos, block: current.value, from: before.value.id });
+          result.evidence = [{ claim: 'state_changed', source: 'authoritative', value: true }];
+          resolved = result;
+          return true;
+        }
+      }
+      return false;
+    },
+    1500,
+  );
+  if (resolved) return resolved;
+  if (ctx.signal.aborted) {
+    const aborted = abortedFailure(ctx);
+    return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'strip cancelled'), controlStatus: 'interrupted' };
   }
-  if (lastId !== beforeId && lastId !== expectedId) {
+  if (lastId !== beforeId && !isLogBlock(ctx, lastId)) {
     return { tool, effectStatus: 'fail', controlStatus: 'completed', reason: 'effect_not_observed', reasonDetail: `target is ${lastId}`, hud };
   }
-  return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: `target did not become ${expectedId}`, hud };
+  return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: `target ${beforeId} did not strip`, hud };
 }
 
 export async function collect(
@@ -2209,93 +2284,112 @@ export async function farmPlant(
   const used = await ctx.kernel.useBlock(supportPos, face);
   if (!succeeded(used)) return fail(tool, used.hud ?? hud, used.reason ?? 'effect_not_observed', used.reasonDetail ?? 'plant rejected');
 
-  const deadline = Date.now() + 1500;
   const normalizedSeed = normalizeId(args.seed);
-  while (Date.now() < deadline) {
-    if (ctx.signal.aborted) {
-      const aborted = abortedFailure(ctx);
-      return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'plant cancelled'), controlStatus: 'interrupted' };
-    }
-    const delta = ctx.diff.diff(checkpoint);
-    if (delta.incomplete || delta.blocks.truncated) {
-      return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'plant confirmation has an evidence gap', hud, delta };
-    }
-    const current = ctx.store.blockAt(cropPos);
-    const change = delta.blocks.changes.find((entry) => samePos(entry.pos, cropPos));
-    if (change) {
-      if (!AIR.has(normalizeId(change.before.id)) || AIR.has(normalizeId(change.after.id)) || change.actor !== ctx.selfName) {
-        return {
-          tool,
-          effectStatus: 'ambiguous',
-          controlStatus: 'completed',
-          reason: 'attribution_uncertain',
-          reasonDetail: `crop event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`,
-          hud,
-          delta,
-        };
+  let plantResolved: RawExecutionResult | undefined;
+  await waitForEvent(
+    ctx,
+    ['block_changed', 'inventory_changed', 'self_tick'],
+    () => {
+      if (ctx.signal.aborted) {
+        const aborted = abortedFailure(ctx);
+        plantResolved = { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'plant cancelled'), controlStatus: 'interrupted' };
+        return true;
       }
-      if (isUnknown(current)) {
-        return fail(tool, hud, 'insufficient_evidence', current.reason);
+      const delta = ctx.diff!.diff(checkpoint);
+      if (delta.incomplete || delta.blocks.truncated) {
+        plantResolved = { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'plant confirmation has an evidence gap', hud, delta };
+        return true;
       }
-      if (stableSpecKey(current.value) !== stableSpecKey(change.after)) {
-        return {
-          tool,
-          effectStatus: 'ambiguous',
-          controlStatus: 'completed',
-          reason: 'attribution_uncertain',
-          reasonDetail: 'crop state diverged from checkpoint event',
-          hud,
-          delta,
-        };
-      }
-      if (args.expectBlock && (!matchBlockSpec(current.value, args.expectBlock) || !matchBlockSpec(change.after, args.expectBlock))) {
-        return {
-          tool,
-          effectStatus: 'fail',
-          controlStatus: 'completed',
-          reason: 'effect_not_observed',
-          reasonDetail: `planted block ${current.value.id} did not match ${args.expectBlock.id}`,
-          hud,
-          delta,
-          data: { resolvedPos: supportPos, cropPos, actual: current.value },
-        };
-      }
-      if (selfNow.gameMode === 'survival') {
-        const netSeedDelta = Object.entries(delta.inventory.netCounts)
-          .filter(([k]) => normalizeId(k) === normalizedSeed)
-          .reduce((sum, [, v]) => sum + v, 0);
-        const seedSlotDecreased = delta.inventory.slotDiffs.some((d) => {
-          const prevItem = d.before?.item;
-          if (!prevItem || normalizeId(prevItem) !== normalizedSeed) return false;
-          const nextCount = d.after && normalizeId(d.after.item) === normalizedSeed ? d.after.count : 0;
-          return nextCount < d.before!.count;
-        });
-        let pickedUpSeedDrop = false;
-        for (const [entityId, drop] of checkpoint.dropsNear?.entries?.() ?? []) {
-          if (normalizeId(drop.item) === normalizedSeed && !ctx.store.entities.has(entityId)) {
-            pickedUpSeedDrop = true;
-            break;
+      const current = ctx.store.blockAt(cropPos);
+      const change = delta.blocks.changes.find((entry) => samePos(entry.pos, cropPos));
+      if (change) {
+        if (!AIR.has(normalizeId(change.before.id)) || AIR.has(normalizeId(change.after.id)) || change.actor !== ctx.selfName) {
+          plantResolved = {
+            tool,
+            effectStatus: 'ambiguous',
+            controlStatus: 'completed',
+            reason: 'attribution_uncertain',
+            reasonDetail: `crop event ${normalizeId(change.before.id)}->${normalizeId(change.after.id)} by ${change.actor ?? 'unknown'}`,
+            hud,
+            delta,
+          };
+          return true;
+        }
+        if (isUnknown(current)) {
+          plantResolved = fail(tool, hud, 'insufficient_evidence', current.reason);
+          return true;
+        }
+        if (stableSpecKey(current.value) !== stableSpecKey(change.after)) {
+          plantResolved = {
+            tool,
+            effectStatus: 'ambiguous',
+            controlStatus: 'completed',
+            reason: 'attribution_uncertain',
+            reasonDetail: 'crop state diverged from checkpoint event',
+            hud,
+            delta,
+          };
+          return true;
+        }
+        if (args.expectBlock && (!matchBlockSpec(current.value, args.expectBlock) || !matchBlockSpec(change.after, args.expectBlock))) {
+          plantResolved = {
+            tool,
+            effectStatus: 'fail',
+            controlStatus: 'completed',
+            reason: 'effect_not_observed',
+            reasonDetail: `planted block ${current.value.id} did not match ${args.expectBlock.id}`,
+            hud,
+            delta,
+            data: { resolvedPos: supportPos, cropPos, actual: current.value },
+          };
+          return true;
+        }
+        if (selfNow.gameMode === 'survival') {
+          const netSeedDelta = Object.entries(delta.inventory.netCounts)
+            .filter(([k]) => normalizeId(k) === normalizedSeed)
+            .reduce((sum, [, v]) => sum + v, 0);
+          const seedSlotDecreased = delta.inventory.slotDiffs.some((d) => {
+            const prevItem = d.before?.item;
+            if (!prevItem || normalizeId(prevItem) !== normalizedSeed) return false;
+            const nextCount = d.after && normalizeId(d.after.item) === normalizedSeed ? d.after.count : 0;
+            return nextCount < d.before!.count;
+          });
+          let pickedUpSeedDrop = false;
+          for (const [entityId, drop] of checkpoint.dropsNear?.entries?.() ?? []) {
+            if (normalizeId(drop.item) === normalizedSeed && !ctx.store.entities.has(entityId)) {
+              pickedUpSeedDrop = true;
+              break;
+            }
           }
+          if (netSeedDelta <= -1 || seedSlotDecreased || (netSeedDelta >= 0 && pickedUpSeedDrop)) {
+            plantResolved = ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'survival' }, delta);
+            return true;
+          }
+        } else {
+          plantResolved = ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'creative' }, delta);
+          return true;
         }
-        if (netSeedDelta <= -1 || seedSlotDecreased || (netSeedDelta >= 0 && pickedUpSeedDrop)) {
-          return ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'survival' }, delta);
-        }
-      } else {
-        return ok(tool, hud, { resolvedPos: supportPos, cropPos, crop: current.value.id, face, gameMode: 'creative' }, delta);
+      } else if (!isUnknown(current) && !AIR.has(normalizeId(current.value.id))) {
+        // Observed a non-air block at cropPos without any checkpoint event: cannot attribute.
+        plantResolved = {
+          tool,
+          effectStatus: 'ambiguous',
+          controlStatus: 'completed',
+          reason: 'attribution_uncertain',
+          reasonDetail: 'crop cell became non-air without a self-attributed checkpoint event',
+          hud,
+          delta,
+        };
+        return true;
       }
-    } else if (!isUnknown(current) && !AIR.has(normalizeId(current.value.id))) {
-      // Observed a non-air block at cropPos without any checkpoint event: cannot attribute.
-      return {
-        tool,
-        effectStatus: 'ambiguous',
-        controlStatus: 'completed',
-        reason: 'attribution_uncertain',
-        reasonDetail: 'crop cell became non-air without a self-attributed checkpoint event',
-        hud,
-        delta,
-      };
-    }
-    await new Promise((r) => setTimeout(r, 50));
+      return false;
+    },
+    1500,
+  );
+  if (plantResolved) return plantResolved;
+  if (ctx.signal.aborted) {
+    const aborted = abortedFailure(ctx);
+    return { ...fail(tool, hud, aborted?.reason ?? 'cancelled', aborted?.detail ?? 'plant cancelled'), controlStatus: 'interrupted' };
   }
 
   const finalDelta = ctx.diff.diff(checkpoint);
@@ -2317,15 +2411,6 @@ export async function farmPlant(
   return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: 'crop not observed after planting', hud, delta: finalDelta };
 }
 
-const harvestAge = new Map<string, string>([
-  ['minecraft:wheat', '7'],
-  ['minecraft:carrots', '7'],
-  ['minecraft:potatoes', '7'],
-  ['minecraft:beetroots', '3'],
-  ['minecraft:nether_wart', '3'],
-  ['minecraft:cocoa', '2'],
-]);
-
 export async function farmHarvest(ctx: L2Context, args: { target: Target }): Promise<RawExecutionResult> {
   const tool = 'act.farm.harvest';
   const hud = ctx.hud();
@@ -2335,9 +2420,10 @@ export async function farmHarvest(ctx: L2Context, args: { target: Target }): Pro
   if (isUnknown(current)) return fail(tool, hud, 'insufficient_evidence', current.reason);
   const id = normalizeId(current.value.id);
   if (AIR.has(id)) return noOp(tool, hud, { resolvedPos: pos });
-  const age = harvestAge.get(id);
-  if (age === undefined || current.value.props?.age !== age) {
-    return fail(tool, hud, 'precondition_failed', `${id} is not a supported mature crop`);
+  const isMature = current.value.isMature === true
+    || (current.value.maxAge !== undefined && Number(current.value.props?.age) >= current.value.maxAge);
+  if (!isMature) {
+    return fail(tool, hud, 'precondition_failed', `${id} is not a mature crop`);
   }
   const mined = await mineBlock(ctx, { target: { kind: 'cell', pos }, breakThrough: false });
   return { ...mined, tool };

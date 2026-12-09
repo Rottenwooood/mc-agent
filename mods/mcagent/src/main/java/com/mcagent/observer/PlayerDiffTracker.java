@@ -2,6 +2,7 @@ package com.mcagent.observer;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mcagent.observer.mixin.AbstractContainerMenuAccessor;
 import com.mcagent.observer.mixin.AbstractFurnaceMenuAccessor;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -36,9 +37,11 @@ public final class PlayerDiffTracker {
         final int[] enchantState;
         /** Merchant offer uses/maxUses pairs, null when the menu has none. */
         final int[] merchantUses;
+        /** Universal menu DataSlot values (covers vanilla & modded machines), null when empty. */
+        final int[] dataSlots;
 
         Snapshot(List<ItemStack> inventory, int windowId, List<ItemStack> window, ItemStack carried,
-                 int[] furnace, int[] enchantState, int[] merchantUses) {
+                 int[] furnace, int[] enchantState, int[] merchantUses, int[] dataSlots) {
             this.inventory = inventory;
             this.windowId = windowId;
             this.window = window;
@@ -46,6 +49,7 @@ public final class PlayerDiffTracker {
             this.furnace = furnace;
             this.enchantState = enchantState;
             this.merchantUses = merchantUses;
+            this.dataSlots = dataSlots;
         }
     }
 
@@ -102,7 +106,15 @@ public final class PlayerDiffTracker {
                 merchantUses[i * 2 + 1] = offer.getMaxUses();
             }
         }
-        return new Snapshot(inv, menu.containerId, window, menu.getCarried().copy(), furnace, enchantState, merchantUses);
+        int[] dataSlots = null;
+        var rawDataSlots = ((AbstractContainerMenuAccessor) menu).mcagent$dataSlots();
+        if (rawDataSlots != null && !rawDataSlots.isEmpty()) {
+            dataSlots = new int[rawDataSlots.size()];
+            for (int i = 0; i < rawDataSlots.size(); i++) {
+                dataSlots[i] = rawDataSlots.get(i).get();
+            }
+        }
+        return new Snapshot(inv, menu.containerId, window, menu.getCarried().copy(), furnace, enchantState, merchantUses, dataSlots);
     }
 
     private static void emitInventory(Snapshot before, Snapshot after, ServerPlayer player,
@@ -136,7 +148,8 @@ public final class PlayerDiffTracker {
                 || !same(before.carried, after.carried)
                 || !Arrays.equals(before.furnace, after.furnace)
                 || !Arrays.equals(before.enchantState, after.enchantState)
-                || !Arrays.equals(before.merchantUses, after.merchantUses);
+                || !Arrays.equals(before.merchantUses, after.merchantUses)
+                || !Arrays.equals(before.dataSlots, after.dataSlots);
         boolean slots = false;
         if (!identity) {
             for (int i = 0; i < before.window.size(); i++) {

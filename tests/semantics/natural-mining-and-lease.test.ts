@@ -46,7 +46,16 @@ async function buildUndergroundWorld(blocks: Map<string, BlockSpec>, startFeet: 
     return out;
   };
   port.tagResult = {
-    value: { blocks: {}, entities: {}, items: {} },
+    value: {
+      blocks: {
+        'minecraft:coal_ores': ['minecraft:coal_ore', 'minecraft:deepslate_coal_ore'],
+        'minecraft:iron_ores': ['minecraft:iron_ore', 'minecraft:deepslate_iron_ore'],
+        'minecraft:diamond_ores': ['minecraft:diamond_ore', 'minecraft:deepslate_diamond_ore'],
+        'minecraft:logs': ['minecraft:oak_log'],
+      },
+      entities: {},
+      items: {},
+    },
     source: 'authoritative',
     observedTick: 0,
     coverage: { loaded: true, truncated: false },
@@ -230,6 +239,11 @@ describe('Natural mining flows, block_prop is_ore, and standalone L2 lease relea
         [],
         w.store.hazards,
         () => false,
+        'mining',
+        undefined,
+        undefined,
+        undefined,
+        w.store.tags?.value,
       ).find((o) => o.kind === 'ore');
       expect(oreObj).toBeDefined();
       expect(w.store.objectCells(oreObj!.handle)).toHaveLength(2);

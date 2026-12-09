@@ -33,6 +33,14 @@ export interface BlockSpec {
   props?: Record<string, string>;
   /** Fluid cells only (waterlogged blocks included). Flow direction reads this, never props.level. */
   fluid?: FluidSpec;
+  /** True when the server BlockState owns a BlockEntity (chests, furnaces, modded machines, etc.). */
+  hasBlockEntity?: boolean;
+  /** True when the server BlockState exposes a MenuProvider without a BlockEntity (e.g. crafting table, anvil). */
+  hasMenu?: boolean;
+  /** Universal crop/growth maturity reported from server CropBlock.isMaxAge or IntegerProperty("age"). */
+  isMature?: boolean;
+  /** Maximum value of the crop/growth age property, when present. */
+  maxAge?: number;
 }
 
 export interface ItemMeta {

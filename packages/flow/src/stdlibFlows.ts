@@ -306,7 +306,8 @@ export const FARM_CYCLE: FlowProgram = {
       then: [
         { op: 'let', name: 'cropPos', value: { op: 'vec_add', args: [{ var: 'cell.pos' }, { array: [0, 1, 0] }] } },
         { op: 'branch',
-          cond: { query: { kind: 'match_block', pos: { var: 'cropPos' }, expect: { object: { id: 'minecraft:wheat', props: { object: { age: '7' } } } } } },
+          cond: { query: { kind: 'block_prop', pos: { var: 'cropPos' }, prop: 'is_mature' } },
+          onUnknown: 'skip',
           then: [
             { op: 'call', action: 'act.farm.harvest', args: { target: { object: { kind: 'cell', pos: { var: 'cropPos' } } } }, report: 'compact' },
             { op: 'call', action: 'act.inv.collect', args: { radius: 4, maxPickups: 8 }, report: 'compact' },
@@ -317,7 +318,8 @@ export const FARM_CYCLE: FlowProgram = {
       else: [
         { op: 'let', name: 'soilPos', value: { op: 'vec_sub', args: [{ var: 'cell.pos' }, { array: [0, 1, 0] }] } },
         { op: 'branch',
-          cond: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { object: { id: 'minecraft:wheat', props: { object: { age: '7' } } } } } },
+          cond: { query: { kind: 'block_prop', pos: { var: 'cell.pos' }, prop: 'is_mature' } },
+          onUnknown: 'skip',
           then: [
             { op: 'call', action: 'act.farm.harvest', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } } }, report: 'compact' },
             { op: 'call', action: 'act.inv.collect', args: { radius: 4, maxPickups: 8 }, report: 'compact' },
