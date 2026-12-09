@@ -114,7 +114,7 @@ export class ObservationProjector {
       max: [center[0] + radius, detail === 'voxel' ? yBottom + height - 1 : center[1] + vertical, center[2] + radius],
     };
     const shellRadius = this.store.activeShell?.radius ?? 24;
-    const fact = await this.store.readCells(box, { allowExtended: radius > shellRadius });
+    const fact = await this.store.readCells(box, { allowExtended: radius > shellRadius, includeAir: detail === 'voxel' });
     if (isUnknown(fact)) return fact;
     const selector = this._selector(params.filter);
     const cells = fact.value.cells.filter((c) => selector(c.spec));

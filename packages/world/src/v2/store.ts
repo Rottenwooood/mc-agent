@@ -642,10 +642,11 @@ export class WorldStore implements ShellSource {
    * Memory-first read. Radius <= the shell window must be served without HTTP; a coverage
    * gap is Unknown. Only an explicit `allowExtended` (radius beyond the shell) scans.
    */
-  async readCells(box: Box, opts: { allowExtended?: boolean } = {}): Promise<MaybeFact<ReadCellsResult>> {
+  async readCells(box: Box, opts: { allowExtended?: boolean; includeAir?: boolean } = {}): Promise<MaybeFact<ReadCellsResult>> {
     if (!this.isFresh()) return unknown('observation stale');
+    const includeAir = opts.includeAir !== false;
     const shell = this.activeShell;
-    const memory = shell?.ready && shell.covers(box) ? this.memoryResult(shell, box) : undefined;
+    const memory = shell?.ready && shell.covers(box) ? this.memoryResult(shell, box, includeAir) : undefined;
     if (memory) return memory;
     if (!opts.allowExtended) {
       if (!shell) return unknown('shell not ready');
@@ -654,23 +655,23 @@ export class WorldStore implements ShellSource {
       if (!this.isFresh() || epochBefore !== this.epoch || this.activeShell !== shell) {
         return unknown('observation stale');
       }
-      if (shell.ready && shell.covers(box)) return this.memoryResult(shell, box);
+      if (shell.ready && shell.covers(box)) return this.memoryResult(shell, box, includeAir);
       return unknown('shell coverage gap');
     }
-    return this.scanExtended(box);
+    return this.scanExtended(box, includeAir);
   }
 
-  private memoryResult(shell: SurfaceShell, box: Box): MaybeFact<ReadCellsResult> {
+  private memoryResult(shell: SurfaceShell, box: Box, includeAir = true): MaybeFact<ReadCellsResult> {
     const tick = Math.max(shell.observedTick, this.tick);
     return {
-      value: { tick, cells: shell.cellsIn(box), air: shell.airIn(box), extended: false, truncated: false },
+      value: { tick, cells: shell.cellsIn(box), ...(includeAir ? { air: shell.airIn(box) } : { air: [] }), extended: false, truncated: false },
       source: 'observed',
       observedTick: tick,
       coverage: FACT_COVERAGE,
     };
   }
 
-  async scanExtended(box: Box): Promise<MaybeFact<ReadCellsResult>> {
+  async scanExtended(box: Box, includeAir = true): Promise<MaybeFact<ReadCellsResult>> {
     if (!this.isFresh()) return unknown('observation stale');
     const dimension = this.selfFact?.value.dimension;
     if (!dimension) return unknown('self not observed');
@@ -683,10 +684,14 @@ export class WorldStore implements ShellSource {
     const cells: ExposedCell[] = res.value.cells
       .filter((c) => !isAirSpec(c.spec) && inBox(c.pos, box))
       .map((c) => ({ ...c, faces: computeFaces(c.pos, present) }));
-    const air: ExposedCell[] = res.value.cells
-      .filter((c) => isAirSpec(c.spec) && inBox(c.pos, box))
-      .map((c) => ({ ...c, faces: [] }));
-    air.push(...spanCells(res.value.airSpans ?? [], box));
+    const air: ExposedCell[] = includeAir
+      ? [
+          ...res.value.cells
+            .filter((c) => isAirSpec(c.spec) && inBox(c.pos, box))
+            .map((c) => ({ ...c, faces: [] })),
+          ...spanCells(res.value.airSpans ?? [], box),
+        ]
+      : [];
     return {
       value: { tick: res.value.tick, cells, air, extended: true, truncated: res.value.truncated },
       source: res.source,

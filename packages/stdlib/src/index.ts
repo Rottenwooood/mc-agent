@@ -256,6 +256,7 @@ export class StdlibActions {
   }
 
   private async hud(): Promise<AmbientHud> {
+    if (this.kernel.hud) return this.kernel.hud();
     const look = await this.kernel.look({ detail: 'brief' });
     return look.hud;
   }

@@ -320,8 +320,15 @@ public final class WalkTask extends ControlTask {
                     || Nav.isScaffolding(level, pblock.below())
                     || Nav.isScaffolding(level, next);
             input.jumping = false;
-            input.shiftKeyDown = scaffold;
-            input.move(hd > 0.18 ? 0.45F : 0.0F, 0.0F);
+            if (scaffold && hd > 0.22) {
+                // Center over the scaffolding column before sneaking down so an adjacent solid
+                // ledge does not catch the player's bounding box.
+                input.shiftKeyDown = false;
+                input.move(0.55F, 0.0F);
+            } else {
+                input.shiftKeyDown = scaffold;
+                input.move(hd > 0.18 ? 0.45F : 0.0F, 0.0F);
+            }
         }
     }
 

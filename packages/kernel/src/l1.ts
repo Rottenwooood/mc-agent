@@ -324,6 +324,9 @@ export class L1Kernel {
   inspect(target: InspectTarget): ActionResult {
     const self = this.deps.store.self?.value;
     if (!self) return this.fail('obs.inspect', 'precondition_failed', 'self not observed');
+    if (target.kind === 'self') {
+      return this.ok('obs.inspect', { kind: 'self', self }, true);
+    }
     if (target.kind === 'open_window') {
       const win = this.deps.store.window?.value;
       return win

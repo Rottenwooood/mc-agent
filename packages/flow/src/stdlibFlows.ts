@@ -532,8 +532,9 @@ export const PARKOUR_JUMP: FlowProgram = {
       onFail: 'abort',
     },
     { op: 'let', name: 'takeoffCenter', value: { op: 'vec_add', args: [{ var: 'startPos' }, { array: [0.5, 0, 0.5] }] } },
+    { op: 'let', name: 'targetCenter', value: { op: 'vec_add', args: [{ var: 'target' }, { array: [0.5, 0, 0.5] }] } },
     { op: 'call', action: 'body.motion.aim', args: { target: { object: { kind: 'cell', pos: { var: 'target' } } } }, report: 'compact' },
-    // Sprint forward until reaching the front edge of the takeoff block (>= 0.38 from block center).
+    // 1. Sprint forward until reaching the front edge of the takeoff block (>= 0.35 from block center).
     {
       op: 'call',
       action: 'body.motion.steer',
@@ -554,7 +555,7 @@ export const PARKOUR_JUMP: FlowProgram = {
                     { array: [{ op: 'at', args: [{ var: 'takeoffCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'takeoffCenter' }, 2] }] },
                   ],
                 },
-                0.38,
+                0.35,
               ],
             },
           ],
@@ -562,20 +563,53 @@ export const PARKOUR_JUMP: FlowProgram = {
       },
       report: 'compact',
     },
-    // Jump and sprint until landing on the target cell.
+    // 2. Single jump launch (2 ticks only so jump is never still held on landing).
     {
       op: 'call',
       action: 'body.motion.steer',
       args: {
         controls: { object: { forward: true, sprint: true, jump: true } },
-        ticks: 25,
+        ticks: 2,
+      },
+      report: 'compact',
+    },
+    // 3. Mid-air forward sprint without jump until directly over target center (<= 0.4) or landed.
+    {
+      op: 'call',
+      action: 'body.motion.steer',
+      args: {
+        controls: { object: { forward: true, sprint: true } },
+        ticks: 18,
         until: {
-          op: 'and',
+          op: 'or',
           args: [
             { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
-            { op: '<=', args: [{ op: 'dist', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'target' }] }, 1.0] },
+            {
+              op: '<=',
+              args: [
+                {
+                  op: 'dist',
+                  args: [
+                    { array: [{ op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 0] }, 0, { op: 'at', args: [{ query: { kind: 'self', field: 'pos' } }, 2] }] },
+                    { array: [{ op: 'at', args: [{ var: 'targetCenter' }, 0] }, 0, { op: 'at', args: [{ var: 'targetCenter' }, 2] }] },
+                  ],
+                },
+                0.4,
+              ],
+            },
           ],
         },
+      },
+      report: 'compact',
+    },
+    // 4. Touchdown brake: sneak briefly until settled on ground so we do not slide off a 1x1 pad.
+    {
+      op: 'call',
+      action: 'body.motion.steer',
+      args: {
+        controls: { object: { sneak: true } },
+        ticks: 12,
+        until: { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] },
       },
       report: 'compact',
     },

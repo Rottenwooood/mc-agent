@@ -346,7 +346,9 @@ describe('Universal Mod Compatibility (Zero Hardcoding)', () => {
       expect(okJump.effectStatus).toBe('pass');
       expect(steerCalls).toEqual([
         { controls: { forward: true, sprint: true }, hasUntil: true },
-        { controls: { forward: true, sprint: true, jump: true }, hasUntil: true },
+        { controls: { forward: true, sprint: true, jump: true }, hasUntil: false },
+        { controls: { forward: true, sprint: true }, hasUntil: true },
+        { controls: { sneak: true }, hasUntil: true },
       ]);
     } finally {
       port.frames.end();
