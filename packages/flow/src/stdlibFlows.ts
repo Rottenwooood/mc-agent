@@ -35,10 +35,12 @@ export const BLUEPRINT3D: FlowProgram = {
           cond: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } },
           then: [],
           else: [
-            // Candidate scaffolding stands: already-placed solid lower blueprint cells with
-            // 2-high headroom above them, non-overlapping with target, within reach (<= 4.2).
-            // Ordered by highest elevation first so feet reach leg-level (cell.pos.y) immediately,
-            // breaking ties by shortest distance to cell.pos.
+            // Candidate scaffolding stands: already-placed solid blueprint cells at or below
+            // target Y with 2-high headroom, non-overlapping with target, within approach reach (<= 3.4).
+            // Tier priority via (3*(cell.y - 1 - c.y) + 1)^2:
+            //   1) c.y == cell.y - 1 (exact leg-level: feet.y == cell.y)        -> 100
+            //   2) c.y == cell.y     (step up onto layer: feet.y == cell.y + 1) -> 400
+            //   3) c.y <= cell.y - 2 (lower fallback)                           -> >= 1600
             {
               op: 'let',
               name: 'scaffolds',
@@ -51,13 +53,13 @@ export const BLUEPRINT3D: FlowProgram = {
                   expr: {
                     op: 'and',
                     args: [
-                      { op: '<', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, { op: 'at', args: [{ var: 'cell.pos' }, 1] }] },
+                      { op: '<=', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, { op: 'at', args: [{ var: 'cell.pos' }, 1] }] },
                       { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'c.pos' }, prop: 'is_solid' } }, true] },
                       { op: '==', args: [{ query: { kind: 'block_prop', pos: bpStand({ var: 'c.pos' }), prop: 'is_air' } }, true] },
                       { op: '==', args: [{ query: { kind: 'block_prop', pos: bpHead({ var: 'c.pos' }), prop: 'is_air' } }, true] },
                       { op: '!=', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
                       { op: '!=', args: [bpHead({ var: 'c.pos' }), { var: 'cell.pos' }] },
-                      { op: '<=', args: [{ op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] }, 4.2] },
+                      { op: '<=', args: [{ op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] }, 4.0] },
                     ],
                   },
                 },
@@ -65,24 +67,82 @@ export const BLUEPRINT3D: FlowProgram = {
                 expr: {
                   op: '+',
                   args: [
-                    { op: '*', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, -100] },
+                    {
+                      op: '*',
+                      args: [
+                        {
+                          op: '*',
+                          args: [
+                            {
+                              op: '+',
+                              args: [
+                                {
+                                  op: '*',
+                                  args: [
+                                    3,
+                                    { op: '-', args: [{ op: '-', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, 1] }, { op: 'at', args: [{ var: 'c.pos' }, 1] }] },
+                                  ],
+                                },
+                                1,
+                              ],
+                            },
+                            {
+                              op: '+',
+                              args: [
+                                {
+                                  op: '*',
+                                  args: [
+                                    3,
+                                    { op: '-', args: [{ op: '-', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, 1] }, { op: 'at', args: [{ var: 'c.pos' }, 1] }] },
+                                  ],
+                                },
+                                1,
+                              ],
+                            },
+                          ],
+                        },
+                        100,
+                      ],
+                    },
                     { op: 'dist', args: [bpStand({ var: 'c.pos' }), { var: 'cell.pos' }] },
                   ],
                 },
                 order: 'asc',
               },
             },
-            // Leg-level placement invariant: never place at head height (cell.pos.y > feet.y)
-            // when a higher standable block is available; climb up layer-by-layer so each step
-            // stays within 1-block walkability and placement stays at leg height.
+            // Leg-level placement invariant:
+            // 1) Never place at head height (cell.pos.y > feet.y) when a higher stand exists —
+            //    proactively climb layer-by-layer (including y = +2) so each step stays <= 1 block.
+            // 2) On elevated layers (cell.pos.y > origin.y), also traverse along elevated stands
+            //    when out of reach (> 3.2) or stepping out of self-overlap so approach/retreat
+            //    does not drop back to the ground and strand the agent below completed walls.
             {
               op: 'branch',
               cond: {
                 op: 'and',
                 args: [
                   { var: 'useScaffolding' },
-                  { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
                   { op: '>', args: [{ op: 'len', args: [{ var: 'scaffolds' }] }, 0] },
+                  {
+                    op: 'or',
+                    args: [
+                      { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                      {
+                        op: 'and',
+                        args: [
+                          { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ var: 'origin' }, 1] }] },
+                          {
+                            op: 'or',
+                            args: [
+                              { op: '>', args: [{ op: 'dist', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'cell.pos' }] }, 3.4] },
+                              { op: '==', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'cell.pos' }] },
+                              { op: '==', args: [bpStand({ query: { kind: 'self', field: 'feet_cell' } }), { var: 'cell.pos' }] },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
                 ],
               },
               onUnknown: 'skip',
@@ -97,9 +157,40 @@ export const BLUEPRINT3D: FlowProgram = {
                   cond: {
                     op: 'and',
                     args: [
-                      { op: '<', args: [{ var: 'scafIdx' }, 3] },
-                      { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
-                      { op: '>', args: [{ op: '+', args: [{ op: 'at', args: [{ var: 'scaf.pos' }, 1] }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                      { op: '<', args: [{ var: 'scafIdx' }, 6] },
+                      { op: '>=', args: [{ op: '+', args: [{ op: 'at', args: [{ var: 'scaf.pos' }, 1] }, 1] }, { op: 'at', args: [{ var: 'cell.pos' }, 1] }] },
+                      {
+                        op: 'or',
+                        args: [
+                          {
+                            op: 'and',
+                            args: [
+                              { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                              { op: '>', args: [{ op: '+', args: [{ op: 'at', args: [{ var: 'scaf.pos' }, 1] }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                            ],
+                          },
+                          {
+                            op: 'and',
+                            args: [
+                              { op: '>', args: [{ op: 'at', args: [{ var: 'cell.pos' }, 1] }, { op: 'at', args: [{ var: 'origin' }, 1] }] },
+                              {
+                                op: 'or',
+                                args: [
+                                  {
+                                    op: 'and',
+                                    args: [
+                                      { op: '>', args: [{ op: 'dist', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'cell.pos' }] }, 3.4] },
+                                      { op: '<=', args: [{ op: 'dist', args: [bpStand({ var: 'scaf.pos' }), { var: 'cell.pos' }] }, 3.4] },
+                                    ],
+                                  },
+                                  { op: '==', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { var: 'cell.pos' }] },
+                                  { op: '==', args: [bpStand({ query: { kind: 'self', field: 'feet_cell' } }), { var: 'cell.pos' }] },
+                                ],
+                              },
+                            ],
+                          },
+                        ],
+                      },
                     ],
                   },
                   onUnknown: 'skip',
@@ -131,7 +222,7 @@ export const BLUEPRINT3D: FlowProgram = {
                     cond: {
                       op: 'and',
                       args: [
-                        { op: '<', args: [{ var: 'scafIdx' }, 3] },
+                        { op: '<', args: [{ var: 'scafIdx' }, 6] },
                         { op: '==', args: [{ query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } }, false] },
                       ],
                     },

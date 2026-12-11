@@ -16,6 +16,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -107,13 +108,19 @@ final class PlacementEvaluator {
                             && pos.getY() <= target.getY() && pos.getY() + 1 >= target.getY()) continue;
                     if (!surface.isExposed(pos) || !surface.isExposed(pos.above()) || !surface.isExposed(pos.below())
                             || !level.isLoaded(pos) || !level.getWorldBorder().isWithinBounds(pos)) continue;
+                    BlockState below = level.getBlockState(pos.below());
+                    boolean sturdy = below.isFaceSturdy(level, pos.below(), Direction.UP);
+                    boolean stair = !sturdy && below.getBlock() instanceof StairBlock;
                     if (!level.getBlockState(pos).isAir() || !level.getBlockState(pos.above()).isAir()
-                            || !level.getBlockState(pos.below()).isFaceSturdy(level, pos.below(), Direction.UP)) continue;
+                            || (!sturdy && !stair)) continue;
                     if (!pos.equals(player.blockPosition())) candidates.add(new Stance(Vec3.atBottomCenterOf(pos), pos));
                 }
             }
         }
-        candidates.sort(Comparator.comparingDouble(stance -> stance.feet().distanceToSqr(player.position())));
+        boolean keepElevation = target.getY() >= feetY;
+        candidates.sort(Comparator
+                .comparingInt((Stance stance) -> (keepElevation && stance.walkCell().getY() < feetY) ? 1 : 0)
+                .thenComparingDouble(stance -> stance.feet().distanceToSqr(player.position())));
         return candidates;
     }
 

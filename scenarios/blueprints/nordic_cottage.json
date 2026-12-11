@@ -1,67 +1,87 @@
 {
   "name": "nordic_cottage",
-  "description": "9x7x7 Nordic Timber-Frame Cottage with stone brick foundation & wainscoting, stripped oak timber pillars, symmetrical glass pane windows, front porch with glowing lanterns, 4-side overhanging pitched spruce A-frame roof, vaulted ceiling, stone chimney, rustic east ladder, and furnished interior.",
+  "description": "9x7x8 Ladder-Free Nordic Timber-Frame Cottage with stone-brick foundation & wainscoting, stripped oak half-timber pillars, full-block clear glass windows, lantern-lit front porch, dark spruce eaves cornice, 2-tier pitched spruce A-frame roof with attic windows and exposed vaulted collar beam, stone chimney, and furnished interior.",
   "size": {
     "x": 9,
     "y": 7,
-    "z": 7
+    "z": 8
   },
   "materials": {
-    "minecraft:stone_bricks": 44,
-    "minecraft:spruce_planks": 24,
-    "minecraft:stripped_oak_log": 12,
+    "minecraft:stone_bricks": 55,
+    "minecraft:spruce_planks": 57,
+    "minecraft:stripped_oak_log": 23,
     "minecraft:crafting_table": 1,
     "minecraft:furnace": 1,
-    "minecraft:lantern": 3,
+    "minecraft:lantern": 4,
     "minecraft:chest": 1,
     "minecraft:oak_fence": 2,
-    "minecraft:ladder": 4,
-    "minecraft:oak_planks": 38,
-    "minecraft:glass_pane": 7,
-    "minecraft:spruce_stairs": 53,
+    "minecraft:oak_planks": 51,
+    "minecraft:glass": 10,
+    "minecraft:spruce_stairs": 36,
     "minecraft:spruce_slab": 9,
     "minecraft:stone_brick_wall": 1
   },
   "grid": [
     [
       [
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
         {
-          "id": "minecraft:stone_bricks"
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
         },
         {
           "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        null
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
@@ -81,12 +101,16 @@
           "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:stone_bricks"
+          "id": "minecraft:spruce_planks"
         },
-        null
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
@@ -106,12 +130,16 @@
           "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:stone_bricks"
+          "id": "minecraft:spruce_planks"
         },
-        null
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
@@ -131,12 +159,45 @@
           "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:stone_bricks"
+          "id": "minecraft:spruce_planks"
         },
-        null
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
       ],
       [
-        null,
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
+      ],
+      [
         {
           "id": "minecraft:stone_bricks"
         },
@@ -158,7 +219,12 @@
         {
           "id": "minecraft:stone_bricks"
         },
-        null
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        }
       ],
       [
         null,
@@ -184,18 +250,6 @@
     ],
     [
       [
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null
-      ],
-      [
-        null,
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
@@ -212,6 +266,15 @@
           "id": "minecraft:stone_bricks"
         },
         {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
           "id": "minecraft:stone_bricks"
         },
         {
@@ -222,14 +285,13 @@
           "props": {
             "axis": "y"
           }
-        },
-        null
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
+        null,
         {
           "id": "minecraft:crafting_table"
         },
@@ -242,14 +304,15 @@
         {
           "id": "minecraft:chest"
         },
+        {
+          "id": "minecraft:lantern"
+        },
         null,
         {
           "id": "minecraft:stone_bricks"
-        },
-        null
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
@@ -258,32 +321,82 @@
         null,
         null,
         null,
+        null,
+        null,
         {
           "id": "minecraft:stone_bricks"
-        },
-        null
+        }
       ],
       [
-        null,
         {
-          "id": "minecraft:stone_bricks"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:ladder",
+          "id": "minecraft:stripped_oak_log",
           "props": {
-            "facing": "east"
+            "axis": "y"
+          }
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
           }
         }
       ],
       [
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:stone_bricks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:stone_bricks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
+        },
         null,
         {
           "id": "minecraft:stripped_oak_log",
@@ -297,20 +410,12 @@
         {
           "id": "minecraft:stone_bricks"
         },
-        null,
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
             "axis": "y"
           }
-        },
-        null
+        }
       ],
       [
         null,
@@ -330,18 +435,6 @@
     ],
     [
       [
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null
-      ],
-      [
-        null,
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
@@ -352,13 +445,22 @@
           "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:glass_pane"
+          "id": "minecraft:glass"
         },
         {
           "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:glass"
         },
         {
           "id": "minecraft:stone_bricks"
@@ -368,11 +470,9 @@
           "props": {
             "axis": "y"
           }
-        },
-        null
+        }
       ],
       [
-        null,
         {
           "id": "minecraft:oak_planks"
         },
@@ -381,48 +481,79 @@
         null,
         null,
         null,
+        null,
+        null,
         {
           "id": "minecraft:oak_planks"
-        },
-        null
+        }
       ],
       [
-        null,
         {
-          "id": "minecraft:glass_pane"
+          "id": "minecraft:glass"
         },
         null,
         null,
         null,
         null,
         null,
+        null,
+        null,
         {
-          "id": "minecraft:glass_pane"
-        },
-        null
+          "id": "minecraft:glass"
+        }
       ],
       [
-        null,
         {
-          "id": "minecraft:oak_planks"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:ladder",
+          "id": "minecraft:stripped_oak_log",
           "props": {
-            "facing": "east"
+            "axis": "y"
+          }
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
           }
         }
       ],
       [
+        {
+          "id": "minecraft:glass"
+        },
         null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:glass"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
@@ -433,11 +564,23 @@
           "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:glass_pane"
+          "id": "minecraft:glass"
+        },
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
         },
         null,
         {
-          "id": "minecraft:glass_pane"
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "y"
+          }
+        },
+        {
+          "id": "minecraft:glass"
         },
         {
           "id": "minecraft:oak_planks"
@@ -447,8 +590,7 @@
           "props": {
             "axis": "y"
           }
-        },
-        null
+        }
       ],
       [
         null,
@@ -469,88 +611,28 @@
     [
       [
         {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        }
-      ],
-      [
-        null,
-        {
           "id": "minecraft:stripped_oak_log",
           "props": {
             "axis": "y"
           }
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
         },
         {
           "id": "minecraft:stone_bricks"
@@ -560,61 +642,112 @@
           "props": {
             "axis": "y"
           }
-        },
-        null
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:ladder",
-          "props": {
-            "facing": "east"
-          }
         }
       ],
       [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
         null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
@@ -622,299 +755,30 @@
           }
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
         },
         {
-          "id": "minecraft:oak_planks"
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
         },
         {
           "id": "minecraft:stripped_oak_log",
           "props": {
             "axis": "y"
-          }
-        },
-        null
-      ],
-      [
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        }
-      ]
-    ],
-    [
-      [
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null
-      ],
-      [
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:stone_bricks"
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "south",
-            "half": "bottom"
-          }
-        }
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        null
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:glass_pane"
-        },
-        null,
-        null,
-        null,
-        null,
-        null,
-        {
-          "id": "minecraft:glass_pane"
-        },
-        null
-      ],
-      [
-        null,
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:oak_planks"
-        },
-        {
-          "id": "minecraft:ladder",
-          "props": {
-            "facing": "east"
-          }
-        }
-      ],
-      [
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
-          }
-        },
-        {
-          "id": "minecraft:spruce_stairs",
-          "props": {
-            "facing": "north",
-            "half": "bottom"
           }
         }
       ],
@@ -939,20 +803,9 @@
         null,
         null,
         null,
-        null,
-        null
-      ],
-      [
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
         {
           "id": "minecraft:stone_bricks"
         },
-        null,
         null
       ],
       [
@@ -1022,31 +875,80 @@
       ],
       [
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
         },
         {
-          "id": "minecraft:spruce_planks"
+          "id": "minecraft:oak_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:glass"
+        },
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:stripped_oak_log",
+          "props": {
+            "axis": "z"
+          }
+        },
+        null,
+        null,
+        null,
+        {
+          "id": "minecraft:glass"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
+        },
+        {
+          "id": "minecraft:oak_planks"
         }
       ],
       [
@@ -1146,10 +1048,218 @@
         null,
         null,
         null,
+        {
+          "id": "minecraft:stone_bricks"
+        },
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
         null,
         null
       ],
       [
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        }
+      ],
+      [
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        },
+        {
+          "id": "minecraft:spruce_planks"
+        }
+      ],
+      [
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "id": "minecraft:spruce_stairs",
+          "props": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        }
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    ],
+    [
+      [
+        null,
         null,
         null,
         null,
@@ -1159,6 +1269,16 @@
         {
           "id": "minecraft:stone_brick_wall"
         },
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
         null,
         null
       ],
@@ -1228,6 +1348,17 @@
             "type": "bottom"
           }
         }
+      ],
+      [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
       ],
       [
         null,
