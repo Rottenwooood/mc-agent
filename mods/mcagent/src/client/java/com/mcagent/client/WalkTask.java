@@ -233,7 +233,7 @@ public final class WalkTask extends ControlTask {
         p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, pitch - p.getXRot())));
         input.move(1.0F, 0.0F);
 
-        boolean stepUp = next.getY() == pblock.getY() + 1 && dy > 0.4 && hd < 1.6;
+        boolean stepUp = dy > 0.4 && dy <= 1.35 && hd < 1.6;
         input.jumping = stepUp && (p.onGround()
                 || inTrap
                 || (allowWater && p.isInWater() && Nav.standable(level, pblock, true)));
