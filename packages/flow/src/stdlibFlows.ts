@@ -33,6 +33,7 @@ export const BLUEPRINT3D: FlowProgram = {
         body: [{
           op: 'branch',
           cond: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } },
+          onUnknown: 'else',
           then: [],
           else: [
             // Candidate scaffolding stands: already-placed solid blueprint cells at or below

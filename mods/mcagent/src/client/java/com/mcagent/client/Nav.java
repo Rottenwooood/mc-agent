@@ -155,7 +155,22 @@ public final class Nav {
             return false;
         }
         VoxelShape floorShape = below.getCollisionShape(level, belowPos);
-        return !floorShape.isEmpty() && floorShape.max(Direction.Axis.Y) <= 1.05;
+        if (floorShape.isEmpty() || floorShape.max(Direction.Axis.Y) > 1.05) {
+            return false;
+        }
+        double widthX = floorShape.max(Direction.Axis.X) - floorShape.min(Direction.Axis.X);
+        double widthZ = floorShape.max(Direction.Axis.Z) - floorShape.min(Direction.Axis.Z);
+        return widthX >= 0.45 && widthZ >= 0.45;
+    }
+
+    /** Exact Y height of the standing surface at {@code feet} (accounts for partial-height blocks). */
+    private static double floorSurfaceY(ClientLevel level, BlockPos feet) {
+        BlockPos belowPos = feet.below();
+        VoxelShape floor = level.getBlockState(belowPos).getCollisionShape(level, belowPos);
+        if (floor.isEmpty()) {
+            return feet.getY();
+        }
+        return belowPos.getY() + floor.max(Direction.Axis.Y);
     }
 
     /** Free of collision and of unsafe fluids (when allowWater=true, only water is passable, never lava). */
@@ -304,6 +319,10 @@ public final class Nav {
                         }
                         boolean nextInWater = canSwim && isWater(level, next);
                         if (dy == 1) {
+                            if (!curClimbable && !curInWater
+                                    && floorSurfaceY(level, next) - floorSurfaceY(level, cur.pos) > 1.25) {
+                                continue;
+                            }
                             if (!clearColumn(level, cur.pos, allowWater, canSwim, lowClearance, allowHazardNext)) {
                                 continue;
                             }

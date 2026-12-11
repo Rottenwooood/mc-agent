@@ -217,6 +217,8 @@ function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext):
     const ys = [...byY.keys()].sort((a, b) => a - b);
     const ordered: Array<{ pos: Vec3; spec: unknown; index: number }> = [];
     let below = new Set<string>();
+    let curX = origin[0];
+    let curZ = origin[2];
     for (const y of ys) {
       const layer = byY.get(y)!;
       const present = new Set<string>();
@@ -243,11 +245,33 @@ function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext):
           }
         }
       }
-      layer.sort((a, b) =>
-        (wave.get(`${a.pos[0]},${a.pos[2]}`) ?? Number.MAX_SAFE_INTEGER)
-          - (wave.get(`${b.pos[0]},${b.pos[2]}`) ?? Number.MAX_SAFE_INTEGER)
-        || Math.hypot(a.pos[0] - origin[0], a.pos[2] - origin[2]) - Math.hypot(b.pos[0] - origin[0], b.pos[2] - origin[2]));
-      ordered.push(...layer);
+      // Group by support wave and chain cells by greedy nearest-neighbor within each wave
+      // so perimeter walls/roofs are built smoothly in a loop instead of ping-ponging across corners.
+      const byWave = new Map<number, Array<{ pos: Vec3; spec: unknown; index: number }>>();
+      for (const c of layer) {
+        const w = wave.get(`${c.pos[0]},${c.pos[2]}`) ?? Number.MAX_SAFE_INTEGER;
+        let bucket = byWave.get(w);
+        if (!bucket) { bucket = []; byWave.set(w, bucket); }
+        bucket.push(c);
+      }
+      for (const w of [...byWave.keys()].sort((a, b) => a - b)) {
+        const rem = byWave.get(w)!.slice();
+        while (rem.length > 0) {
+          let bestIdx = 0;
+          let bestD = Math.hypot(rem[0]!.pos[0] - curX, rem[0]!.pos[2] - curZ);
+          for (let i = 1; i < rem.length; i += 1) {
+            const d = Math.hypot(rem[i]!.pos[0] - curX, rem[i]!.pos[2] - curZ);
+            if (d < bestD - 1e-9) {
+              bestD = d;
+              bestIdx = i;
+            }
+          }
+          const picked = rem.splice(bestIdx, 1)[0]!;
+          ordered.push(picked);
+          curX = picked.pos[0];
+          curZ = picked.pos[2];
+        }
+      }
       below = present;
     }
     return ordered;
