@@ -5,6 +5,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.BitSet;
@@ -55,7 +56,7 @@ final class Surface {
             pos.set(x + minX, y + minY, z + minZ);
             if (!level.isLoaded(pos)) continue;
             BlockState state = level.getBlockState(pos);
-            if (!state.isAir() && (!state.getCollisionShape(level, pos).isEmpty() || state.isSolidRender(level, pos))) continue;
+            if (!state.isAir() && (Block.isShapeFullBlock(state.getCollisionShape(level, pos)) || state.isSolidRender(level, pos))) continue;
             open.set(cell);
             for (Direction dir : DIRECTIONS) {
                 int next = index(x + dir.getStepX(), y + dir.getStepY(), z + dir.getStepZ());

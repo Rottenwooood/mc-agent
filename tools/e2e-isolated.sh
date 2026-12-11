@@ -155,6 +155,12 @@ cmd_up() {
     sleep 1
   done
 
+  # OpenAL on PipeWire may bind the default hardware sink instead of PULSE_SINK;
+  # explicitly move Minecraft's java sink-input(s) onto the isolated null sink so ffmpeg captures game audio.
+  for sid in $(LC_ALL=C pactl list sink-inputs 2>/dev/null | awk '/^Sink Input #/{id=substr($3,2)} /application\.name = "java"/{if(id!="") print id}'); do
+    pactl move-sink-input "$sid" "$SINK_NAME" 2>/dev/null || true
+  done
+
   setup_cmd() {
     "$NODE_BIN" "$REPO/tools/setup-bot.mjs" "$REPO/packages/adapters/mineflayer" cmd "$1"
   }

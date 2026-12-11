@@ -25,7 +25,7 @@ export const BLUEPRINT3D: FlowProgram = {
       invariants: [
         { id: 'hp_safe', when: { op: '>=', args: [{ query: { kind: 'self', field: 'hp' } }, 8] } },
         noHostile,
-        { id: 'no_lava', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] } },
+        { id: 'no_lava', when: { op: '==', args: [{ query: { kind: 'hazard_adjacent', kindFilter: 'lava' } }, false] }, onUnknown: 'ignore' },
       ],
       extraInvariants: { var: 'extraGuards' },
       body: [{
