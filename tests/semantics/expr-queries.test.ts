@@ -245,4 +245,24 @@ describe('QuerySpec observation queries', () => {
       [[0, 0, 0], 2, 0],
     ]);
   });
+
+  it('orders supported cells before overhangs in grid3d_expand y_asc_nearest', () => {
+    // Wall pillar at x=1 (y=0, y=1); overhanging eave at x=0 (y=1) is closer to origin [0,0,0]
+    // but must come AFTER x=1 on y=1 so it has a placed horizontal reference face.
+    const expanded = evalExpr({
+      op: 'grid3d_expand',
+      origin: [0, 0, 0],
+      grid: [
+        [[null, { id: 'minecraft:oak_planks' }]],
+        [[{ id: 'minecraft:spruce_stairs' }, { id: 'minecraft:oak_planks' }]],
+      ],
+      order: 'y_asc_nearest',
+      skipNull: true,
+    }, { store: {} as WorldStore }) as Cell[];
+    expect(expanded.map((c) => c.pos)).toEqual([
+      [1, 0, 0],
+      [1, 1, 0],
+      [0, 1, 0],
+    ]);
+  });
 });

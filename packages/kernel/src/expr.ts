@@ -202,9 +202,55 @@ function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext):
       });
     });
   });
-  if (expr.order === 'y_asc' || expr.order === 'y_asc_nearest') {
+  if (expr.order === 'y_asc') {
     out.sort((a, b) => a.pos[1] - b.pos[1]
       || Math.hypot(a.pos[0] - origin[0], a.pos[2] - origin[2]) - Math.hypot(b.pos[0] - origin[0], b.pos[2] - origin[2]));
+  } else if (expr.order === 'y_asc_nearest') {
+    // Place ground/below-supported cells before horizontally-attached overhangs (eaves, ladders, torches)
+    // on each Y layer via a 4-neighbor support-wave BFS, breaking ties by distance from origin.
+    const byY = new Map<number, Array<{ pos: Vec3; spec: unknown; index: number }>>();
+    for (const cell of out) {
+      let list = byY.get(cell.pos[1]);
+      if (!list) { list = []; byY.set(cell.pos[1], list); }
+      list.push(cell);
+    }
+    const ys = [...byY.keys()].sort((a, b) => a - b);
+    const ordered: Array<{ pos: Vec3; spec: unknown; index: number }> = [];
+    let below = new Set<string>();
+    for (const y of ys) {
+      const layer = byY.get(y)!;
+      const present = new Set<string>();
+      for (const c of layer) present.add(`${c.pos[0]},${c.pos[2]}`);
+      const wave = new Map<string, number>();
+      const queue: Array<[number, number]> = [];
+      for (const c of layer) {
+        const k = `${c.pos[0]},${c.pos[2]}`;
+        if (y === origin[1] || below.has(k)) {
+          wave.set(k, 0);
+          queue.push([c.pos[0], c.pos[2]]);
+        }
+      }
+      for (let head = 0; head < queue.length; head += 1) {
+        const [cx, cz] = queue[head]!;
+        const w = wave.get(`${cx},${cz}`)! + 1;
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          const nx = cx + dx;
+          const nz = cz + dz;
+          const nk = `${nx},${nz}`;
+          if (present.has(nk) && !wave.has(nk)) {
+            wave.set(nk, w);
+            queue.push([nx, nz]);
+          }
+        }
+      }
+      layer.sort((a, b) =>
+        (wave.get(`${a.pos[0]},${a.pos[2]}`) ?? Number.MAX_SAFE_INTEGER)
+          - (wave.get(`${b.pos[0]},${b.pos[2]}`) ?? Number.MAX_SAFE_INTEGER)
+        || Math.hypot(a.pos[0] - origin[0], a.pos[2] - origin[2]) - Math.hypot(b.pos[0] - origin[0], b.pos[2] - origin[2]));
+      ordered.push(...layer);
+      below = present;
+    }
+    return ordered;
   } else if (expr.order === 'y_desc') {
     out.sort((a, b) => b.pos[1] - a.pos[1]);
   }
