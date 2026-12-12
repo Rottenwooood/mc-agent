@@ -1,0 +1,81 @@
+{
+  "title": "mc-agent · Devlog · 容器整理 / 0 号背包可视化 / 熔炉事件监听冶炼",
+  "subtitle": "Gemini 4 Hydrogen (medium)  ·  15 MCP Tools  ·  InventoryScreen Auto-UI + watchId Event Trigger",
+  "defaultPhase": "容器整理与熔炉冶炼",
+  "extraLabel": "SCENARIO",
+  "extraValue": "3 Chests + Furnace",
+  "doneDetail": "全部 3 箱归类 + 0 号背包整理 + 4× 铁锭 watchId 事件唤醒出炉",
+  "doneMilestone": "PASS：容器整理 + 0 号背包可视化 + 熔炉事件监听",
+  "cut": {
+    "skipTools": ["obs.look", "obs.query"],
+    "padBefore": 0.12,
+    "padAfter": 0.22,
+    "openPadAfter": 0.35,
+    "mergeGap": 0.45,
+    "longWaitThresholdSec": 10.0,
+    "longWaitKeepEdgeSec": 3.0,
+    "introLeadSec": 0.7
+  },
+  "annotations": [
+    {
+      "tool": "obs.look",
+      "phase": "阶段 1 · 环境观测",
+      "milestone": "扫描场景：定位 3 个箱子与熔炉"
+    },
+    {
+      "tool": "body.hand",
+      "detailContains": "[2, 120, -2]",
+      "phase": "阶段 1 · 清空北箱物资",
+      "milestone": "打开北箱：取出圆石、牛排、原木、煤炭、铁剑"
+    },
+    {
+      "tool": "body.hand",
+      "detailContains": "[2, 120, 0]",
+      "phase": "阶段 1 · 清空中箱物资",
+      "milestone": "打开中箱：取出粗铁×4、火把×16"
+    },
+    {
+      "tool": "body.hand",
+      "detailContains": "[2, 120, 2]",
+      "beforeSec": 50,
+      "phase": "阶段 2 · 归类存入南箱",
+      "milestone": "打开南箱：集中存入建材与火把"
+    },
+    {
+      "tool": "body.window",
+      "detailContains": "hotbar[0]",
+      "phase": "阶段 2 · 玩家背包 0 号窗可视化整理",
+      "milestone": "0 号背包自动开窗：整理快捷栏装备"
+    },
+    {
+      "tool": "body.window",
+      "detailContains": "hotbar[",
+      "phase": "阶段 2 · 玩家背包 0 号窗可视化整理"
+    },
+    {
+      "tool": "act.work",
+      "detailContains": "smelt_load",
+      "phase": "阶段 3 · 熔炉装料与注册 watchId 监听",
+      "milestone": "熔炉装料点火：自动注册 smelt watchId 监听"
+    },
+    {
+      "tool": "watch",
+      "detailContains": "ids=",
+      "phase": "阶段 3 · watch.await 事件唤醒等待",
+      "milestone": "事件监听等待：不打开熔炉窗口，等待 watchId 触发"
+    },
+    {
+      "tool": "act.work",
+      "detailContains": "smelt_take",
+      "phase": "阶段 4 · 触发唤醒取料与终检",
+      "milestone": "watchId 触发唤醒 → 取出铁锭×4（成就：来硬的）"
+    },
+    {
+      "tool": "body.hand",
+      "detailContains": "[2, 120, 2]",
+      "afterSec": 50,
+      "phase": "阶段 4 · 最终开箱验收",
+      "milestone": "终检南箱：圆石×64 / 原木×16 / 火把×16"
+    }
+  ]
+}

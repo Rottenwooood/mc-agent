@@ -1,0 +1,42 @@
+{
+  "title": "mc-agent · Devlog · 无梯子北欧木架小屋 251 格自主建造",
+  "subtitle": "Gemini 4 Hydrogen (medium)  ·  lib.std.blueprint3d  ·  9×7×8 / 0 Ladders / 251 Blocks",
+  "defaultPhase": "阶段 3 · 多角度环视与室内验收",
+  "extraLabel": "BLOCKS",
+  "extraValue": "251 / 251",
+  "doneDetail": "无梯子北欧木架小屋 251/251 实机建造验收 PASS",
+  "clipStart": 25.0,
+  "clipEnd": 335.0,
+  "flowExpansion": {
+    "outputPath": "output.txt",
+    "toolLabel": "flow.run (blueprint3d)",
+    "minY": 120,
+    "layers": {
+      "120": { "name": "Y=120 地基与前廊台阶", "phase": "阶段 2 · 第 0 层：石砖地基与云杉木地板", "milestone": "启动 lib.std.blueprint3d：9×7×8 无梯子北欧小屋" },
+      "121": { "name": "Y=121 石砖墙裙、门廊立柱与室内家具", "phase": "阶段 2 · 第 1 层：墙裙、工作台/熔炉/箱子/灯笼" },
+      "122": { "name": "Y=122 主动登墙 · 半木框架与透明玻璃窗", "phase": "阶段 2 · 第 2 层：腿高规则登墙 · 橡木墙与玻璃窗", "milestone": "腿高规则主动上墙：无梯子螺旋攀升建第 2 层" },
+      "123": { "name": "Y=123 云杉檐口、圈梁与挑高支撑", "phase": "阶段 2 · 第 3 层：屋檐圈梁与木构框顶" },
+      "124": { "name": "Y=124 下层云杉斜屋顶与阁楼横梁", "phase": "阶段 2 · 第 4 层：斜屋顶楼梯、阁楼窗与挑高梁", "milestone": "登顶屋檐：铺设双坡云杉楼梯屋顶与阁楼横梁" },
+      "125": { "name": "Y=125 上层斜屋顶、屋脊梁与石砖烟囱", "phase": "阶段 2 · 第 5 层：双坡斜屋顶与石砖烟囱" },
+      "126": { "name": "Y=126 云杉屋脊压顶与烟囱顶石墙", "phase": "阶段 2 · 第 6 层：屋脊封顶 · 251/251 完工", "milestone": "251 / 251 格零重试一次建成（终点屋脊 Y=126）" }
+    }
+  },
+  "cut": {
+    "skipTools": ["obs.look", "obs.query"],
+    "padBefore": 0.12,
+    "padAfter": 0.12,
+    "aimHoldSec": 1.15,
+    "mergeGap": 0.45,
+    "introLeadSec": 1.0
+  },
+  "annotations": [
+    { "tool": "obs.look", "beforeSec": 20, "phase": "阶段 1 · 场地与建材核验", "milestone": "开场：扫描草坪平场与 13 种建材" },
+    { "tool": "obs.query", "beforeSec": 20, "phase": "阶段 1 · 场地与建材核验", "extraVal": "0 / 251" },
+    { "tool": "obs.look", "afterSec": 240, "beforeSec": 260, "status": "showcase", "milestone": "机位 1：正面全景（石砖门廊 + 双灯柱）" },
+    { "tool": "obs.look", "afterSec": 260, "beforeSec": 270, "status": "showcase", "milestone": "机位 2：东南 45° 侧景（斜屋顶 + 阁楼窗）" },
+    { "tool": "obs.look", "afterSec": 270, "beforeSec": 282, "status": "showcase", "milestone": "机位 3：西北 45° 背面与石砖烟囱" },
+    { "tool": "obs.look", "afterSec": 282, "status": "showcase", "milestone": "机位 4：步入室内核验家具与挑高梁" },
+    { "tool": "body.motion", "detailContains": "60 ticks", "status": "showcase", "milestone": "正面全景定格展示 (3s)" },
+    { "tool": "obs.query", "afterSec": 295, "phase": "阶段 3 · 验收完成 · PASS", "milestone": "最终盘点：建材净消耗 = 251 / 251" }
+  ]
+}
