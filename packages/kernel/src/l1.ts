@@ -34,6 +34,8 @@ import {
   FAILURE_REASONS,
   isUnknown,
   matchBlockSelector,
+  normalizeExpr,
+  normalizeGuardSpec,
   normalizeId,
   receiptCodeToReason,
   resolveActionBudget,
@@ -771,9 +773,17 @@ export class L1Kernel {
   async awaitWatch(opts: { ids?: string[]; until?: Expr; maxTicks: number; guards?: GuardSpec[] }, signal?: AbortSignal): Promise<ActionResult> {
     if (signal?.aborted) return this.fail('watch.await', 'cancelled', 'watch.await cancelled');
     if (!this.deps.store.isFresh()) return this.fail('watch.await', 'insufficient_evidence', 'observation stale');
+    let until: Expr | undefined;
+    let guards: GuardSpec[] | undefined;
+    try {
+      until = opts.until !== undefined ? normalizeExpr(opts.until, 'until') : undefined;
+      guards = opts.guards?.length ? opts.guards.map((g, i) => normalizeGuardSpec(g, `guards[${i}]`)) : undefined;
+    } catch (e) {
+      return this.fail('watch.await', 'precondition_failed', String((e as Error)?.message ?? e));
+    }
     const scopeId = `watch.await:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-    const pop = opts.guards?.length
-      ? this.deps.guards.pushScope({ id: scopeId, guards: opts.guards })
+    const pop = guards?.length
+      ? this.deps.guards.pushScope({ id: scopeId, guards })
       : undefined;
     const waitAbort = new AbortController();
     const abortReason = (): 'cancelled' | 'guard_tripped' | 'insufficient_evidence' => {
@@ -799,7 +809,7 @@ export class L1Kernel {
       }
     }) : undefined;
     try {
-      const result = await this.deps.watchers.await(opts.until, Math.max(1, opts.maxTicks), opts.ids, {
+      const result = await this.deps.watchers.await(until, Math.max(1, opts.maxTicks), opts.ids, {
         signal: waitAbort.signal,
         interrupted: () => {
           if (waitAbort.signal.aborted) return abortReason();
@@ -810,6 +820,7 @@ export class L1Kernel {
           return undefined;
         },
       });
+      if (result.reason === 'precondition_failed') return this.fail('watch.await', 'precondition_failed', result.detail ?? 'invalid watch.await expression');
       if (result.reason === 'guard_tripped') return this.fail('watch.await', 'guard_tripped', 'guard tripped while waiting');
       if (result.reason === 'cancelled') return this.fail('watch.await', 'cancelled', 'watch.await cancelled');
       if (result.reason === 'insufficient_evidence') return this.fail('watch.await', 'insufficient_evidence', 'observation stale while waiting');

@@ -702,6 +702,33 @@ describe('L1Kernel', () => {
     world.store.stop();
   });
 
+  it('rejects malformed watch.await until and watch.add expressions immediately without hanging', async () => {
+    const world = await boot();
+    const runtime = new KernelRuntime({ store: world.store, body: world.body });
+    runtime.start();
+    const started = Date.now();
+    const malformed = { op: 'const', value: false } as unknown as Expr;
+    const awaited = await runtime.l1.awaitWatch({ maxTicks: 100, until: malformed });
+    expect(awaited.controlStatus).toBe('blocked');
+    expect(awaited.reason).toBe('precondition_failed');
+    expect(awaited.reasonDetail).toContain('reserved expression key mixed with value');
+    expect(Date.now() - started).toBeLessThan(200);
+
+    const added = runtime.l1.addWatch('bad-pred', { kind: 'predicate', predicate: malformed });
+    expect(added.controlStatus).toBe('blocked');
+    expect(added.reason).toBe('precondition_failed');
+    expect(runtime.watchers.has('bad-pred')).toBe(false);
+
+    // Direct WatcherManager.await fallback must also settle on malformed expressions instead of hanging.
+    const directPromise = runtime.watchers.await(malformed, 100);
+    world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState() });
+    const direct = await directPromise;
+    expect(direct.reason).toBe('precondition_failed');
+    runtime.stop();
+    world.bus.stop();
+    world.store.stop();
+  });
+
   it('aborts an attached lease when the observation freshness deadline expires', async () => {
     const world = await boot({ freshnessMs: 80 });
     const guards = new GuardEngine(world.store, world.lease);

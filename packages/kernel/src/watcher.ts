@@ -1,7 +1,7 @@
 // Background watcher manager (spec §6.1-5): predicate/timer/at_tick/any_of,
 // notify mailbox or P2 preemption. Predicate unknown never fires.
 
-import type { Expr, OrdinaryWatchSpec } from '@mc-agent/schema';
+import { normalizeExpr, type Expr, type OrdinaryWatchSpec } from '@mc-agent/schema';
 import type { WorldStore } from '@mc-agent/world/v2';
 import type { AlertMailbox } from './alerts.js';
 import { evalExpr, evalTri } from './expr.js';
@@ -33,10 +33,31 @@ function flattenLeaves(spec: OrdinaryWatchSpec): OrdinaryWatchSpec[] {
   return spec.branches.flatMap((branch) => flattenLeaves(branch));
 }
 
+function normalizeWatchSpec(spec: OrdinaryWatchSpec, path = 'spec'): OrdinaryWatchSpec {
+  switch (spec.kind) {
+    case 'predicate':
+      return { ...spec, predicate: normalizeExpr(spec.predicate, `${path}.predicate`) };
+    case 'timer':
+      return typeof spec.afterTicks === 'number'
+        ? spec
+        : { ...spec, afterTicks: normalizeExpr(spec.afterTicks, `${path}.afterTicks`) };
+    case 'at_tick':
+      return typeof spec.serverTick === 'number'
+        ? spec
+        : { ...spec, serverTick: normalizeExpr(spec.serverTick, `${path}.serverTick`) };
+    case 'any_of':
+      return {
+        ...spec,
+        branches: spec.branches.map((branch, i) => normalizeWatchSpec(branch, `${path}.branches[${i}]`)),
+      };
+  }
+}
+
 export interface AwaitResult {
   matched: boolean;
   ticks: number;
-  reason: 'matched' | 'budget_exceeded' | 'cancelled' | 'guard_tripped' | 'insufficient_evidence';
+  reason: 'matched' | 'budget_exceeded' | 'cancelled' | 'guard_tripped' | 'insufficient_evidence' | 'precondition_failed';
+  detail?: string;
 }
 
 export interface AwaitOptions {
@@ -94,16 +115,17 @@ export class WatcherManager {
     trigger: WatchTrigger = 'edge',
   ): WatchDescription {
     if (this.watches.has(id)) throw new Error(`watch already exists: ${id}`);
-    const record: WatchDescription = { id, spec, policy, once, trigger, createdAtTick: this.store.serverTick, fired: false };
+    const normalizedSpec = normalizeWatchSpec(spec);
+    const record: WatchDescription = { id, spec: normalizedSpec, policy, once, trigger, createdAtTick: this.store.serverTick, fired: false };
     // Arm edge watchers at their current level so an already-true condition waits for a
     // rising transition. Level watchers and timer/at_tick stay unarmed and fire immediately
     // if already satisfied.
     const arm = trigger !== 'level';
-    record.lastValue = !arm || spec.kind === 'timer' || spec.kind === 'at_tick'
+    record.lastValue = !arm || normalizedSpec.kind === 'timer' || normalizedSpec.kind === 'at_tick'
       ? undefined
-      : this.evaluateSpec(spec, record, this.store.serverTick);
-    if (spec.kind === 'any_of') {
-      record.lastBranches = flattenLeaves(spec).map((branch) =>
+      : this.evaluateSpec(normalizedSpec, record, this.store.serverTick);
+    if (normalizedSpec.kind === 'any_of') {
+      record.lastBranches = flattenLeaves(normalizedSpec).map((branch) =>
         !arm || branch.kind === 'timer' || branch.kind === 'at_tick'
           ? undefined
           : this.evaluateSpec(branch, record, this.store.serverTick));
@@ -176,9 +198,18 @@ export class WatcherManager {
           done(stop);
           return;
         }
-        if (until !== undefined && evalTri(until, { store: this.store }) === true) {
-          done({ matched: true, ticks, reason: 'matched' });
-          return;
+        if (until !== undefined) {
+          let matched = false;
+          try {
+            matched = evalTri(until, { store: this.store }) === true;
+          } catch (e) {
+            done({ matched: false, ticks, reason: 'precondition_failed', detail: String((e as Error)?.message ?? e) });
+            return;
+          }
+          if (matched) {
+            done({ matched: true, ticks, reason: 'matched' });
+            return;
+          }
         }
         if (watched && known) {
           for (const id of watched) {
