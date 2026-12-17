@@ -56,11 +56,8 @@ export async function withArena(backend, run, { activationThresholds, cutSse } =
 
     const joined = await admin.session.join();
     assert(joined.accepted, `fixture operator join failed: ${joined.detail ?? joined.code}`);
-    const actionsPath = join(dir, 'actions.json');
-    if (activationThresholds) await writeFile(actionsPath, JSON.stringify({ thresholds: activationThresholds, actions: [] }));
-    const skillsPath = join(dir, 'skills.json');
     const startRuntime = async () => {
-      runtime = new ResidentRuntime(world, body, { username, autoJoin: false, actionsPath, skillsPath });
+      runtime = new ResidentRuntime(world, body, { username, autoJoin: false, dataDir: dir });
       let streaming = false;
       const detach = runtime.eventBus.on('self_tick', () => { streaming = true; });
       try {
@@ -148,11 +145,12 @@ export async function withArena(backend, run, { activationThresholds, cutSse } =
       await startRuntime();
       return bridge();
     };
-    const readPersistedSkills = async () => JSON.parse(await readFile(skillsPath, 'utf8')).skills;
-    await run({ backend, body, operator: admin, world, username, get store() { return runtime.worldStore; },
+    const readPersistedKnowledge = async () => JSON.parse(await readFile(join(dir, 'global', 'knowledge.json'), 'utf8')).entries;
+    const readPersistedFlows = async () => JSON.parse(await readFile(join(dir, 'global', 'flows.json'), 'utf8')).flows;
+    await run({ backend, body, operator: admin, world, username, runtime, dir, get store() { return runtime.worldStore; },
       get lease() { return runtime.kernel.lease; }, get flowEvaluator() { return runtime.flow; },
       block, count, snapshot, call, reset, equip, commands, verify, verifyBlock, watchBlocks, watchEvents,
-      activeStep, bridge, readPersistedSkills, restartRuntime, stream });
+      activeStep, bridge, readPersistedKnowledge, readPersistedFlows, restartRuntime, stream });
   } finally {
     await admin.session.leave();
     try {

@@ -246,6 +246,16 @@ describe('QuerySpec observation queries', () => {
     ]);
   });
 
+  it('orders a side reference before a top slab even when the floor extends underneath both', () => {
+    const stone = { id: 'minecraft:stone' };
+    const slab = { id: 'minecraft:stone_slab', props: { type: 'top' } };
+    const cells = evalExpr({
+      op: 'grid3d_expand', origin: [0, 0, 0], order: 'y_asc_nearest',
+      grid: [[[stone, stone]], [[stone, slab]]],
+    }, { store: {} as WorldStore }) as Cell[];
+    expect(cells.map((c) => c.pos)).toEqual([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]);
+  });
+
   it('orders supported cells before overhangs in grid3d_expand y_asc_nearest', () => {
     // Wall pillar at x=1 (y=0, y=1); overhanging eave at x=0 (y=1) is closer to origin [0,0,0]
     // but must come AFTER x=1 on y=1 so it has a placed horizontal reference face.

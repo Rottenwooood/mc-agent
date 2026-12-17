@@ -22,6 +22,10 @@ export const MOTION_STREAM_GRACE_MS = 600;
 export interface MotionChunk {
   ticks: number;
   keys: ControlFlags;
+  aim?: { pos: Vec3 } | { entityId: number };
+  slot?: number;
+  /** Trigger a fresh click on the first tick, then release. */
+  press?: boolean;
   yawDelta?: number;
   pitchDelta?: number;
   hand?: 'none' | 'attack' | 'use';
@@ -64,6 +68,22 @@ export interface BodyState {
 
 export interface AbortOpts {
   signal?: AbortSignal;
+}
+
+export type AimMode = 'center' | 'lead';
+
+export interface TrackAimOpts extends AbortOpts {
+  aimMode?: AimMode;
+  projectileSpeed?: number;
+  gravity?: number;
+}
+
+export type HoldAimTarget =
+  | { entityId: number; aimMode?: AimMode; projectileSpeed?: number; gravity?: number }
+  | { pos: Vec3 };
+
+export interface HoldOpts extends AbortOpts {
+  aim?: HoldAimTarget;
 }
 
 /** Window actions bind the menu identity they were authorized against at the execution point. */
@@ -198,8 +218,8 @@ export interface BodyPort {
     stream?(request: MotionStreamRequest, opts: AbortOpts): Promise<Receipt>;
     /** Pure walking: canDig=false, canPlace=false; fails fast with no_path. */
     walk(pos: Vec3, opts: WalkOptions): Promise<Receipt>;
-    /** 20Hz closed-loop aim at the entity centre; ends on maxTicks, target loss, signal or stop(). */
-    track(entityId: number, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
+    /** 20Hz closed-loop aim at entity centre or predicted intercept; ends on maxTicks, target loss, signal or stop(). */
+    track(entityId: number, maxTicks: number, opts?: TrackAimOpts): Promise<Receipt>;
     /** Highest priority 1-tick hard stop: keys, pathing, digging, item use, pending tasks. */
     stop(): Promise<void>;
   };
@@ -210,7 +230,7 @@ export interface BodyPort {
     useBlock(pos: Vec3, face: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean } & AbortOpts): Promise<Receipt>;
     useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean } & AbortOpts): Promise<Receipt>;
     attack(entityId: number): Promise<Receipt>;
-    hold(hand: Hand, maxTicks: number, opts?: AbortOpts): Promise<Receipt>;
+    hold(hand: Hand, maxTicks: number, opts?: HoldOpts): Promise<Receipt>;
   };
   // 1:1 vanilla container protocol. Ordinary slots wait at most 1 tick; result slots wait for an update or time out.
   // Authoritative confirmation comes from the server window_changed / inventory_changed frames (spec §2.1-6).

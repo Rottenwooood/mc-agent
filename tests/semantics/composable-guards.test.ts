@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ActionResult, MaybeFact, Vec3, WorldSnapshot } from '@mc-agent/schema';
-import { ActionLibrary } from '@mc-agent/knowledge';
+import { FlowLibrary } from '@mc-agent/knowledge';
 import { EventBus, WorldStore } from '@mc-agent/world/v2';
 import { KernelRuntime, evalExpr, evalTri } from '@mc-agent/kernel';
 import { FlowEvaluator, KernelActionInvoker, STDLIB_FLOWS, STDLIB_GUARDS } from '@mc-agent/flow';
@@ -115,7 +115,7 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
     }
     await store.bootstrap();
 
-    const lib = new ActionLibrary();
+    const lib = new FlowLibrary();
     lib.installBuiltinGuard(STDLIB_GUARDS['lib.guard.cliff_ahead']);
 
     const tightCliff = lib.resolveGuard({ ref: 'lib.guard.cliff_ahead', params: { facing: 'east', maxDrop: 2, ahead: 1 } });
@@ -126,10 +126,8 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
   });
 
   it('halts act__nav cleanly on mode:"halt" guard and interrupts on mode:"trip" guard', async () => {
-    const actionsPath = `/tmp/opencode/cg-nav-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/cg-nav-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/cg-nav-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
 
     let tick = 100;
     const inv = [{ invSlot: 0, item: 'minecraft:stone', count: 4 }];
@@ -155,7 +153,7 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
     };
     const body = new FakeBodyPort();
     body.holdOpen = true;
-    const runtime = new ResidentRuntime(fakeWorld, body, { username: 'Bot', actionsPath, skillsPath, autoJoin: false, survivalRules: [] });
+    const runtime = new ResidentRuntime(fakeWorld, body, { username: 'Bot', dataDir, autoJoin: false, survivalRules: [] });
     await runtime.start();
     try {
       // 1. Clean halt when coal ore becomes exposed mid-walk.
@@ -206,16 +204,13 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
       body.release();
       stream.end();
       await runtime.stop();
-      rmSync(actionsPath, { force: true });
-      rmSync(skillsPath, { force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
   it('continues outer sequential Flow after a nested guard(mode:"halt") stops its inner loop', async () => {
-    const actionsPath = `/tmp/opencode/cg-flow-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/cg-flow-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/cg-flow-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
 
     let tick = 100;
     const inv = [{ invSlot: 0, item: 'minecraft:stone', count: 4 }];
@@ -239,10 +234,10 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
     };
     const body = new FakeBodyPort();
     body.holdOpen = true;
-    const runtime = new ResidentRuntime(fakeWorld, body, { username: 'Bot', actionsPath, skillsPath, autoJoin: false, survivalRules: [] });
+    const runtime = new ResidentRuntime(fakeWorld, body, { username: 'Bot', dataDir, autoJoin: false, survivalRules: [] });
     await runtime.start();
     try {
-      // Custom guard defined via flow__lib (immediate activation, no 3-run gate!) and referenced in sequential flow.
+      // Custom guard defined via flow__lib (immediate session activation) and referenced in sequential flow.
       const defGuard = await runtime.call('flow__lib', {
         op: 'define',
         args: {
@@ -256,9 +251,9 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
             },
           },
         },
-      }) as ActionResult & { data?: { status?: string } };
+      }) as ActionResult & { data?: { scope?: string } };
       expect(defGuard.effectStatus).toBe('pass');
-      expect(defGuard.data?.status).toBe('active');
+      expect(defGuard.data?.scope).toBe('session');
 
       const program = {
         steps: [
@@ -291,8 +286,7 @@ describe('Composable guards, Kleene quantifiers, TagSelector, and watch trigger'
       body.release();
       stream.end();
       await runtime.stop();
-      rmSync(actionsPath, { force: true });
-      rmSync(skillsPath, { force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 

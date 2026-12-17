@@ -1,0 +1,98 @@
+{
+  "name": "timber_cottage",
+  "palette": {
+    "S": "stone_bricks",
+    "W": "spruce_planks",
+    "L": "spruce_log",
+    "P": "oak_planks",
+    "G": "glass",
+    "E": "spruce_stairs[facing=east,half=bottom]",
+    "V": "spruce_stairs[facing=west,half=bottom]",
+    "R": "spruce_slab[type=bottom]",
+    "D": "stone_brick_slab[type=bottom]",
+    "F": "oak_fence",
+    "A": "lantern",
+    "C": "crafting_table",
+    "U": "furnace[facing=south]",
+    "H": "chest[facing=south]"
+  },
+  "layers": [
+    [
+      ".......",
+      ".SSSSS.",
+      ".SWWWS.",
+      ".SWWWS.",
+      ".SWWWS.",
+      ".SWWWS.",
+      ".SWWWS.",
+      ".SSSSS.",
+      "..SDS.."
+    ],
+    [
+      ".......",
+      ".LSSSL.",
+      ".SCUHS.",
+      ".S...S.",
+      ".S...S.",
+      ".S...S.",
+      ".S...S.",
+      ".LP.PL.",
+      "..F.F.."
+    ],
+    [
+      ".......",
+      ".LPGPL.",
+      ".P...P.",
+      ".G...G.",
+      ".P...P.",
+      ".G...G.",
+      ".P...P.",
+      ".LP.PL.",
+      "..A.A.."
+    ],
+    [
+      ".......",
+      "ELPPPLV",
+      "EPWWWPV",
+      "EPWWWPV",
+      "EPWWWPV",
+      "EPWWWPV",
+      "EPWWWPV",
+      "ELPPPLV",
+      "......."
+    ],
+    [
+      ".......",
+      ".EPGPV.",
+      ".EW.WV.",
+      ".EW.WV.",
+      ".EW.WV.",
+      ".EW.WV.",
+      ".EW.WV.",
+      ".EPGPV.",
+      "......."
+    ],
+    [
+      ".......",
+      "..EPV..",
+      "..EWV..",
+      "..EWV..",
+      "..EWV..",
+      "..EWV..",
+      "..EWV..",
+      "..EPV..",
+      "......."
+    ],
+    [
+      ".......",
+      "...R...",
+      "...R...",
+      "...R...",
+      "...R...",
+      "...R...",
+      "...R...",
+      "...R...",
+      "......."
+    ]
+  ]
+}

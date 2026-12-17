@@ -1,0 +1,41 @@
+{
+  "title": "mc-agent · Devlog · L4 重构实机测试 (DeepSeek V4.1 Flash)",
+  "subtitle": "不时停 · 固定 16 MCP 工具 · SQLite 图文记忆 + 全局经验 + 实时思考打断 · 随机种子 441255",
+  "defaultPhase": "阶段 1 · 开局侦察与 L4 规划",
+  "extraLabel": "SEED",
+  "extraValue": "441255",
+  "doneDetail": "17 分钟 0 死亡挖钻 + 自主沉淀 3 条跨局经验 + 异步建造丛林小屋（遇门放置 corner case）",
+  "doneMilestone": "L4 + 实时打断全链路实机测试收尾",
+  "cut": {
+    "skipTools": [],
+    "padBefore": 0.25,
+    "padAfter": 0.30,
+    "mergeGap": 1.0,
+    "longWaitThresholdSec": 999999.0,
+    "introLeadSec": 1.0
+  },
+  "annotations": [
+    { "beforeSec": 90, "phase": "阶段 1 · 开局侦察与 L4 策略入库" },
+    { "afterSec": 90, "beforeSec": 350, "phase": "阶段 2 · 伐木采石与石器成型" },
+    { "afterSec": 350, "beforeSec": 640, "phase": "阶段 3 · 挖铁炼铁与合成铁镐" },
+    { "afterSec": 640, "beforeSec": 1040, "phase": "阶段 4 · 阶梯下矿与垫方块挖钻" },
+    { "afterSec": 1040, "beforeSec": 1520, "phase": "阶段 5 · 洞穴脱困与实时思考打断" },
+    { "afterSec": 1520, "beforeSec": 1825, "phase": "阶段 6 · 备齐小屋建材与蓝图自检" },
+    { "afterSec": 1825, "beforeSec": 1910, "phase": "阶段 7 · 异步建屋、并发沉淀知识与门失败" },
+    { "afterSec": 1910, "phase": "阶段 8 · 夜间防卫战与实时打断抢占" },
+    { "idx": 1, "milestone": "竹丛林随机开局：加载 16 工具与环境侦察" },
+    { "idx": 3, "milestone": "读取只读 knowledge(op=spec) Flow IR 规范" },
+    { "atSec": 263, "toleranceSec": 8, "milestone": "达成成就 [Stone Age]：采石开局" },
+    { "atSec": 345, "toleranceSec": 8, "milestone": "达成成就 [Getting an Upgrade]：石镐成型" },
+    { "idx": 89, "milestone": "达成成就 [Isn't It Iron Pick]：熔炉炼铁合成铁镐" },
+    { "idx": 106, "milestone": "lib.std.staircase_down 阶梯深入繁茂洞穴" },
+    { "idx": 111, "milestone": "悬空钻石矿首次掉落空腔，现场改策略垫圆石接物" },
+    { "idx": 131, "milestone": "达成成就 [Diamonds!]：17 分钟 0 死亡入手钻石！" },
+    { "atSec": 1332, "toleranceSec": 10, "milestone": "实时思考打断触发：watch hostile_near_stop 抢占接管" },
+    { "idx": 212, "milestone": "obs__query(blueprint) 7×7×5 丛林小屋四视图与 BOM 验料通过" },
+    { "idx": 213, "milestone": "flow__run(blueprint3d, async:true) 后台并发建屋启动" },
+    { "idx": 214, "milestone": "建屋并发期间自主沉淀 3 条跨局实战经验到 global/knowledge.json" },
+    { "idx": 215, "milestone": "watch(await, jobId) 汇合：建完地基/墙/熔炉（53格），放门时触发 corner case" },
+    { "atSec": 1913, "toleranceSec": 10, "milestone": "夜间遇蜘蛛/僵尸围攻：实时打断 + overrideReflex 战斗反杀 [Monster Hunter]" }
+  ]
+}

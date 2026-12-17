@@ -1,4 +1,4 @@
-// Resident <-> bridge wire protocol (newline-delimited JSON over a Unix socket).
+// Resident <-> bridge/plugin wire protocol (newline-delimited JSON over a Unix socket).
 
 export function socketPath(): string {
   return process.env.MCAGENT_SOCK ?? '/tmp/opencode/mc-agent.sock';
@@ -22,7 +22,25 @@ export interface CancelReq {
   targetId: number;
 }
 
-export type Req = ListReq | CallReq | CancelReq;
+export interface AckInterruptReq {
+  id: number;
+  op: 'ack_interrupt';
+  captureFrame?: boolean;
+}
+
+export interface L4BriefReq {
+  id: number;
+  op: 'l4_brief';
+  includeSession?: boolean;
+}
+
+export interface SessionResetReq {
+  id: number;
+  op: 'session_reset';
+  sessionId?: string;
+}
+
+export type Req = ListReq | CallReq | CancelReq | AckInterruptReq | L4BriefReq | SessionResetReq;
 
 export interface ToolSummary {
   name: string;
@@ -49,11 +67,37 @@ export interface ErrRes {
   error: string;
 }
 
-export type Res = ListRes | CallRes | ErrRes;
+export interface AckInterruptRes {
+  id: number;
+  ok: true;
+  tick: number;
+  reflexActive: boolean;
+  framePath?: string;
+}
+
+export interface L4BriefRes {
+  id: number;
+  ok: true;
+  brief: import('./runtime.js').L4Brief;
+}
+
+export interface SessionResetRes {
+  id: number;
+  ok: true;
+  flowsCleared: number;
+  guardsCleared: number;
+}
+
+export type Res = ListRes | CallRes | AckInterruptRes | L4BriefRes | SessionResetRes | ErrRes;
 
 /** Server-initiated (resident → bridge): the tool list changed; re-list and notify the client. */
 export interface ToolsChangedMsg {
   op: 'tools_changed';
 }
 
-export type ResidentMsg = Res | ToolsChangedMsg | { op: 'progress'; id: number };
+export interface RuntimeEventMsg {
+  op: 'event';
+  event: import('./runtime.js').RuntimeEvent;
+}
+
+export type ResidentMsg = Res | ToolsChangedMsg | RuntimeEventMsg | { op: 'progress'; id: number };

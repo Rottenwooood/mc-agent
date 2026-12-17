@@ -54,6 +54,8 @@ public final class WalkTask extends ControlTask {
     private int recomputes;
     private int settle;
     private int doorCooldown;
+    private Vec3 progressAnchor;
+    private int progressTicks;
 
     public WalkTask(Minecraft mc, ControlledInput input, String label, long budgetMs,
                     GoalSource goal, double range, int maxNodes, long thinkTimeoutMs,
@@ -136,6 +138,8 @@ public final class WalkTask extends ControlTask {
                     maxDrop, allowWater, allowSwim, lowClearance, this::cancelled, timedOut);
             index = 0;
             nodeTicks = 0;
+            progressAnchor = p.position();
+            progressTicks = 0;
             if (cancelled()) {
                 input.reset();
                 p.setSprinting(false);
@@ -155,9 +159,46 @@ public final class WalkTask extends ControlTask {
             }
         }
 
+        // Skip backwards steps: if already past path[index] on the same Y and closer to path[index+1], advance immediately.
+        while (index + 1 < path.size() && p.onGround()) {
+            BlockPos curNode = path.get(index);
+            BlockPos nextNode = path.get(index + 1);
+            if (curNode.getY() != nextNode.getY() || Math.abs(p.getY() - curNode.getY()) > 0.5) break;
+            double dPlayerNext = Math.hypot((nextNode.getX() + 0.5) - p.getX(), (nextNode.getZ() + 0.5) - p.getZ());
+            double dNodeNext = Math.hypot(nextNode.getX() - curNode.getX(), nextNode.getZ() - curNode.getZ());
+            double dPlayerCur = Math.hypot((curNode.getX() + 0.5) - p.getX(), (curNode.getZ() + 0.5) - p.getZ());
+            if (dPlayerNext < dNodeNext - 0.15 && dPlayerCur < 1.25) {
+                noteMoved();
+                index++;
+                nodeTicks = 0;
+                progressAnchor = p.position();
+                progressTicks = 0;
+            } else {
+                break;
+            }
+        }
+
         BlockPos next = path.get(index);
-        double dx = (next.getX() + 0.5) - p.getX();
-        double dz = (next.getZ() + 0.5) - p.getZ();
+        boolean isLastNode = index == path.size() - 1;
+        double aimX = next.getX() + 0.5;
+        double aimZ = next.getZ() + 0.5;
+        // If the final node sits right on the continuous `range` boundary (e.g. target is a solid
+        // chest/ore next to `next`), bias the aim slightly within `next` toward `target` so the
+        // player settles safely inside `range` instead of oscillating across the boundary.
+        if (isLastNode && range > 0.0) {
+            double tdx = (target.getX() + 0.5) - aimX;
+            double tdz = (target.getZ() + 0.5) - aimZ;
+            double tdy = target.getY() - next.getY();
+            double centerDist = Math.sqrt(tdx * tdx + tdy * tdy + tdz * tdz);
+            double horizT = Math.hypot(tdx, tdz);
+            if (centerDist > range - 0.18 && horizT > 1e-3) {
+                double shift = Math.min(0.24, Math.max(0.0, centerDist - (range - 0.18)));
+                aimX += (tdx / horizT) * shift;
+                aimZ += (tdz / horizT) * shift;
+            }
+        }
+        double dx = aimX - p.getX();
+        double dz = aimZ - p.getZ();
         double hd = Math.hypot(dx, dz);
         double dy = next.getY() - p.getY();
 
@@ -184,18 +225,43 @@ public final class WalkTask extends ControlTask {
             noteMoved();
             index++;
             nodeTicks = 0;
+            progressAnchor = p.position();
+            progressTicks = 0;
             return false;
         }
 
-        int stuckBudget = inTrap ? 240 : 120;
-        if (++nodeTicks > stuckBudget) {
+        // Oscillation / lack-of-progress detector: catch ping-ponging within 35 ticks (~1.75s)
+        // instead of spinning at one spot for 120 ticks x 5 recomputes.
+        if (progressAnchor == null) {
+            progressAnchor = p.position();
+            progressTicks = 0;
+        }
+        progressTicks++;
+        int progressWindow = (inTrap || climbingMode) ? 90 : 35;
+        boolean oscillating = false;
+        if (progressTicks >= progressWindow) {
+            double netMoved = p.position().distanceTo(progressAnchor);
+            if (netMoved < 0.25) {
+                oscillating = true;
+            } else {
+                progressAnchor = p.position();
+                progressTicks = 0;
+            }
+        }
+
+        int stuckBudget = inTrap ? 200 : 80;
+        if (++nodeTicks > stuckBudget || oscillating) {
             nodeTicks = 0;
+            progressTicks = 0;
+            progressAnchor = p.position();
             recomputes++;
             path = List.of();
             input.reset();
             p.setSprinting(false);
-            if (recomputes > 4) {
-                complete(Wire.rejected("stalled: could not reach target"));
+            if (recomputes > 3) {
+                complete(Wire.rejected(oscillating
+                        ? "stalled: oscillating near " + pblock.getX() + "," + pblock.getY() + "," + pblock.getZ()
+                        : "stalled: could not reach target"));
                 return true;
             }
             return false;
@@ -227,11 +293,21 @@ public final class WalkTask extends ControlTask {
         float pitch = lowClearance
                 ? 0.0F
                 : (float) -Math.toDegrees(Math.atan2(ahead.getY() - p.getY() - 0.25, lookDist));
-        if (hd > 0.05) {
+        if (hd > 0.06) {
             p.setYRot((float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
         }
         p.setXRot(p.getXRot() + Math.max(-MAX_PITCH_STEP, Math.min(MAX_PITCH_STEP, pitch - p.getXRot())));
-        input.move(1.0F, 0.0F);
+
+        // Damp throttle near the final target to prevent overshoot and 180-degree ping-ponging.
+        float forwardThrottle;
+        if (isLastNode && hd < 0.08 && Math.abs(dy) < 0.5) {
+            forwardThrottle = 0.0F;
+        } else if (isLastNode && hd < 0.70) {
+            forwardThrottle = (float) Math.max(0.28, hd / 0.70);
+        } else {
+            forwardThrottle = 1.0F;
+        }
+        input.move(forwardThrottle, 0.0F);
 
         boolean stepUp = dy > 0.4 && dy <= 1.35 && hd < 1.6;
         input.jumping = stepUp && (p.onGround()
@@ -240,9 +316,22 @@ public final class WalkTask extends ControlTask {
         input.shiftKeyDown = false;
         boolean inFluid = !level.getBlockState(pblock).getFluidState().isEmpty();
         boolean approachingClimbable = Nav.isClimbable(level, next) || Nav.isClimbable(level, pblock);
-        boolean hasRunway = (path.size() - index) >= 2 || Nav.dist3(pblock, target) >= 2.0;
+        boolean hasRunway = (path.size() - index) >= 2 && (!isLastNode || hd >= 1.5);
+        boolean steppingDown = dy < -0.35;
+        boolean sharpTurn = false;
+        if (index + 1 < path.size() && hd < 1.2) {
+            BlockPos afterNext = path.get(index + 1);
+            double ndx = (afterNext.getX() + 0.5) - aimX;
+            double ndz = (afterNext.getZ() + 0.5) - aimZ;
+            double nLen = Math.hypot(ndx, ndz);
+            if (hd > 0.1 && nLen > 0.1) {
+                double cos = (dx * ndx + dz * ndz) / (hd * nLen);
+                sharpTurn = cos < 0.35;
+            }
+        }
         p.setSprinting(allowSprint && !inFluid && !inTrap && !lowClearance && !approachingClimbable
-                && !input.jumping && dy <= 0.1 && hasRunway && p.onGround()
+                && !input.jumping && !steppingDown && !sharpTurn && forwardThrottle >= 0.99F
+                && dy <= 0.1 && hasRunway && p.onGround()
                 && p.getFoodData().getFoodLevel() > 6);
         return false;
     }

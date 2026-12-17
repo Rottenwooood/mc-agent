@@ -217,7 +217,7 @@ export const inv = [
     });
   } },
   { id: 'INV-17', title: 'Collect skips enclosed drops and still picks up reachable ones', async run(a) {
-    await a.commands('fill 1 180 -1 3 184 2 minecraft:stone', 'fill 2 180 0 2 182 1 minecraft:air');
+    await a.commands('fill 1 180 -1 3 184 2 minecraft:glass', 'fill 2 180 0 2 182 1 minecraft:air');
     await withDrops(a, [[2.5, 0.5, 'flint', 3], [2.5, 1.5, 'stick', 4], [0.5, 4.5, 'paper', 2], [0.5, 6.5, 'string', 5]], async () => {
       const result = await a.call('act__inv', 'collect', { radius: 7 });
       resultIs(result, 'pass');

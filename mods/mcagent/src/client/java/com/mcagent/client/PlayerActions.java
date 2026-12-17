@@ -8,6 +8,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -33,6 +34,7 @@ public final class PlayerActions {
     private long streamTailUntil;
     private String streamHand = "none";
     private BlockPos streamDig;
+    private boolean streamUseDone;
 
     private static final int DEFAULT_MAX_NODES = 20000;
     private static final int MAX_NODES_LIMIT = 60000;
@@ -148,6 +150,7 @@ public final class PlayerActions {
         streamTailUntil = 0;
         streamHand = "none";
         streamDig = null;
+        streamUseDone = false;
         input.reset();
         LocalPlayer p = mc.player;
         if (p != null) {
@@ -182,7 +185,7 @@ public final class PlayerActions {
     public ControlTask streamTask(JsonObject args) {
         dismissInventoryScreen();
         JsonArray chunks = args.getAsJsonArray("chunks");
-        if (chunks == null || chunks.isEmpty() || chunks.size() > 16) throw new IllegalArgumentException("invalid motion chunks");
+        if (chunks == null || chunks.isEmpty() || chunks.size() > 80) throw new IllegalArgumentException("invalid motion chunks");
         int total = 0;
         for (var raw : chunks) {
             int n = raw.getAsJsonObject().get("ticks").getAsInt();
@@ -216,10 +219,33 @@ public final class PlayerActions {
                 input.jumping = down(keys, "jump");
                 input.shiftKeyDown = down(keys, "sneak");
                 p.setSprinting(down(keys, "sprint"));
+                if (chunk.has("slot")) p.getInventory().selected = chunk.get("slot").getAsInt();
+                if (chunk.has("aim")) {
+                    JsonObject aim = chunk.getAsJsonObject("aim");
+                    if (aim.has("entityId")) {
+                        Entity target = entityById(aim.get("entityId").getAsInt());
+                        if (target == null || !target.isAlive()) {
+                            stopMotion();
+                            complete(Wire.rejected("out_of_reach", "stream target unavailable"));
+                            return true;
+                        }
+                        aimAtEntity(p, target, false, 0, 0);
+                    } else {
+                        Vec3 target = readVec3(aim, "pos");
+                        Aim.look(p, target.x, target.y, target.z);
+                    }
+                }
                 if (chunk.has("yawDelta")) p.setYRot(p.getYRot() + chunk.get("yawDelta").getAsFloat() / ticks);
                 if (chunk.has("pitchDelta")) p.setXRot(net.minecraft.util.Mth.clamp(
                         p.getXRot() + chunk.get("pitchDelta").getAsFloat() / ticks, -90, 90));
-                streamHand(p, chunk.has("hand") ? chunk.get("hand").getAsString() : "none");
+                boolean press = down(chunk, "press");
+                String hand = press && elapsed > 0 ? "none" : optStr(chunk, "hand", "none");
+                if (press && elapsed == 0) streamHand(p, "none");
+                if ("use".equals(hand)) {
+                    p.connection.send(new ServerboundMovePlayerPacket.Rot(p.getYRot(), p.getXRot(), p.onGround()));
+                }
+                streamHand(p, hand);
+                markProgress();
                 if (++elapsed == ticks) {
                     elapsed = 0;
                     index++;
@@ -251,7 +277,26 @@ public final class PlayerActions {
             if ("use".equals(streamHand) && p.isUsingItem()) mc.gameMode.releaseUsingItem(p);
             if ("attack".equals(streamHand)) mc.gameMode.stopDestroyBlock();
             streamDig = null;
-            if ("use".equals(next)) mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
+            streamUseDone = false;
+        }
+        if ("use".equals(next) && !streamUseDone) {
+            mc.gameRenderer.pick(1.0F);
+            boolean handled = false;
+            if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
+                InteractionResult res = mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, hit);
+                if (res.consumesAction()) {
+                    if (res.shouldSwing()) p.swing(InteractionHand.MAIN_HAND);
+                    handled = true;
+                    streamUseDone = true;
+                }
+            }
+            if (!handled) {
+                InteractionResult itemRes = mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
+                if (itemRes.consumesAction() || p.isUsingItem()) {
+                    if (itemRes.shouldSwing()) p.swing(InteractionHand.MAIN_HAND);
+                    streamUseDone = true;
+                }
+            }
         }
         if ("attack".equals(next)) {
             mc.gameRenderer.pick(1.0F);
@@ -604,8 +649,21 @@ public ControlTask steerTask(JsonObject args) {
         if (e == null) {
             return Wire.rejected("entity not found");
         }
-        Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
-        mc.gameMode.attack(p, e);
+        Entity target = e;
+        if (e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon dragon) {
+            net.minecraft.world.entity.boss.EnderDragonPart best = null;
+            double bestDist = Double.MAX_VALUE;
+            for (var part : dragon.getSubEntities()) {
+                double d = part.distanceToSqr(p);
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = part;
+                }
+            }
+            if (best != null) target = best;
+        }
+        Aim.look(p, target.getX(), target.getY() + target.getBbHeight() * 0.5, target.getZ());
+        mc.gameMode.attack(p, target);
         p.swing(InteractionHand.MAIN_HAND);
         return Wire.accepted("attacked");
     }
@@ -613,6 +671,11 @@ public ControlTask steerTask(JsonObject args) {
     public ControlTask bodyTrack(JsonObject args) {
         int id = args.get("entityId").getAsInt();
         int maxTicks = Math.max(1, optInt(args, "maxTicks", 100));
+        boolean lead = "lead".equals(optStr(args, "aimMode", "center"));
+        double speed = args.has("projectileSpeed") && !args.get("projectileSpeed").isJsonNull()
+                ? args.get("projectileSpeed").getAsDouble() : 3.0;
+        double gravity = args.has("gravity") && !args.get("gravity").isJsonNull()
+                ? args.get("gravity").getAsDouble() : 0.05;
         return new ControlTask("track", maxTicks * 50L + 2000) {
             int n;
 
@@ -625,10 +688,10 @@ public ControlTask steerTask(JsonObject args) {
                 }
                 Entity e = entityById(id);
                 if (e == null) {
-                    complete(Wire.accepted("entity gone"));
+                    complete(Wire.rejected("out_of_reach", "track target unavailable"));
                     return true;
                 }
-                Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+                aimAtEntity(p, e, lead, speed, gravity);
                 if (++n >= maxTicks) {
                     complete(Wire.accepted("tracked"));
                     return true;
@@ -642,6 +705,17 @@ public ControlTask steerTask(JsonObject args) {
         dismissInventoryScreen();
         int maxTicks = Math.max(1, optInt(args, "maxTicks", 100));
         boolean off = "off".equals(optStr(args, "hand", "main"));
+        JsonObject aim = args.has("aim") && args.get("aim").isJsonObject()
+                ? args.getAsJsonObject("aim") : null;
+        final Integer aimEntityId = aim != null && aim.has("entityId") && !aim.get("entityId").isJsonNull()
+                ? aim.get("entityId").getAsInt() : null;
+        final boolean aimLead = aim != null && "lead".equals(optStr(aim, "aimMode", "center"));
+        final double aimSpeed = aim != null && aim.has("projectileSpeed") && !aim.get("projectileSpeed").isJsonNull()
+                ? aim.get("projectileSpeed").getAsDouble() : 3.0;
+        final double aimGravity = aim != null && aim.has("gravity") && !aim.get("gravity").isJsonNull()
+                ? aim.get("gravity").getAsDouble() : 0.05;
+        final double[] aimPos = aim != null && aim.has("pos") && aim.get("pos").isJsonArray()
+                ? readVec3Array(aim.getAsJsonArray("pos")) : null;
         return new ControlTask("hold", maxTicks * 50L + 2000) {
             int n;
             boolean started;
@@ -653,6 +727,16 @@ public ControlTask steerTask(JsonObject args) {
                     releaseUse(null);
                     complete(Wire.rejected("no player"));
                     return true;
+                }
+                if (aimEntityId != null) {
+                    Entity e = entityById(aimEntityId);
+                    if (e != null) {
+                        aimAtEntity(p, e, aimLead, aimSpeed, aimGravity);
+                        p.connection.send(new ServerboundMovePlayerPacket.Rot(p.getYRot(), p.getXRot(), p.onGround()));
+                    }
+                } else if (aimPos != null) {
+                    Aim.look(p, aimPos[0], aimPos[1], aimPos[2]);
+                    p.connection.send(new ServerboundMovePlayerPacket.Rot(p.getYRot(), p.getXRot(), p.onGround()));
                 }
                 if (!started) {
                     mc.gameMode.useItem(p, off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND);
@@ -673,6 +757,20 @@ public ControlTask steerTask(JsonObject args) {
                 if (started) releaseUse(mc.player);
             }
         };
+    }
+
+    private static void aimAtEntity(LocalPlayer p, Entity e, boolean lead, double speed, double gravity) {
+        if (lead) {
+            Vec3 pred = Aim.predictIntercept(p, e, speed, gravity);
+            Aim.look(p, pred.x, pred.y, pred.z);
+        } else {
+            Aim.look(p, e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+        }
+    }
+
+    private static double[] readVec3Array(JsonArray arr) {
+        if (arr == null || arr.size() != 3) return null;
+        return new double[] { arr.get(0).getAsDouble(), arr.get(1).getAsDouble(), arr.get(2).getAsDouble() };
     }
 
     private void releaseUse(LocalPlayer p) {

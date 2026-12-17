@@ -27,10 +27,8 @@ function streamWorld(get: () => { tick: number; blocks: Array<{ pos: Vec3; spec:
 
 describe('guard halt receipt', () => {
   it('keeps a mode:"halt" Flow receipt completed even when its postconditions cannot hold', async () => {
-    const actionsPath = `/tmp/opencode/halt-post-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/halt-post-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/halt-post-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
 
     const state = {
       tick: 100,
@@ -41,7 +39,7 @@ describe('guard halt receipt', () => {
     };
     const { world, stream } = streamWorld(() => state);
     const body = new FakeBodyPort();
-    const runtime = new ResidentRuntime(world, body, { username: 'Bot', actionsPath, skillsPath, autoJoin: false, survivalRules: [] });
+    const runtime = new ResidentRuntime(world, body, { username: 'Bot', dataDir, autoJoin: false, survivalRules: [] });
     await runtime.start();
     try {
       const res = await runtime.call('flow__run', {
@@ -58,8 +56,7 @@ describe('guard halt receipt', () => {
     } finally {
       stream.end();
       await runtime.stop();
-      rmSync(actionsPath, { force: true });
-      rmSync(skillsPath, { force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

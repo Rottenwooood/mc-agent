@@ -11,6 +11,7 @@ import type {
   InvItemStack,
   ItemMeta,
   ItemStackData,
+  OverviewMapFact,
   PlacementEvaluation,
   RaycastResult,
   RecipeEntry,
@@ -34,6 +35,7 @@ import type {
   WireFrameData,
   WireHealth,
   WireItem,
+  WireOverviewMap,
   WirePlaceEval,
   WireRaycast,
   WireRecipe,
@@ -84,6 +86,15 @@ export function itemStack(s: WireItem | null | undefined): ItemStackData | null 
   if (s.enchants) meta.enchants = { ...s.enchants };
   if (s.custom_name !== undefined) meta.customName = s.custom_name;
   if (s.potion !== undefined) meta.potion = s.potion;
+  if (s.edible !== undefined) meta.edible = s.edible;
+  if (s.nutrition !== undefined) meta.nutrition = s.nutrition;
+  if (s.saturation_modifier !== undefined) meta.saturationModifier = s.saturation_modifier;
+  if (s.use_anim !== undefined) meta.useAnim = s.use_anim;
+  if (s.use_duration !== undefined) meta.useDuration = s.use_duration;
+  if (s.equip_slot !== undefined) meta.equipSlot = s.equip_slot;
+  if (s.is_bucket !== undefined) meta.isBucket = s.is_bucket;
+  if (s.attack_damage !== undefined) meta.attackDamage = s.attack_damage;
+  if (s.attack_speed !== undefined) meta.attackSpeed = s.attack_speed;
   const out: ItemStackData = { item: s.item, count: s.count };
   if (Object.keys(meta).length > 0) out.meta = meta;
   return out;
@@ -112,9 +123,12 @@ export function selfState(s: WireSelf): SelfState {
     skyLight: s.sky_light,
     light: s.light,
     onGround: s.on_ground,
+    ...(s.fall_distance !== undefined ? { fallDistance: s.fall_distance } : {}),
     inLava: s.in_lava,
     inWater: s.in_water,
     sneaking: s.sneaking,
+    ...(s.sleeping !== undefined ? { sleeping: s.sleeping } : {}),
+    ...(s.selected_slot !== undefined ? { selectedSlot: s.selected_slot } : {}),
     gameMode: s.game_mode,
     attackCooldown: s.attack_cooldown,
     windowId: s.window_id,
@@ -141,6 +155,10 @@ export function entityFact(e: WireEntity): EntityFact {
   };
   if (e.hp !== undefined) out.hp = e.hp;
   if (e.max_hp !== undefined) out.maxHp = e.max_hp;
+  if (e.bb_width !== undefined) out.bbWidth = e.bb_width;
+  if (e.bb_height !== undefined) out.bbHeight = e.bb_height;
+  if (e.aim_pos) out.aimPos = vec3(e.aim_pos);
+  if (e.part_entity_id !== undefined) out.partEntityId = e.part_entity_id;
   if (e.item_drop) out.itemDrop = { item: e.item_drop.item, count: e.item_drop.count };
   if (e.extra) out.extra = { ...e.extra };
   if (e.swell !== undefined) out.swell = e.swell;
@@ -167,6 +185,8 @@ function windowSlot(s: WireWindowSlot): WindowSlot {
     stack: itemStack(s.stack),
   };
   if (s.inv_index !== undefined) out.invIndex = s.inv_index;
+  if (s.slot_role !== undefined) out.slotRole = s.slot_role as WindowSlot['slotRole'];
+  if (s.active !== undefined) out.active = s.active;
   if (s.x !== undefined) out.x = s.x;
   if (s.y !== undefined) out.y = s.y;
   if (s.may_pickup !== undefined) out.mayPickup = s.may_pickup;
@@ -190,6 +210,15 @@ export function windowState(w: WireWindow): WindowState {
       litDuration: w.furnace.lit_duration,
       cookProgress: w.furnace.cooking_progress,
       cookTotal: w.furnace.cooking_total_time,
+    };
+  }
+  if (w.brewing) {
+    out.brewing = { brewTime: w.brewing.brew_time, fuel: w.brewing.fuel };
+  }
+  if (w.stonecutter) {
+    out.stonecutter = {
+      selectedIndex: w.stonecutter.selected_index,
+      recipes: w.stonecutter.recipes.map((r) => ({ index: r.index, result: itemStack(r.result) })),
     };
   }
   if (w.enchant) {
@@ -279,6 +308,9 @@ export function health(w: WireHealth) {
     modVersion: w.mod_version,
     epoch: w.event_epoch,
     seq: w.event_seq,
+    ...(w.world_name !== undefined ? { worldName: w.world_name } : {}),
+    ...(w.world_fingerprint !== undefined ? { worldFingerprint: w.world_fingerprint } : {}),
+    ...(w.world_game_time !== undefined ? { worldGameTime: w.world_game_time } : {}),
   };
 }
 
@@ -372,6 +404,7 @@ export function streamFrame(event: string, raw: string): StreamFrame | null {
         before: blockSpec(d.before),
         after: blockSpec(d.after),
         actor: d.actor,
+        ...(d.topology_changed !== undefined ? { topologyChanged: d.topology_changed } : {}),
       };
     }
     case 'inventory_changed': {
@@ -401,6 +434,7 @@ export function streamFrame(event: string, raw: string): StreamFrame | null {
         spawned: d.spawned.map(entityFact),
         updated: d.updated.map(entityFact),
         removed: [...d.removed],
+        ...(d.died ? { died: [...d.died] } : {}),
       };
     }
     case 'stream_reset': {
@@ -437,5 +471,21 @@ export function placeEval(w: WirePlaceEval): PlacementEvaluation {
       ...(plan.stand_at ? { standAt: plan.stand_at } : {}),
     })),
     ...(w.issue ? { issue: w.issue } : {}),
+  };
+}
+
+export function overviewMap(w: WireOverviewMap): OverviewMapFact {
+  return {
+    serverTick: w.server_tick,
+    dimension: w.dimension,
+    cellSize: w.cell_size,
+    skyVisible: w.sky_visible,
+    cells: (w.cells ?? []).map((c) => ({
+      cx: c.cx,
+      cz: c.cz,
+      surfaceY: c.surface_y ?? null,
+      biome: c.biome,
+      terrain: c.terrain,
+    })),
   };
 }

@@ -77,6 +77,8 @@ export interface AmbientHud {
   dropsNear: Array<{ id: number; item: string; count: number; dir: Direction; dist: number }>;
   /** Consumed mailbox: cleared after the response that carried it is produced. */
   alerts: WatchAlert[];
+  /** Present when an async flow__run job is currently holding the body in the background. */
+  activeFlow?: { jobId: string; name: string; startedTick: number; elapsedTicks: number };
 }
 
 export interface WorldDelta {

@@ -31,15 +31,19 @@ function lowHpRule(): SurvivalRuleConfig {
     id: 'test.low_hp',
     spec: {
       kind: 'session',
+      description: 'low HP reflex',
       when: { op: '<=', args: [hpQuery, 4] },
-      rearm: {
+      repeat: 'untilReset',
+      resetWhen: {
         op: 'or',
         args: [
           { op: '>', args: [hpQuery, 4] },
           { op: '<', args: [{ var: 'current.self.hp' }, { var: 'previous.self.hp' }] },
         ],
       },
-      response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'preempt' },
+      onTrigger: 'runFlow',
+      ifBusy: 'interruptNow',
+      flow: 'lib.std.reflex_survival',
     },
   };
 }
@@ -50,7 +54,7 @@ describe('Phase 4A safety rules', () => {
     const runtime = new KernelRuntime({ store: world.store, body: new FakeBodyPort() });
     let calls = 0;
     const config = lowHpRule();
-    config.spec.minRetriggerTicks = 100;
+    config.spec.cooldownTicks = 100;
     runtime.configureReflex(async () => { calls++; return pass(); }, () => true);
     runtime.sessionRules.install([config]);
     runtime.start();
@@ -138,13 +142,24 @@ describe('Phase 4A safety rules', () => {
     world.store.stop();
   });
 
-  it('uses whenBusy instead of queuing an idle reflex after a P3 wins the lease', async () => {
+  it('uses ifBusy to interruptNow stop without running a flow when onTrigger is stop', async () => {
     const world = await worldWithSelf(selfState({ hp: 20 }));
     const body = new FakeBodyPort();
     const runtime = new KernelRuntime({ store: world.store, body });
     let calls = 0;
     runtime.configureReflex(async () => { calls += 1; return pass(); }, () => true);
-    runtime.sessionRules.install([lowHpRule()]);
+    runtime.sessionRules.install([{
+      id: 'test.low_hp_stop',
+      spec: {
+        kind: 'session',
+        description: 'stop on low hp',
+        when: { op: '<=', args: [hpQuery, 4] },
+        repeat: 'untilReset',
+        resetWhen: { op: '>', args: [hpQuery, 4] },
+        onTrigger: 'stop',
+        ifBusy: 'interruptNow',
+      },
+    }]);
     runtime.start();
     let aborted = false;
     const held = runtime.lease.acquire(3, 'held', async (signal) => {
@@ -156,7 +171,7 @@ describe('Phase 4A safety rules', () => {
     expect(aborted).toBe(true);
     expect(calls).toBe(0);
     const busyHud = (await runtime.l1.look()).hud;
-    expect(busyHud.alerts.some((a) => a.watchId === 'test.low_hp' && a.policy === 'preempt')).toBe(true);
+    expect(busyHud.alerts.some((a) => a.watchId === 'test.low_hp_stop' && a.policy === 'preempt')).toBe(true);
     world.port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ hp: 20 }) });
     await sleep(40);
     expect(calls).toBe(0);
@@ -347,7 +362,7 @@ describe('Phase 4A stale intent and state machine', () => {
     world.port.frames.push({ kind: 'self_tick', tick: 101, dimension: 'minecraft:overworld', self: selfState({ hp: 4 }) });
     await sleep();
     expect(calls).toBe(1);
-    runtime.sessionRules.reload([{ ...rule, spec: { ...rule.spec, response: { kind: 'notify' } } }]);
+    runtime.sessionRules.reload([{ ...rule, spec: { ...rule.spec, onTrigger: 'record', ifBusy: 'keepRunning' } }]);
     world.port.frames.push({ kind: 'self_tick', tick: 102, dimension: 'minecraft:overworld', self: selfState({ hp: 4 }) });
     await sleep();
     expect(calls).toBe(1);
@@ -492,8 +507,11 @@ describe('Phase 4A session state edges', () => {
         spec: {
           kind: 'session',
           when: { op: '<=', args: [{ query: { kind: 'self', field: 'air_pct' } }, 100] },
-          rearm: { op: '>', args: [{ query: { kind: 'self', field: 'air_pct' } }, 100] },
-          response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'preempt' },
+          repeat: 'untilReset',
+          resetWhen: { op: '>', args: [{ query: { kind: 'self', field: 'air_pct' } }, 100] },
+          onTrigger: 'runFlow',
+          ifBusy: 'interruptNow',
+          flow: 'lib.std.reflex_survival',
         },
       },
     ]);

@@ -39,10 +39,40 @@ export function playerMenuSlot(invSlot: number): number {
 
 export function menuForInv(ctx: L2Context, invSlot: number): number {
   const win = windowState(ctx);
-  if (!win || win.windowId === 0) return playerMenuSlot(invSlot);
-  const slot = win.slots.find((s) => s.invIndex === invSlot);
-  if (slot) return slot.menuSlot;
-  throw new Error(`invSlot ${invSlot} is not in the current window`);
+  if (win) {
+    const slot = win.slots.find((s) => s.invIndex === invSlot);
+    if (slot) return slot.menuSlot;
+    if (win.windowId > 0) {
+      throw new Error(`invSlot ${invSlot} is not in the current window`);
+    }
+  }
+  return playerMenuSlot(invSlot);
+}
+
+export function resolveEntityId(
+  ctx: L2Context,
+  args: { target?: import('@mc-agent/schema').Target; entityId?: number },
+): { entityId?: number; error?: { reason: ActionResult['reason'] & string; detail: string } } {
+  if (args.entityId !== undefined) return { entityId: args.entityId };
+  if (args.target?.kind !== 'entity') {
+    return { error: { reason: 'precondition_failed', detail: 'entityId or entity target is required' } };
+  }
+  if (args.target.id !== undefined) return { entityId: args.target.id };
+  const selfPos = ctx.store.self?.value?.pos;
+  const radius = args.target.radius ?? 16;
+  const wantedType = args.target.type ? normalizeId(args.target.type) : undefined;
+  const match = ctx.store.entityList()
+    .filter((e) => (!wantedType || normalizeId(e.type) === wantedType)
+      && (!selfPos || Math.hypot(e.pos[0] - selfPos[0], e.pos[1] - selfPos[1], e.pos[2] - selfPos[2]) <= radius))
+    .sort((a, b) => {
+      if (!selfPos) return a.id - b.id;
+      return Math.hypot(a.pos[0] - selfPos[0], a.pos[1] - selfPos[1], a.pos[2] - selfPos[2])
+        - Math.hypot(b.pos[0] - selfPos[0], b.pos[1] - selfPos[1], b.pos[2] - selfPos[2]);
+    })[0];
+  if (!match) {
+    return { error: { reason: 'insufficient_evidence', detail: `no observed entity matching ${wantedType ?? 'any'} within ${radius}m` } };
+  }
+  return { entityId: match.id };
 }
 
 export function checkActive(ctx: L2Context): void {

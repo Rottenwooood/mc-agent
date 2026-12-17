@@ -174,10 +174,10 @@ export type StreamFrame =
   | SoundEvent
   | SystemMessage
   | { kind: 'self_tick'; tick: number; dimension: string; self: SelfState }
-  | { kind: 'block_changed'; seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor: string }
+  | { kind: 'block_changed'; seq: number; tick: number; dimension: string; pos: Vec3; before: BlockSpec; after: BlockSpec; actor: string; topologyChanged?: boolean }
   | { kind: 'inventory_changed'; seq: number; tick: number; slotDiffs: Array<{ invSlot: number; before: ItemStackData | null; after: ItemStackData | null }> }
   | { kind: 'window_changed'; seq: number; tick: number; window: WindowState }
-  | { kind: 'entity_delta'; seq: number; tick: number; dimension: string; spawned: EntityFact[]; updated: EntityFact[]; removed: number[] }
+  | { kind: 'entity_delta'; seq: number; tick: number; dimension: string; spawned: EntityFact[]; updated: EntityFact[]; removed: number[]; died?: number[] }
   | { kind: 'stream_reset'; epoch: number; seq: number; reason: string };
 
 export interface SnapshotRequest {
@@ -199,6 +199,27 @@ export interface HealthResponse {
   modVersion: string;
   epoch: number;
   seq: number;
+  worldName?: string;
+  worldFingerprint?: string;
+  worldGameTime?: number;
+}
+
+export type OverviewTerrain = 'land' | 'forest' | 'water' | 'lava' | 'cliff' | 'unknown';
+
+export interface OverviewMapCell {
+  cx: number;
+  cz: number;
+  surfaceY: number | null;
+  biome: string;
+  terrain: OverviewTerrain;
+}
+
+export interface OverviewMapFact {
+  serverTick: number;
+  dimension: string;
+  cellSize: number;
+  skyVisible: boolean;
+  cells: OverviewMapCell[];
 }
 
 export interface WorldPort {
@@ -214,4 +235,6 @@ export interface WorldPort {
   toolEval(req: ToolCapabilityRequest): Promise<MaybeFact<ToolCapabilityFact>>;
   /** Read-only vanilla placement evaluation tied to an observed target state. */
   placeEval(req: PlacementRequest): Promise<MaybeFact<PlacementEvaluation>>;
+  /** Read-only coarse surface overview of currently loaded chunks (never generates chunks or leaks underground sky). */
+  overviewMap?(req: { radius?: number; cellSize?: number }): Promise<MaybeFact<OverviewMapFact>>;
 }

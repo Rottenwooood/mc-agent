@@ -12,12 +12,17 @@ const bpHead = (pos: Expr): Expr => ({ op: 'vec_add', args: [pos, { array: [0, 2
 
 export const BLUEPRINT3D: FlowProgram = {
   name: 'lib.std.blueprint3d',
+  description: 'Build a 3D structure from compact Layer DSL (palette+layers), blueprint file (.json/.schem/.nbt/.obj), or explicit 3D grid.',
   params: {
-    origin: { kind: 'vec3', required: true },
-    grid: { kind: 'array', required: true, items: { kind: 'array', items: { kind: 'array', items: { kind: 'block_spec', nullable: true } } } },
+    origin: { kind: 'vec3', required: true, description: 'World origin [x,y,z] for grid[0][0][0]' },
+    grid: { kind: 'array', nullable: true, description: 'Explicit 3D grid[y][z][x] of BlockSpec|null', items: { kind: 'array', items: { kind: 'array', items: { kind: 'block_spec', nullable: true } } } },
+    palette: { kind: 'object', nullable: true, description: 'Char-to-block map for compact Layer DSL, e.g. {"S":"stone_bricks","N":"spruce_stairs[facing=north]"}', properties: {} },
+    layers: { kind: 'array', nullable: true, description: 'Compact layer slices: layers[y][z] row strings ("." or " " = air)', items: { kind: 'array', items: { kind: 'string' } } },
+    file: { kind: 'string', nullable: true, description: 'Path to .json (Layer DSL or compiled grid), .schem, .nbt, or .obj blueprint file' },
     useScaffolding: { kind: 'boolean', default: true },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
+  budget: { maxSteps: 6000 },
   steps: [
     { op: 'let', name: 'cells', value: { op: 'grid3d_expand', origin: { var: 'origin' }, grid: { var: 'grid' }, order: 'y_asc_nearest', skipNull: true } },
     {
@@ -196,7 +201,7 @@ export const BLUEPRINT3D: FlowProgram = {
                   },
                   onUnknown: 'skip',
                   then: [
-                    { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
+                    { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false, profile: { object: { maxDrop: 1 } } }, report: 'compact' },
                   ],
                   else: [],
                 }],
@@ -229,7 +234,7 @@ export const BLUEPRINT3D: FlowProgram = {
                     },
                     onUnknown: 'skip',
                     then: [
-                      { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false }, report: 'compact' },
+                      { op: 'call', action: 'act.nav.goto', args: { target: { object: { kind: 'cell', pos: bpStand({ var: 'scaf.pos' }) } }, range: 0.5, allowMine: false, allowBridge: false, profile: { object: { maxDrop: 1 } } }, report: 'compact' },
                       { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'cell.pos' } } }, block: { var: 'cell.spec' }, autoApproach: false, replaceExisting: true }, report: 'compact' },
                     ],
                     else: [],
@@ -238,7 +243,7 @@ export const BLUEPRINT3D: FlowProgram = {
                 else: [],
               }],
             },
-            { op: 'assert', predicate: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } }, retries: 1, onFail: 'abort' },
+            { op: 'assert', predicate: { query: { kind: 'match_block', pos: { var: 'cell.pos' }, expect: { var: 'cell.spec' } } }, retries: 1, message: 'blueprint cell did not match expected block after placement', onFail: 'abort' },
           ],
         }],
       }],
@@ -251,6 +256,7 @@ export const MINE_CLUSTER: FlowProgram = {
   params: {
     handle: { kind: 'string', required: true },
     expandVein: { kind: 'boolean', default: true },
+    maxVerticalReach: { kind: 'integer', min: 1, max: 32, default: 5 },
     extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
   },
   steps: [
@@ -279,7 +285,18 @@ export const MINE_CLUSTER: FlowProgram = {
             name: 'ordered',
             value: {
               op: 'sort_by',
-              source: { var: 'batch' },
+              source: {
+                op: 'filter',
+                source: { var: 'batch' },
+                as: 'c',
+                expr: {
+                  op: '<=',
+                  args: [
+                    { op: '-', args: [{ op: 'at', args: [{ var: 'c.pos' }, 1] }, { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }] },
+                    { var: 'maxVerticalReach' },
+                  ],
+                },
+              },
               as: 'c',
               expr: { op: 'dist', args: [{ var: 'c.pos' }, { query: { kind: 'self', field: 'feet_cell' } }] },
               order: 'asc',
@@ -298,29 +315,40 @@ export const MINE_CLUSTER: FlowProgram = {
             cond: { var: 'shouldExpand' },
             onUnknown: 'else',
             then: [
-              { op: 'let', name: 'prevPos', value: { op: 'map', source: { var: 'batch' }, as: 'c', expr: { var: 'c.pos' } } },
+              { op: 'let', name: 'beforeRem', value: { op: 'len', args: [{ var: 'batch' }] } },
               {
                 op: 'let',
-                name: 'batch',
+                name: 'nextBatch',
                 value: {
                   op: 'filter',
                   source: {
                     query: {
                       kind: 'area_cells',
                       anchor: { var: 'seed.pos' },
-                      size: { array: [7, 9, 7] },
-                      offset: { array: [-3, -3, -3] },
+                      size: { array: [9, 9, 9] },
+                      offset: { array: [-4, -3, -4] },
                     },
                   },
                   as: 'c',
-                  expr: {
-                    op: 'and',
-                    args: [
-                      { query: { kind: 'match_block', pos: { var: 'c.pos' }, expect: { object: { id: { var: 'seedId' } } } } },
-                      { op: 'not', args: [{ op: 'contains', args: [{ var: 'prevPos' }, { var: 'c.pos' }] }] },
-                    ],
-                  },
+                  expr: { query: { kind: 'match_block', pos: { var: 'c.pos' }, expect: { object: { id: { var: 'seedId' } } } } },
                 },
+              },
+              {
+                op: 'let',
+                name: 'progressed',
+                value: {
+                  op: 'any',
+                  source: { var: 'batch' },
+                  as: 'prev',
+                  expr: { op: 'not', args: [{ query: { kind: 'match_block', pos: { var: 'prev.pos' }, expect: { object: { id: { var: 'seedId' } } } } }] },
+                },
+              },
+              {
+                op: 'branch',
+                cond: { var: 'progressed' },
+                onUnknown: 'else',
+                then: [{ op: 'let', name: 'batch', value: { var: 'nextBatch' } }],
+                else: [{ op: 'let', name: 'batch', value: { array: [] } }],
               },
             ],
             else: [{ op: 'let', name: 'batch', value: { array: [] } }],
@@ -359,6 +387,13 @@ const stairCoveredAirPair = (pos: Expr): Expr => ({
     { op: 'or', args: [stairUnderCeiling, stairNotKnownAir(stairOffset(pos, stairTwoUp))] },
   ],
 });
+// Inspect newly intersected cavities around nextStairFeet and forward face; side cavities
+// at current feet are checked once underground and past the starting stance (so starting in a
+// dug-out 2x2 room does not falsely trip open_cavity before taking the first step).
+const stairNotAtStart: Expr = {
+  op: '!=',
+  args: [{ op: 'coalesce', args: [{ var: 'startFeet' }, { array: [0, -9999, 0] }] }, stairFeet],
+};
 const stairCave: Expr = {
   op: 'or',
   args: [
@@ -369,9 +404,12 @@ const stairCave: Expr = {
         {
           op: 'or',
           args: [
-            ...stairSides.flatMap((direction) => {
+            ...stairSides.flatMap((direction): Expr[] => {
               const side = stairOffset(stairFeet, direction);
-              return [stairAirPair(side), stairAirPair(stairOffset(side, stairUp))];
+              return [
+                { op: 'and', args: [stairNotAtStart, stairAirPair(side)] },
+                { op: 'and', args: [stairNotAtStart, stairAirPair(stairOffset(side, stairUp))] },
+              ];
             }),
             // The normal cut creates this front pair. Only count it before cutting from this stance.
             {
@@ -405,6 +443,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
   },
   steps: [
     { op: 'let', name: 'b', value: { op: 'basis', args: [{ var: 'facing' }] } },
+    { op: 'let', name: 'startFeet', value: { query: { kind: 'self', field: 'feet_cell' } } },
     { op: 'let', name: 'cutFrom', value: { array: [] } },
     {
       op: 'guard',
@@ -489,7 +528,7 @@ export const STAIRCASE_DOWN: FlowProgram = {
               then: [],
               onUnknown: [{ op: 'assert', predicate: false, message: 'staircase floor not observed', onFail: 'abort' }],
               else: [
-                { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'floorPos' } } }, block: { object: { id: { var: 'floorBlock' } } }, autoApproach: false }, report: 'compact' },
+                { op: 'call', action: 'act.block.place', args: { target: { object: { kind: 'cell', pos: { var: 'floorPos' } } }, block: { object: { id: { var: 'floorBlock' } } }, autoApproach: true, replaceExisting: true }, report: 'compact' },
               ],
             },
             { op: 'call', action: 'body.motion.walk', args: { target: { object: { kind: 'cell', pos: { var: 'nextFeet' } } }, range: 0 } },
@@ -805,6 +844,264 @@ export const REFLEX_SURVIVAL: FlowProgram = {
   ],
 };
 
+export const STACK_UP: FlowProgram = {
+  name: 'lib.std.stackUp',
+  description: 'Declarative upward pillaring flow using 20Hz motion stream and authoritative height verification.',
+  params: {
+    steps: { kind: 'integer', min: 1, max: 32, required: true },
+    block: { kind: 'string', default: 'minecraft:cobblestone' },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
+  },
+  steps: [
+    { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'in_water' } }, false] }, message: 'cannot stackUp while in water', onFail: 'abort' },
+    { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'self', field: 'on_ground' } }, true] }, message: 'player must be on ground to stackUp', onFail: 'abort' },
+    { op: 'assert', predicate: { op: '>=', args: [{ query: { kind: 'inv_count', item: { var: 'block' } } }, { var: 'steps' }] }, message: 'insufficient blocks for stackUp', onFail: 'abort' },
+    {
+      op: 'guard',
+      invariants: [],
+      extraInvariants: { var: 'extraGuards' },
+      body: [{
+        op: 'loop',
+        maxIters: { var: 'steps' },
+        body: [
+          { op: 'let', name: 'prevY', value: { op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] } },
+          { op: 'let', name: 'headroom', value: { op: 'vec_add', args: [{ query: { kind: 'self', field: 'feet_cell' } }, { array: [0, 2, 0] }] } },
+          { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'headroom' }, prop: 'is_air' } }, true] }, message: 'no headroom above player', onFail: 'abort' },
+          { op: 'call', action: 'act.inv.equip', args: { item: { var: 'block' } }, report: 'compact' },
+          { op: 'call', action: 'body.motion.aim', args: { target: { object: { yaw: { query: { kind: 'self', field: 'yaw' } }, pitch: 90 } } }, report: 'compact' },
+          {
+            op: 'call',
+            action: 'body.motion.stream',
+            args: {
+              streamId: 'stack_up_step',
+              holdTail: false,
+              chunks: {
+                array: [
+                  { object: { ticks: 5, keys: { object: { jump: true } } } },
+                  { object: { ticks: 2, keys: { object: { jump: true } }, hand: 'use' } },
+                  { object: { ticks: 5, keys: { object: {} } } },
+                ],
+              },
+            },
+            report: 'compact',
+          },
+          { op: 'assert', predicate: { op: '==', args: [{ op: 'at', args: [{ query: { kind: 'self', field: 'feet_cell' } }, 1] }, { op: '+', args: [{ var: 'prevY' }, 1] }] }, message: 'stackUp did not ascend one block', onFail: 'abort' },
+        ],
+      }],
+    },
+  ],
+};
+
+export const BRIDGE_FORWARD: FlowProgram = {
+  name: 'lib.std.bridgeForward',
+  description: 'Declarative forward crouch-edge bridging along a cardinal direction.',
+  params: {
+    dir: { kind: 'cardinal_dir', required: true },
+    maxBlocks: { kind: 'integer', min: 1, max: 64, required: true },
+    block: { kind: 'string', default: 'minecraft:cobblestone' },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
+  },
+  steps: [
+    { op: 'let', name: 'fwd', value: { op: 'at', args: [{ op: 'basis', args: [{ var: 'dir' }] }, 'fwd'] } },
+    {
+      op: 'let',
+      name: 'backYaw',
+      value: {
+        op: '*',
+        args: [
+          { op: 'atan2', args: [{ op: 'at', args: [{ var: 'fwd' }, 0] }, { op: '*', args: [{ op: 'at', args: [{ var: 'fwd' }, 2] }, -1] }] },
+          180 / Math.PI,
+        ],
+      },
+    },
+    { op: 'let', name: 'done', value: false },
+    {
+      op: 'guard',
+      invariants: [],
+      extraInvariants: { var: 'extraGuards' },
+      body: [{
+        op: 'loop',
+        maxIters: { var: 'maxBlocks' },
+        until: { op: '==', args: [{ var: 'done' }, true] },
+        body: [
+          { op: 'let', name: 'curCell', value: { query: { kind: 'self', field: 'feet_cell' } } },
+          { op: 'let', name: 'aheadCell', value: { op: 'vec_add', args: [{ var: 'curCell' }, { var: 'fwd' }] } },
+          { op: 'let', name: 'supportCell', value: { op: 'vec_sub', args: [{ var: 'aheadCell' }, { array: [0, 1, 0] }] } },
+          { op: 'let', name: 'curFloor', value: { op: 'vec_sub', args: [{ var: 'curCell' }, { array: [0, 1, 0] }] } },
+          {
+            op: 'branch',
+            cond: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'supportCell' }, prop: 'is_solid' } }, true] },
+            then: [
+              { op: 'let', name: 'done', value: true },
+            ],
+            else: [
+              { op: 'assert', predicate: { op: '>=', args: [{ query: { kind: 'inv_count', item: { var: 'block' } } }, 1] }, message: 'out of bridging blocks', onFail: 'abort' },
+              { op: 'call', action: 'act.inv.equip', args: { item: { var: 'block' } }, report: 'compact' },
+              { op: 'call', action: 'body.motion.aim', args: { target: { object: { yaw: { var: 'backYaw' }, pitch: 78 } } }, report: 'compact' },
+              {
+                op: 'call',
+                action: 'body.motion.steer',
+                args: {
+                  controls: { object: { sneak: true, back: true } },
+                  ticks: 12,
+                  until: {
+                    op: 'and',
+                    args: [
+                      { op: '!=', args: [{ query: { kind: 'crosshair' } }, null] },
+                      { op: '==', args: [{ op: 'at', args: [{ query: { kind: 'crosshair' } }, 'face'] }, { var: 'dir' }] },
+                    ],
+                  },
+                },
+                report: 'compact',
+              },
+              { op: 'call', action: 'body.hand.use_block', args: { pos: { var: 'curFloor' }, face: { var: 'dir' }, sneak: true }, report: 'compact' },
+              { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'block_prop', pos: { var: 'supportCell' }, prop: 'is_solid' } }, true] }, message: 'bridged block did not place', onFail: 'abort' },
+              { op: 'call', action: 'body.motion.steer', args: { controls: { object: { sneak: true, back: true } }, ticks: 2 }, report: 'compact' },
+            ],
+          },
+        ],
+      }],
+    },
+  ],
+};
+
+export const TRACK_ENDER_EYE: FlowProgram = {
+  name: 'lib.std.track_ender_eye',
+  description: 'Throw an Eye of Ender, sample two visible positions, and compute flight heading.',
+  params: {
+    item: { kind: 'string', default: 'minecraft:ender_eye' },
+  },
+  steps: [
+    { op: 'call', action: 'act.inv.equip', args: { item: { var: 'item' } }, report: 'compact' },
+    { op: 'call', action: 'body.motion.aim', args: { target: { object: { yaw: { query: { kind: 'self', field: 'yaw' } }, pitch: -35 } } }, report: 'compact' },
+    { op: 'call', action: 'body.hand.hold', args: { hand: 'main', ticks: 2 }, report: 'compact' },
+    {
+      op: 'call',
+      action: 'watch.await',
+      args: {
+        until: { op: '>', args: [{ op: 'len', args: [{ query: { kind: 'entities', filter: { type: 'minecraft:eye_of_ender', radius: 24 } } }] }, 0] },
+        maxTicks: 20,
+      },
+      report: 'compact',
+    },
+    { op: 'let', name: 'e1', value: { op: 'at', args: [{ query: { kind: 'entities', filter: { type: 'minecraft:eye_of_ender', radius: 32 }, sortBy: 'dist' } }, 0] } },
+    { op: 'assert', predicate: { op: '!=', args: [{ var: 'e1' }, null] }, message: 'eye_of_ender not observed after throw', onFail: 'abort' },
+    { op: 'call', action: 'watch.await', args: { maxTicks: 10 }, report: 'compact' },
+    { op: 'let', name: 'e2', value: { op: 'at', args: [{ query: { kind: 'entities', filter: { type: 'minecraft:eye_of_ender', radius: 48 }, sortBy: 'dist' } }, 0] } },
+    { op: 'assert', predicate: { op: '!=', args: [{ var: 'e2' }, null] }, message: 'eye_of_ender lost before second sample', onFail: 'abort' },
+    { op: 'let', name: 'dx', value: { op: '-', args: [{ op: 'at', args: [{ op: 'at', args: [{ var: 'e2' }, 'pos'] }, 0] }, { op: 'at', args: [{ op: 'at', args: [{ var: 'e1' }, 'pos'] }, 0] }] } },
+    { op: 'let', name: 'dz', value: { op: '-', args: [{ op: 'at', args: [{ op: 'at', args: [{ var: 'e2' }, 'pos'] }, 2] }, { op: 'at', args: [{ op: 'at', args: [{ var: 'e1' }, 'pos'] }, 2] }] } },
+    { op: 'let', name: 'headingDeg', value: { op: '*', args: [{ op: 'atan2', args: [{ op: '*', args: [{ var: 'dx' }, -1] }, { var: 'dz' }] }, 180 / Math.PI] } },
+  ],
+};
+
+export const AIM_MOVING_TARGET: FlowProgram = {
+  name: 'lib.std.aim_moving_target',
+  description: 'Continuously aim at a moving entity predicted intercept point while holding/drawing bow.',
+  params: {
+    entityId: { kind: 'integer', required: true },
+    holdTicks: { kind: 'integer', min: 1, max: 60, default: 22 },
+    projectileSpeed: { kind: 'number', min: 0.1, default: 3.0 },
+    gravity: { kind: 'number', min: 0, default: 0.05 },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
+  },
+  steps: [
+    { op: 'assert', predicate: { op: '==', args: [{ query: { kind: 'entity_alive', entityId: { var: 'entityId' } } }, true] }, message: 'target entity is not alive or observed', onFail: 'abort' },
+    {
+      op: 'guard',
+      invariants: [],
+      extraInvariants: { var: 'extraGuards' },
+      body: [
+        { op: 'let', name: 'predictedPos', value: { query: { kind: 'predict_aim', entityId: { var: 'entityId' }, projectileSpeed: { var: 'projectileSpeed' }, gravity: { var: 'gravity' } } } },
+        { op: 'call', action: 'body.motion.aim', args: { target: { object: { pos: { var: 'predictedPos' } } } }, report: 'compact' },
+        {
+          op: 'call',
+          action: 'body.hand.hold',
+          args: {
+            hand: 'main',
+            ticks: { var: 'holdTicks' },
+            aim: {
+              object: {
+                entityId: { var: 'entityId' },
+                aimMode: 'lead',
+                projectileSpeed: { var: 'projectileSpeed' },
+                gravity: { var: 'gravity' },
+              },
+            },
+          },
+          report: 'compact',
+        },
+      ],
+    },
+  ],
+};
+
+export const TRAVEL_TO: FlowProgram = {
+  name: 'lib.std.travelTo',
+  description: 'Segmented long-distance overland navigation over overviewMap waypoints.',
+  params: {
+    target: { kind: 'vec3', required: true },
+    maxSegments: { kind: 'integer', min: 1, max: 128, default: 32 },
+    extraGuards: { kind: 'array', items: { kind: 'guard_spec' }, default: [] },
+  },
+  steps: [
+    {
+      op: 'call',
+      action: 'act.nav.goto',
+      args: {
+        target: { object: { kind: 'cell', pos: { var: 'target' } } },
+        mode: 'travelTo',
+        maxSteps: { var: 'maxSegments' },
+        guards: { var: 'extraGuards' },
+      },
+    },
+  ],
+};
+
+export const MLG_WATER: FlowProgram = {
+  name: 'lib.std.mlg_water',
+  description: 'MLG water-bucket fall arrest: equips water_bucket, aims straight down, streams 20Hz right-click underfoot before landing, and optionally scoops it back.',
+  params: {
+    pickupAfter: { kind: 'boolean', default: true },
+  },
+  steps: [
+    {
+      op: 'branch',
+      cond: { op: '==', args: [{ query: { kind: 'self', field: 'held_item' } }, 'minecraft:water_bucket'] },
+      then: [],
+      onUnknown: 'else',
+      else: [{ op: 'call', action: 'act.inv.equip', args: { item: 'minecraft:water_bucket', dest: 'hand' }, report: 'compact' }],
+    },
+    { op: 'call', action: 'body.motion.aim', args: { target: { object: { yaw: 0, pitch: 90 } } }, report: 'compact' },
+    {
+      op: 'call',
+      action: 'body.motion.stream',
+      args: {
+        streamId: 'mlg_water_stream',
+        chunks: { array: [{ object: { keys: { object: {} }, hand: 'use', ticks: 22 } }] },
+        holdTail: false,
+      },
+      report: 'compact',
+    },
+    {
+      op: 'branch',
+      cond: {
+        op: 'and',
+        args: [
+          { var: 'pickupAfter' },
+          { op: '==', args: [{ query: { kind: 'self', field: 'held_item' } }, 'minecraft:bucket'] },
+        ],
+      },
+      onUnknown: 'skip',
+      then: [
+        { op: 'call', action: 'body.motion.aim', args: { target: { object: { yaw: 0, pitch: 90 } } }, report: 'compact' },
+        { op: 'call', action: 'body.hand.hold', args: { hand: 'main', ticks: 1 }, report: 'compact' },
+      ],
+      else: [],
+    },
+  ],
+};
+
 export const STDLIB_FLOWS = Object.freeze({
   'lib.std.blueprint3d': BLUEPRINT3D,
   'lib.std.mine_cluster': MINE_CLUSTER,
@@ -815,4 +1112,10 @@ export const STDLIB_FLOWS = Object.freeze({
   'lib.std.parkour_jump': PARKOUR_JUMP,
   'lib.std.combat_melee': COMBAT_MELEE,
   'lib.std.reflex_survival': REFLEX_SURVIVAL,
+  'lib.std.stackUp': STACK_UP,
+  'lib.std.bridgeForward': BRIDGE_FORWARD,
+  'lib.std.track_ender_eye': TRACK_ENDER_EYE,
+  'lib.std.aim_moving_target': AIM_MOVING_TARGET,
+  'lib.std.travelTo': TRAVEL_TO,
+  'lib.std.mlg_water': MLG_WATER,
 });

@@ -75,6 +75,8 @@ export class ResidentClient {
   private attachedOnce = false;
   /** Invoked when the resident reports that its tool surface changed (tools/list_changed). */
   onToolsChanged: (() => void) | null = null;
+  /** Invoked when the resident broadcasts an asynchronous runtime event (interrupt_started / reflex_completed). */
+  onRuntimeEvent: ((event: unknown) => void) | null = null;
 
   constructor(private readonly sockPath: string) {}
 
@@ -127,6 +129,7 @@ export class ResidentClient {
       if ('op' in m) {
         if (m.op === 'progress') this.pending.get(m.id)?.progress?.();
         else if (m.op === 'tools_changed') this.onToolsChanged?.();
+        else if (m.op === 'event') this.onRuntimeEvent?.(m.event);
       } else if (typeof m.ok === 'boolean') {
         const cb = this.pending.get(m.id);
         this.pending.delete(m.id);
@@ -202,11 +205,19 @@ export async function startBridge(): Promise<void> {
   const sockPath = socketPath();
   const client = new ResidentClient(sockPath);
 
-  const server = new Server({ name: 'mc-agent', version: '0.1.0' }, { capabilities: { tools: { listChanged: true } } });
+  const server = new Server({ name: 'mc-agent', version: '0.1.0' }, { capabilities: { tools: { listChanged: true }, logging: {} } });
 
   // The resident reports tool-surface changes; forward them as MCP tools/list_changed.
   client.onToolsChanged = () => {
     void server.sendToolListChanged();
+  };
+  // Forward asynchronous kernel interrupt/reflex events as standard MCP logging notifications.
+  client.onRuntimeEvent = (event) => {
+    void server.sendLoggingMessage({
+      level: 'warning',
+      logger: 'mc-agent',
+      data: event,
+    }).catch(() => {});
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {

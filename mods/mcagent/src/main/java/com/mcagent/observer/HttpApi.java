@@ -12,12 +12,15 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.ProjectileUtil;
@@ -31,7 +34,11 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.item.crafting.ShapelessRecipe;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
@@ -45,6 +52,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -106,6 +114,7 @@ public final class HttpApi {
             http.createContext("/recipes", ex -> handle(ex, HttpApi::recipes));
             http.createContext("/tool_eval", ex -> handle(ex, HttpApi::toolEval));
             http.createContext("/place_eval", ex -> handle(ex, HttpApi::placeEval));
+            http.createContext("/overview_map", ex -> handle(ex, HttpApi::overviewMap));
             http.createContext("/stream", ex -> ssePool.execute(() -> {
                 try {
                     stream(ex);
@@ -230,7 +239,32 @@ public final class HttpApi {
         o.addProperty("event_epoch", ObserverMod.events.epoch());
         o.addProperty("event_seq", ObserverMod.events.latestSeq());
         o.addProperty("revision", ObserverMod.events.latestSeq());
+        if (s != null) {
+            try {
+                String worldName = s.getWorldData() == null ? "world" : s.getWorldData().getLevelName();
+                o.addProperty("world_name", worldName == null ? "world" : worldName);
+                ServerLevel overworld = s.overworld();
+                if (overworld != null) {
+                    o.addProperty("world_game_time", overworld.getGameTime());
+                    String dir = s.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().toString();
+                    long obfuscatedSeed = BiomeManager.obfuscateSeed(overworld.getSeed());
+                    o.addProperty("world_fingerprint", sha256Short(dir + ":" + obfuscatedSeed));
+                }
+            } catch (Exception e) {
+                ObserverMod.LOGGER.debug("health world identity unavailable", e);
+            }
+        }
         return o;
+    }
+
+    private static String sha256Short(String input) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(12);
+        for (int i = 0; i < 6 && i < digest.length; i++) {
+            sb.append(String.format("%02x", digest[i]));
+        }
+        return sb.toString();
     }
 
     private static JsonObject snapshot(HttpExchange ex) throws Exception {
@@ -330,34 +364,40 @@ public final class HttpApi {
                 int[] scanMin = surface.exposedMin(min);
                 int[] scanMax = surface.exposedMax(max);
                 if (scanMin[0] <= scanMax[0] && scanMin[1] <= scanMax[1] && scanMin[2] <= scanMax[2]) {
+                    BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
                     outer:
-                    for (BlockPos pos : BlockPos.betweenClosed(scanMin[0], scanMin[1], scanMin[2], scanMax[0], scanMax[1], scanMax[2])) {
-                        BlockState st = level.getBlockState(pos);
-                        if (st.isAir()) {
-                            continue;
+                    for (int z = scanMin[2]; z <= scanMax[2]; z++) {
+                        for (int x = scanMin[0]; x <= scanMax[0]; x++) {
+                            for (int y = scanMin[1]; y <= scanMax[1]; y++) {
+                                if (surface.isKnownAir(x, y, z) || !surface.isExposed(x, y, z)) {
+                                    continue;
+                                }
+                                mpos.set(x, y, z);
+                                BlockState st = level.getBlockState(mpos);
+                                if (st.isAir()) {
+                                    continue;
+                                }
+                                String id = JsonViews.blockId(st);
+                                if (!blockFilter.isEmpty() && !blockFilter.contains(id)) {
+                                    continue;
+                                }
+                                if (emitted >= maxItems) {
+                                    truncated = true;
+                                    break outer;
+                                }
+                                JsonObject b = new JsonObject();
+                                b.add("pos", JsonViews.vec(x, y, z));
+                                b.add("spec", JsonViews.spec(level, mpos, st, includeProps));
+                                b.addProperty("exposed", true);
+                                blocks.add(b);
+                                emitted += 1;
+                            }
                         }
-                        if (!surface.isExposed(pos)) {
-                            continue;
-                        }
-                        String id = JsonViews.blockId(st);
-                        if (!blockFilter.isEmpty() && !blockFilter.contains(id)) {
-                            continue;
-                        }
-                        if (emitted >= maxItems) {
-                            truncated = true;
-                            break outer;
-                        }
-                        JsonObject b = new JsonObject();
-                        b.add("pos", JsonViews.vec(pos.getX(), pos.getY(), pos.getZ()));
-                        b.add("spec", JsonViews.spec(level, pos, st, includeProps));
-                        b.addProperty("exposed", true);
-                        blocks.add(b);
-                        emitted += 1;
                     }
                 }
             }
             if (blockFilter.isEmpty()) {
-                out.add("air_spans", surface == null ? new JsonArray() : surface.airSpans(level, min, max));
+                out.add("air_spans", surface == null ? new JsonArray() : surface.airSpans(min, max));
             }
             out.add("blocks", blocks);
             out.addProperty("block_count", emitted);
@@ -372,16 +412,24 @@ public final class HttpApi {
                 double px = player.getX();
                 double py = player.getY();
                 double pz = player.getZ();
-                double exMin = Math.max(min[0], px - 48.0);
-                double eyMin = Math.max(min[1], py - 48.0);
-                double ezMin = Math.max(min[2], pz - 48.0);
-                double exMax = Math.min(max[0] + 1.0, px + 48.0);
-                double eyMax = Math.min(max[1] + 1.0, py + 48.0);
-                double ezMax = Math.min(max[2] + 1.0, pz + 48.0);
+                double exMin = Math.max(min[0], px - 96.0);
+                double eyMin = Math.max(min[1], py - 96.0);
+                double ezMin = Math.max(min[2], pz - 96.0);
+                double exMax = Math.min(max[0] + 1.0, px + 96.0);
+                double eyMax = Math.min(max[1] + 1.0, py + 96.0);
+                double ezMax = Math.min(max[2] + 1.0, pz + 96.0);
                 if (exMin < exMax && eyMin < eyMax && ezMin < ezMax) {
                     AABB aabb = new AABB(exMin, eyMin, ezMin, exMax, eyMax, ezMax);
-                    List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb, e -> e != player && e.isAlive());
+                    List<Entity> list = level.getEntitiesOfClass(Entity.class, aabb, e -> {
+                        if (e == player || !e.isAlive()) return false;
+                        double lim = EntityDiffTracker.isLongRangeEntity(e) ? 96.0 : 48.0;
+                        return Math.abs(e.getX() - px) <= lim && Math.abs(e.getY() - py) <= lim && Math.abs(e.getZ() - pz) <= lim;
+                    });
+                    long blockSeq = ObserverMod.events.latestBlockSeq();
                     for (Entity e : list) {
+                        if (!EntityVisibility.isVisibleSnapshot(player, e, blockSeq)) {
+                            continue;
+                        }
                         if (n >= maxItems) {
                             truncated = true;
                             break;
@@ -445,6 +493,109 @@ public final class HttpApi {
         out.addProperty("has_more", hasMore);
         out.addProperty("reset_required", false);
         out.add("events", arr);
+        return out;
+    }
+
+    private static JsonObject overviewMap(HttpExchange ex) throws Exception {
+        JsonObject req = "POST".equalsIgnoreCase(ex.getRequestMethod()) ? readJson(ex) : new JsonObject();
+        Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        return onServer(() -> overviewMapOnServer(req, q));
+    }
+
+    private static JsonObject overviewMapOnServer(JsonObject req, Map<String, String> q) {
+        MinecraftServer s = ObserverMod.server;
+        if (s == null) {
+            throw new IllegalStateException("server not running");
+        }
+        ServerPlayer player = resolvePlayer(s, req, q);
+        if (player == null) {
+            throw new IllegalStateException("no player online");
+        }
+        ServerLevel level = player.serverLevel();
+        int radius = Math.max(16, Math.min(192,
+                req.has("radius") ? req.get("radius").getAsInt() : (int) parseLong(q.get("radius"), 128L)));
+        int cellSize = Math.max(2, Math.min(8,
+                req.has("cell_size") ? req.get("cell_size").getAsInt() : (int) parseLong(q.get("cell_size"), 4L)));
+
+        BlockPos eyeCell = BlockPos.containing(player.getEyePosition());
+        boolean skyVisible = level.canSeeSky(eyeCell);
+        if (!skyVisible) {
+            // Check immediate sky exposure within 6 blocks so cave entrances still count,
+            // while sealed underground tunnels never leak overhead surface terrain.
+            outerSky:
+            for (int dx = -6; dx <= 6; dx += 2) {
+                for (int dz = -6; dz <= 6; dz += 2) {
+                    if (level.canSeeSky(eyeCell.offset(dx, 1, dz))) {
+                        skyVisible = true;
+                        break outerSky;
+                    }
+                }
+            }
+        }
+
+        JsonObject out = new JsonObject();
+        out.addProperty("server_tick", ObserverMod.tick);
+        out.addProperty("dimension", level.dimension().location().toString());
+        out.addProperty("cell_size", cellSize);
+        out.addProperty("sky_visible", skyVisible);
+        JsonArray cells = new JsonArray();
+        if (!skyVisible) {
+            out.add("cells", cells);
+            return out;
+        }
+
+        int px = player.getBlockX();
+        int pz = player.getBlockZ();
+        int minCx = Math.floorDiv(px - radius, cellSize);
+        int maxCx = Math.floorDiv(px + radius, cellSize);
+        int minCz = Math.floorDiv(pz - radius, cellSize);
+        int maxCz = Math.floorDiv(pz + radius, cellSize);
+
+        for (int cz = minCz; cz <= maxCz; cz++) {
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                int wx = cx * cellSize + cellSize / 2;
+                int wz = cz * cellSize + cellSize / 2;
+                if (!level.hasChunk(SectionPos.blockToSectionCoord(wx), SectionPos.blockToSectionCoord(wz))) {
+                    continue;
+                }
+                int motionTop = level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
+                int topY = motionTop - 1;
+                BlockPos topPos = new BlockPos(wx, topY, wz);
+                BlockState state = level.getBlockState(topPos);
+                FluidState fluid = state.getFluidState();
+
+                String terrain;
+                if (fluid.is(FluidTags.LAVA)) {
+                    terrain = "lava";
+                } else if (fluid.is(FluidTags.WATER)) {
+                    terrain = "water";
+                } else if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) {
+                    terrain = "forest";
+                } else {
+                    int hN = level.hasChunk(SectionPos.blockToSectionCoord(wx), SectionPos.blockToSectionCoord(wz - 1))
+                            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz - 1) - 1 : topY;
+                    int hS = level.hasChunk(SectionPos.blockToSectionCoord(wx), SectionPos.blockToSectionCoord(wz + 1))
+                            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz + 1) - 1 : topY;
+                    int hW = level.hasChunk(SectionPos.blockToSectionCoord(wx - 1), SectionPos.blockToSectionCoord(wz))
+                            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx - 1, wz) - 1 : topY;
+                    int hE = level.hasChunk(SectionPos.blockToSectionCoord(wx + 1), SectionPos.blockToSectionCoord(wz))
+                            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING, wx + 1, wz) - 1 : topY;
+                    int minH = Math.min(topY, Math.min(Math.min(hN, hS), Math.min(hW, hE)));
+                    int maxH = Math.max(topY, Math.max(Math.max(hN, hS), Math.max(hW, hE)));
+                    terrain = (maxH - minH >= 4) ? "cliff" : "land";
+                }
+                String biome = level.getBiome(topPos).unwrapKey()
+                        .map(k -> k.location().toString()).orElse("unknown");
+                JsonObject c = new JsonObject();
+                c.addProperty("cx", cx);
+                c.addProperty("cz", cz);
+                c.addProperty("surface_y", topY);
+                c.addProperty("biome", biome);
+                c.addProperty("terrain", terrain);
+                cells.add(c);
+            }
+        }
+        out.add("cells", cells);
         return out;
     }
 

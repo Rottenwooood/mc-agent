@@ -12,6 +12,7 @@ import type {
   FailureReason,
   GuardSpec,
   Hand,
+  HoldOpts,
   InspectTarget,
   LookParams,
   MaybeFact,
@@ -21,6 +22,7 @@ import type {
   ResolvedWalkProfile,
   TagSelector,
   Target,
+  TrackAimOpts,
   Vec3,
   OrdinaryWatchSpec,
   WalkProfile,
@@ -307,6 +309,25 @@ export class L1Kernel {
     this.lastReturnTicket = this.deps.reflex.ticket();
   }
 
+  /** Reject a body-intent action if a safety intervention happened since the last delivered HUD. */
+  checkStaleIntent(tool: string): ActionResult | null {
+    if (isIntentExempt(tool)) return null;
+    if (this.deps.reflex.current.active) {
+      return this.fail(tool, 'precondition_failed', 'body busy: reflex in progress');
+    }
+    if (!this.deps.reflex.staleSince(this.lastReturnTicket)) return null;
+    const hud = this.hud();
+    this.noteDelivery();
+    return {
+      tool,
+      effectStatus: 'unobservable',
+      controlStatus: 'blocked',
+      reason: 'stale_intent',
+      reasonDetail: 'a safety intervention occurred after the last delivered HUD',
+      hud,
+    };
+  }
+
   get bodyLease(): BodyLease {
     return this.deps.lease;
   }
@@ -433,9 +454,15 @@ export class L1Kernel {
     undefined, opts?.until, 'generic', opts?.budget);
   }
 
-  async track(entityId: number, ticks = this.cfg.defaultTicks, until?: Expr, budget?: ActionBudget): Promise<ActionResult> {
+  async track(
+    entityId: number,
+    ticks = this.cfg.defaultTicks,
+    until?: Expr,
+    budget?: ActionBudget,
+    aimOpts?: Omit<TrackAimOpts, 'signal'>,
+  ): Promise<ActionResult> {
     return this.bodyAction('body.motion.track', 3, 'track', true, null, async (signal) =>
-      this.deps.body.motion.track(entityId, Math.max(1, ticks), { signal }),
+      this.deps.body.motion.track(entityId, Math.max(1, ticks), { ...aimOpts, signal }),
     undefined, until, 'generic', budget);
   }
 
@@ -457,7 +484,39 @@ export class L1Kernel {
     return this.bodyAction('body.hand.select', 3, 'select', true, null, async () => this.deps.body.hand.select(slot));
   }
 
-  async mine(pos: Vec3, face?: Face, budget?: ActionBudget): Promise<ActionResult> {
+  async mine(pos: Vec3, face?: Face, budget?: ActionBudget, allowWrongTool = false): Promise<ActionResult> {
+    if (!allowWrongTool) {
+      const targetFact = this.deps.store.blockAt(pos);
+      if (!isUnknown(targetFact) && !isAirSpec(targetFact.value)) {
+        const capFact = await this.deps.store.toolCapability([{ pos, expected: targetFact.value }]);
+        if (!isUnknown(capFact)) {
+          const cap = capFact.value.targets[0];
+          if (cap?.requiresCorrectToolForDrops) {
+            const self = this.deps.store.self?.value;
+            const heldItem = self?.mainHand;
+            let heldCandidate = cap.tools.find((t) => t.invSlot === null);
+            if (heldItem) {
+              const selectedSlot = self?.selectedSlot;
+              const matchedSlot = selectedSlot !== undefined
+                ? capFact.value.inventory.find((s) => s.invSlot === selectedSlot && normalizeId(s.item) === normalizeId(heldItem.item))?.invSlot
+                : capFact.value.inventory.find((s) => s.invSlot < 9 && normalizeId(s.item) === normalizeId(heldItem.item))?.invSlot;
+              if (matchedSlot !== undefined) {
+                heldCandidate = cap.tools.find((t) => t.invSlot === matchedSlot) ?? heldCandidate;
+              }
+            }
+            if (heldCandidate && !heldCandidate.correctForDrops) {
+              const heldDesc = heldItem ? normalizeId(heldItem.item) : 'empty hand';
+              return this.fail(
+                'body.hand.mine',
+                'precondition_failed',
+                `held ${heldDesc} cannot harvest ${normalizeId(targetFact.value.id)} (requires correct tool; equip proper tool or pass allowWrongTool:true)`,
+                [{ claim: 'tool_correct_for_drops', source: 'authoritative', value: { held: heldDesc, block: normalizeId(targetFact.value.id), correctForDrops: false } }],
+              );
+            }
+          }
+        }
+      }
+    }
     const ray = await this.deps.store.raycast({
       targetPos: pos,
       ...(face ? { face } : {}),
@@ -466,7 +525,7 @@ export class L1Kernel {
     if (isUnknown(ray)) return this.fail('body.hand.mine', 'insufficient_evidence', ray.reason);
     if (!ray.value.block) return this.fail('body.hand.mine', 'out_of_reach', 'target not in raycast');
     if (ray.value.block.pos[0] !== pos[0] || ray.value.block.pos[1] !== pos[1] || ray.value.block.pos[2] !== pos[2]) {
-      return this.fail('body.hand.mine', 'blocked_by_obstacle', 'raycast hit another block', [
+      return this.fail('body.hand.mine', 'blocked_by_obstacle', `raycast hit ${normalizeId(ray.value.block.block.id)} at ${ray.value.block.pos.join(',')} instead of ${pos.join(',')}`, [
         { claim: 'raycast_block', source: 'authoritative', value: ray.value.block },
       ]);
     }
@@ -506,9 +565,15 @@ export class L1Kernel {
     );
   }
 
-  async hold(hand: Hand = 'main', ticks = this.cfg.defaultTicks, until?: Expr, budget?: ActionBudget): Promise<ActionResult> {
+  async hold(
+    hand: Hand = 'main',
+    ticks = this.cfg.defaultTicks,
+    until?: Expr,
+    budget?: ActionBudget,
+    holdOpts?: Omit<HoldOpts, 'signal'>,
+  ): Promise<ActionResult> {
     return this.bodyAction('body.hand.hold', 3, 'hold', false, 'generic', async (signal) =>
-      this.deps.body.hand.hold(hand, Math.max(1, ticks), { signal }),
+      this.deps.body.hand.hold(hand, Math.max(1, ticks), { ...holdOpts, signal }),
     undefined, until, 'generic', budget);
   }
 
@@ -1059,14 +1124,15 @@ export class L1Kernel {
     const info = abortInfo(abortReason);
     const r = receiptCodeToReason(receipt.code ?? 'ok');
     if (!receipt.accepted && !info.reason) {
+      const resolvedReason = r ?? 'precondition_failed';
       return {
         tool,
         effectStatus: 'fail',
         controlStatus: r === 'cancelled' ? 'cancelled' : 'blocked',
         ...(controlOnly ? { controlOnly: true } : {}),
         attribution: 'unknown',
-        ...(r ? { reason: r } : { reason: 'precondition_failed' }),
-        ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
+        reason: resolvedReason,
+        reasonDetail: receipt.detail ?? `driver rejected action (${receipt.code ?? resolvedReason})`,
         ...(receipt.blocker ? { evidence: [{ claim: 'driver_blocker', source: 'authoritative', value: receipt.blocker }] } : {}),
         delta,
       };
@@ -1101,6 +1167,7 @@ export class L1Kernel {
         };
       }
       const stopFailure = this.deps.lease.lastStopFailure;
+      const baseDetail = info.detail ?? receipt.detail ?? (info.reason === 'cancelled' ? 'action cancelled' : `action interrupted (${info.reason})`);
       return {
         tool,
         effectStatus: 'unobservable',
@@ -1108,9 +1175,7 @@ export class L1Kernel {
         ...(controlOnly ? { controlOnly: true } : {}),
         attribution: 'unknown',
         reason: info.reason,
-        ...((info.detail ?? receipt.detail) !== undefined || stopFailure
-          ? { reasonDetail: `${info.detail ?? receipt.detail ?? ''}${stopFailure ? `${(info.detail ?? receipt.detail) ? '; ' : ''}stop failed: ${stopFailure.message}` : ''}` }
-          : {}),
+        reasonDetail: `${baseDetail}${stopFailure ? `; stop failed: ${stopFailure.message}` : ''}`,
         ...(stopFailure ? { evidence: [{ claim: 'stop_barrier_confirmed', source: 'authoritative' as const, value: false }] } : {}),
         delta,
       };
@@ -1123,7 +1188,7 @@ export class L1Kernel {
         ...(controlOnly ? { controlOnly: true } : {}),
         attribution: 'unknown',
         ...(untilHit ? {} : { reason: 'cancelled' as const }),
-        ...(receipt.detail ? { reasonDetail: receipt.detail } : {}),
+        reasonDetail: receipt.detail ?? (untilHit ? 'until satisfied' : 'action cancelled by driver'),
         delta,
       };
     }
@@ -1144,7 +1209,7 @@ export class L1Kernel {
       return { tool, effectStatus: 'pass', controlStatus: 'completed', controlOnly: true, attribution: 'self_temporal', delta };
     }
     if (mode === 'mine') {
-      if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', attribution: 'unknown', reason: 'insufficient_evidence', delta };
+      if (!target) return { tool, effectStatus: 'unobservable', controlStatus: 'completed', attribution: 'unknown', reason: 'insufficient_evidence', reasonDetail: 'mine target missing', delta };
       const change = delta.blocks.changes.find((c) => sameCell(c.pos, target));
       let finalSpec = change?.after;
       if (!finalSpec) {

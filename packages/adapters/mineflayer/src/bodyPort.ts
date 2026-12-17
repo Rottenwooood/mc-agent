@@ -15,12 +15,15 @@ import type {
   ControlFlags,
   Face,
   Hand,
+  HoldAimTarget,
+  HoldOpts,
   Receipt,
   ResolvedWalkProfile,
+  TrackAimOpts,
   Vec3,
   WindowOpOpts,
 } from '@mc-agent/schema';
-import { DEFAULT_WALK_PROFILE, MOTION_STREAM_GRACE_MS, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
+import { DEFAULT_WALK_PROFILE, MOTION_STREAM_GRACE_MS, predictInterceptPoint, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const { pathfinder, Movements, goals } = pathfinderPkg as any;
@@ -126,14 +129,23 @@ export class MineflayerBodyAdapter implements BodyPort {
       try {
         for (const chunk of request.chunks) {
           if (op.signal.aborted) return cancelled();
+          if (chunk.slot !== undefined) bot.setQuickBarSlot(chunk.slot);
           this.applyControls(chunk.keys);
           for (let i = 0; i < chunk.ticks; i += 1) {
-            if (chunk.yawDelta || chunk.pitchDelta) {
+            if (chunk.aim) {
+              const aim = chunk.aim;
+              const entity = 'entityId' in aim ? bot.entities[aim.entityId] : undefined;
+              const point = 'pos' in aim ? V(aim.pos) : entity?.position.offset(0, entity.height / 2, 0);
+              if (!point) return no('out_of_reach', 'stream target unavailable');
+              await bot.lookAt(point, true);
+              if (op.signal.aborted) return cancelled();
+            } else if (chunk.yawDelta || chunk.pitchDelta) {
               void bot.look(bot.entity.yaw - (chunk.yawDelta ?? 0) * rad / chunk.ticks,
                 Math.max(-Math.PI / 2, Math.min(Math.PI / 2, bot.entity.pitch - (chunk.pitchDelta ?? 0) * rad / chunk.ticks)), true)
                 .catch(() => {});
             }
-            this.updateStreamHand(chunk.hand ?? 'none');
+            if (chunk.press && i === 0) this.updateStreamHand('none');
+            this.updateStreamHand(chunk.press && i > 0 ? 'none' : chunk.hand ?? 'none', chunk.press);
             if (!await physicsTick(bot, op.signal)) {
               return op.signal.aborted ? cancelled() : no('stalled', 'physics tick timed out');
             }
@@ -200,7 +212,7 @@ export class MineflayerBodyAdapter implements BodyPort {
         op.end();
       }
     },
-    track: async (entityId, maxTicks, opts) => {
+    track: async (entityId, maxTicks, opts?: TrackAimOpts) => {
       if (opts?.signal?.aborted) return cancelled();
       const bot = this.b();
       const op = this.begin(opts?.signal);
@@ -209,12 +221,8 @@ export class MineflayerBodyAdapter implements BodyPort {
         while (Date.now() < end) {
           if (op.signal.aborted) return cancelled();
           const e = bot.entities[entityId];
-          if (!e) return ok('entity gone');
-          try {
-            await bot.lookAt(e.position.offset(0, e.height ? e.height * 0.5 : 0.9, 0), true);
-          } catch {
-            /* transient view errors do not end tracking */
-          }
+          if (!e) return no('out_of_reach', 'track target unavailable');
+          await aimMineflayerAt(bot, e, opts);
           const aborted = await sleep(50, op.signal);
           if (aborted) return cancelled();
         }
@@ -395,22 +403,50 @@ export class MineflayerBodyAdapter implements BodyPort {
     attack: async (entityId) => {
       const bot = this.b();
       const e = bot.entities[entityId];
-      if (!e) return no('error', 'entity not found');
       try {
-        await bot.lookAt(e.position.offset(0, (e.height ?? 1.8) * 0.5, 0), true);
-        bot.attack(e);
+        if (e) {
+          await bot.lookAt(e.position.offset(0, (e.height ?? 1.8) * 0.5, 0), true);
+          bot.attack(e);
+          return ok();
+        }
+        // Multi-part boss sub-entity (e.g. EnderDragonPart) is authoritative on the server even though
+        // Mineflayer only indexes the parent entity in bot.entities.
+        bot._client.write('use_entity', {
+          target: entityId,
+          mouse: 1,
+          sneaking: Boolean((bot as any).controlState?.sneak),
+        });
+        bot.swingArm('right');
         return ok();
       } catch (err) {
         return no('error', msg(err));
       }
     },
-    hold: async (hand, maxTicks, opts) => {
+    hold: async (hand, maxTicks, opts?: HoldOpts) => {
       const bot = this.b();
+      if (opts?.signal?.aborted) return cancelled();
       const op = this.begin(opts?.signal);
       try {
+        const aim = opts?.aim;
+        if (aim) {
+          await applyMineflayerHoldAim(bot, aim);
+          // Let Mineflayer's physics loop flush the updated yaw/pitch packet to the server before use_item.
+          const lookAborted = await sleep(60, op.signal);
+          if (lookAborted) return cancelled();
+        }
         bot.activateItem(hand === 'off');
-        const aborted = await sleep(maxTicks * 50, op.signal);
-        return aborted ? cancelled() : ok();
+        if (!aim) {
+          const aborted = await sleep(maxTicks * 50, op.signal);
+          return aborted ? cancelled() : ok();
+        }
+        const end = Date.now() + maxTicks * 50;
+        while (Date.now() < end) {
+          if (op.signal.aborted) return cancelled();
+          await applyMineflayerHoldAim(bot, aim);
+          const aborted = await sleep(50, op.signal);
+          if (aborted) return cancelled();
+        }
+        return ok();
       } catch (e) {
         return no('error', msg(e));
       } finally {
@@ -687,14 +723,34 @@ export class MineflayerBodyAdapter implements BodyPort {
   private streamHand: 'none' | 'attack' | 'use' = 'none';
   private streamDig?: string;
 
-  private updateStreamHand(next: 'none' | 'attack' | 'use'): void {
+  private updateStreamHand(next: 'none' | 'attack' | 'use', press = false): void {
     const bot = this.b();
-    if (this.streamHand !== next) {
+    const changed = this.streamHand !== next;
+    if (changed) {
       if (this.streamHand === 'attack' && this.streamDig) bot.stopDigging();
       if (this.streamHand === 'use') bot.deactivateItem();
-      if (next === 'use') bot.activateItem();
       this.streamHand = next;
       this.streamDig = undefined;
+    }
+    if (next === 'use') {
+      const hitBlock = bot.blockAtCursor(4.5);
+      const heldName = bot.heldItem?.name ?? '';
+      const isBucketLike = heldName.includes('bucket');
+      if (hitBlock && !isBucketLike) {
+        const faces: readonly Face[] = ['down', 'up', 'north', 'south', 'west', 'east'];
+        const face: Face = faces[(hitBlock as any).face ?? 1] ?? 'up';
+        sendUseBlock(bot, hitBlock, face, [0.5, 0.5, 0.5], 0);
+        bot.swingArm('right');
+      } else if (isBucketLike) {
+        // MLG water bucket: pulse use_item once ground enters 4.5m reach, and stop as soon as water_bucket empties!
+        if (press || (hitBlock && heldName !== 'bucket')) {
+          bot.activateItem();
+          bot.swingArm('right');
+        }
+      } else if (changed) {
+        bot.activateItem();
+      }
+      return;
     }
     if (next !== 'attack') return;
     const block = bot.blockAtCursor(4.5);
@@ -899,4 +955,39 @@ function raceOp<T>(
       },
     );
   });
+}
+
+async function aimMineflayerAt(bot: any, e: any, opts?: TrackAimOpts): Promise<void> {
+  const halfH = e.name === 'ender_dragon' ? 2.5 : (e.height ? e.height * 0.5 : 0.9);
+  const center: Vec3 = [e.position.x, e.position.y + halfH, e.position.z];
+  let target: Vec3 = center;
+  if (opts?.aimMode === 'lead' && bot.entity?.position) {
+    const eye: Vec3 = [
+      bot.entity.position.x,
+      bot.entity.position.y + (bot.entity.eyeHeight ?? 1.62),
+      bot.entity.position.z,
+    ];
+    const vel: Vec3 = [e.velocity?.x ?? 0, e.velocity?.y ?? 0, e.velocity?.z ?? 0];
+    target = predictInterceptPoint(eye, center, vel, opts.projectileSpeed ?? 3.0, opts.gravity ?? 0.05);
+  }
+  try {
+    await bot.lookAt(V(target), true);
+  } catch {
+    /* transient view errors do not end tracking */
+  }
+}
+
+async function applyMineflayerHoldAim(bot: any, aim: HoldAimTarget): Promise<void> {
+  if ('pos' in aim) {
+    try {
+      await bot.lookAt(V(aim.pos), true);
+    } catch {
+      /* transient view errors do not end hold */
+    }
+    return;
+  }
+  const e = bot.entities?.[aim.entityId];
+  if (e) {
+    await aimMineflayerAt(bot, e, aim);
+  }
 }

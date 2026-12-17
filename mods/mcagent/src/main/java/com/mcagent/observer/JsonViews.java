@@ -13,8 +13,11 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.NeutralMob;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -24,21 +27,41 @@ import net.minecraft.world.entity.monster.piglin.PiglinAi;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.projectile.EyeOfEnder;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.AnvilMenu;
+import net.minecraft.world.inventory.BeaconMenu;
+import net.minecraft.world.inventory.BrewingStandMenu;
+import net.minecraft.world.inventory.CartographyTableMenu;
 import net.minecraft.world.inventory.ContainerData;
 import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.EnchantmentMenu;
+import net.minecraft.world.inventory.FurnaceResultSlot;
+import net.minecraft.world.inventory.GrindstoneMenu;
+import net.minecraft.world.inventory.HorseInventoryMenu;
 import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.LoomMenu;
 import net.minecraft.world.inventory.MerchantMenu;
+import net.minecraft.world.inventory.MerchantResultSlot;
+import net.minecraft.world.inventory.ResultContainer;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.inventory.SmithingMenu;
+import net.minecraft.world.inventory.StonecutterMenu;
+import net.minecraft.world.item.BucketItem;
+import net.minecraft.world.item.Equipable;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.MilkBucketItem;
+import net.minecraft.world.item.SolidBucketItem;
+import net.minecraft.world.item.UseAnim;
 import net.minecraft.world.item.alchemy.PotionUtils;
+import net.minecraft.world.item.crafting.StonecutterRecipe;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
@@ -50,13 +73,67 @@ import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Read-only JSON projections of authoritative server state (wire names are snake_case). */
 public final class JsonViews {
 
+    private record BaseBlockMeta(
+            String id,
+            String[][] props,
+            boolean hasBlockEntity,
+            int maxAge,
+            boolean isMature,
+            String fluidKind,
+            int fluidAmount,
+            boolean fluidFalling,
+            boolean fluidSource
+    ) {}
+
+    private static final ConcurrentHashMap<BlockState, BaseBlockMeta> BLOCK_META_CACHE = new ConcurrentHashMap<>(512);
+
     private JsonViews() {}
 
     // ---- blocks ----
+
+    private static BaseBlockMeta metaOf(BlockState state) {
+        return BLOCK_META_CACHE.computeIfAbsent(state, JsonViews::computeBaseMeta);
+    }
+
+    private static BaseBlockMeta computeBaseMeta(BlockState state) {
+        ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        String id = rl == null ? "unknown" : rl.toString();
+        var properties = state.getProperties();
+        String[][] props = properties.isEmpty() ? null : new String[properties.size()][2];
+        int maxAge = -1;
+        boolean isMature = false;
+        boolean isCrop = state.getBlock() instanceof CropBlock;
+        if (isCrop) {
+            CropBlock crop = (CropBlock) state.getBlock();
+            maxAge = crop.getMaxAge();
+            isMature = crop.isMaxAge(state);
+        }
+        int idx = 0;
+        for (Property<?> p : properties) {
+            props[idx][0] = p.getName();
+            props[idx][1] = valueName(state, p);
+            idx++;
+            if (!isCrop && maxAge < 0 && "age".equals(p.getName()) && p instanceof IntegerProperty ip) {
+                int max = 0;
+                for (int v : ip.getPossibleValues()) {
+                    if (v > max) max = v;
+                }
+                maxAge = max;
+                isMature = state.getValue(ip) >= max;
+            }
+        }
+        FluidState fs = state.getFluidState();
+        String fKind = fs.isEmpty() ? null : fluidKind(fs);
+        int fAmount = fs.isEmpty() ? 0 : fs.getAmount();
+        boolean fFalling = !fs.isEmpty() && fAmount == 8 && !fs.isSource();
+        boolean fSource = !fs.isEmpty() && fs.isSource();
+        return new BaseBlockMeta(id, props, state.hasBlockEntity(), maxAge, isMature, fKind, fAmount, fFalling, fSource);
+    }
 
     /** Wire projection of one committed block change (event log and SSE share it). */
     public static JsonObject blockChange(EventLog.BlockChange change) {
@@ -89,44 +166,29 @@ public final class JsonViews {
     }
 
     public static JsonObject spec(BlockState state, boolean includeProps) {
+        BaseBlockMeta meta = metaOf(state);
         JsonObject o = new JsonObject();
-        o.addProperty("id", blockId(state));
-        if (includeProps) {
+        o.addProperty("id", meta.id());
+        if (includeProps && meta.props() != null) {
             JsonObject props = new JsonObject();
-            for (Property<?> p : state.getProperties()) {
-                props.addProperty(p.getName(), valueName(state, p));
+            for (String[] pair : meta.props()) {
+                props.addProperty(pair[0], pair[1]);
             }
-            if (props.size() > 0) {
-                o.add("props", props);
-            }
+            o.add("props", props);
         }
-        if (state.hasBlockEntity()) {
+        if (meta.hasBlockEntity()) {
             o.addProperty("has_block_entity", true);
         }
-        if (state.getBlock() instanceof CropBlock crop) {
-            o.addProperty("max_age", crop.getMaxAge());
-            o.addProperty("is_mature", crop.isMaxAge(state));
-        } else {
-            for (Property<?> p : state.getProperties()) {
-                if ("age".equals(p.getName()) && p instanceof IntegerProperty ip) {
-                    int maxAge = 0;
-                    for (int v : ip.getPossibleValues()) {
-                        if (v > maxAge) maxAge = v;
-                    }
-                    int curAge = state.getValue(ip);
-                    o.addProperty("max_age", maxAge);
-                    o.addProperty("is_mature", curAge >= maxAge);
-                    break;
-                }
-            }
+        if (meta.maxAge() >= 0) {
+            o.addProperty("max_age", meta.maxAge());
+            o.addProperty("is_mature", meta.isMature());
         }
-        FluidState fs = state.getFluidState();
-        if (!fs.isEmpty()) {
+        if (meta.fluidKind() != null) {
             JsonObject f = new JsonObject();
-            f.addProperty("kind", fluidKind(fs));
-            f.addProperty("amount", fs.getAmount());
-            f.addProperty("falling", fs.getAmount() == 8 && !fs.isSource());
-            f.addProperty("source", fs.isSource());
+            f.addProperty("kind", meta.fluidKind());
+            f.addProperty("amount", meta.fluidAmount());
+            f.addProperty("falling", meta.fluidFalling());
+            f.addProperty("source", meta.fluidSource());
             o.add("fluid", f);
         }
         return o;
@@ -143,8 +205,7 @@ public final class JsonViews {
     }
 
     public static String blockId(BlockState state) {
-        ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        return rl == null ? "unknown" : rl.toString();
+        return metaOf(state).id();
     }
 
     // ---- items ----
@@ -184,6 +245,47 @@ public final class JsonViews {
                 o.addProperty("potion", id.toString());
             }
         }
+        // Generic item capability metadata from Minecraft's own registries/interfaces (zero hardcoding).
+        if (stack.isEdible()) {
+            o.addProperty("edible", true);
+            FoodProperties food = stack.getItem().getFoodProperties();
+            if (food != null) {
+                o.addProperty("nutrition", food.getNutrition());
+                o.addProperty("saturation_modifier", food.getSaturationModifier());
+            }
+        }
+        UseAnim anim = stack.getUseAnimation();
+        if (anim != UseAnim.NONE) {
+            o.addProperty("use_anim", anim.name().toLowerCase());
+            int dur = stack.getUseDuration();
+            if (dur > 0) o.addProperty("use_duration", dur);
+        }
+        Equipable equipable = Equipable.get(stack);
+        if (equipable != null) {
+            o.addProperty("equip_slot", equipable.getEquipmentSlot().getName());
+        }
+        if (stack.getItem() instanceof BucketItem || stack.getItem() instanceof SolidBucketItem || stack.getItem() instanceof MilkBucketItem) {
+            o.addProperty("is_bucket", true);
+        }
+        var mods = stack.getAttributeModifiers(EquipmentSlot.MAINHAND);
+        var dmgMods = mods.get(Attributes.ATTACK_DAMAGE);
+        if (!dmgMods.isEmpty()) {
+            double dmg = 1.0;
+            for (AttributeModifier m : dmgMods) {
+                if (m.getOperation() == AttributeModifier.Operation.ADDITION) dmg += m.getAmount();
+            }
+            int sharp = EnchantmentHelper.getItemEnchantmentLevel(Enchantments.SHARPNESS, stack);
+            if (sharp > 0) dmg += 0.5 * sharp + 0.5;
+            o.addProperty("attack_damage", dmg);
+        }
+        var spdMods = mods.get(Attributes.ATTACK_SPEED);
+        if (!spdMods.isEmpty()) {
+            double spd = 4.0;
+            for (AttributeModifier m : spdMods) {
+                if (m.getOperation() == AttributeModifier.Operation.ADDITION) spd += m.getAmount();
+            }
+            o.addProperty("attack_speed", spd);
+        }
         return o;
     }
 
@@ -195,11 +297,37 @@ public final class JsonViews {
         ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
         o.addProperty("type", key == null ? "unknown" : key.toString());
         o.add("pos", vec(e.getX(), e.getY(), e.getZ()));
-        Vec3 vel = e.getDeltaMovement();
+        Vec3 vel = effectiveVelocity(e);
         o.add("vel", vec(vel.x, vel.y, vel.z));
         o.addProperty("yaw", e.getYRot());
         o.addProperty("pitch", e.getXRot());
-        o.addProperty("projectile", e instanceof Projectile);
+        o.addProperty("bb_width", e.getBbWidth());
+        o.addProperty("bb_height", e.getBbHeight());
+        if (e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon dragon) {
+            var parts = dragon.getSubEntities();
+            net.minecraft.world.entity.boss.EnderDragonPart chosen = null;
+            if (parts != null && parts.length > 0) {
+                for (var part : parts) {
+                    if (part.distanceToSqr(dragon) > 20.0 * 20.0) continue;
+                    if ("body".equals(part.name)) { chosen = part; break; }
+                    if (chosen == null) chosen = part;
+                }
+                if (viewer != null && dragon.distanceToSqr(viewer) <= 12.0 * 12.0) {
+                    double bestD = Double.MAX_VALUE;
+                    for (var part : parts) {
+                        if (part.distanceToSqr(dragon) > 20.0 * 20.0) continue;
+                        double d = part.distanceToSqr(viewer);
+                        if (d < bestD) { bestD = d; chosen = part; }
+                    }
+                }
+            }
+            if (chosen != null) {
+                Vec3 c = chosen.getBoundingBox().getCenter();
+                o.add("aim_pos", vec(c.x, c.y, c.z));
+                o.addProperty("part_entity_id", chosen.getId());
+            }
+        }
+        o.addProperty("projectile", e instanceof Projectile || e instanceof EyeOfEnder);
         o.addProperty("on_ground", e.onGround());
         if (e instanceof LivingEntity living) {
             o.addProperty("hp", living.getHealth());
@@ -215,6 +343,14 @@ public final class JsonViews {
             o.add("item_drop", d);
         }
         return o;
+    }
+
+    private static Vec3 effectiveVelocity(Entity e) {
+        Vec3 vel = e.getDeltaMovement();
+        if (vel.lengthSqr() > 1e-6) {
+            return vel;
+        }
+        return new Vec3(e.getX() - e.xOld, e.getY() - e.yOld, e.getZ() - e.zOld);
     }
 
     // ---- self ----
@@ -246,6 +382,7 @@ public final class JsonViews {
         o.addProperty("sky_light", level.getBrightness(LightLayer.SKY, feet));
         o.addProperty("light", level.getMaxLocalRawBrightness(feet));
         o.addProperty("on_ground", p.onGround());
+        o.addProperty("fall_distance", p.fallDistance);
         o.addProperty("in_lava", p.isInLava());
         o.addProperty("in_water", p.isInWater());
         Entity vehicle = p.getVehicle();
@@ -261,6 +398,8 @@ public final class JsonViews {
             if (blocker != null) o.add("collision", blocker);
         }
         o.addProperty("sneaking", p.isShiftKeyDown());
+        o.addProperty("sleeping", p.isSleeping());
+        o.addProperty("selected_slot", p.getInventory().selected);
         o.addProperty("game_mode", p.gameMode.getGameModeForPlayer().getName());
         o.addProperty("attack_cooldown", p.getAttackStrengthScale(0.0F));
         o.addProperty("window_id", p.containerMenu.containerId);
@@ -367,7 +506,12 @@ public final class JsonViews {
             JsonObject s = new JsonObject();
             s.addProperty("menu_slot", i);
             Integer inv = invIndex(slot);
-            s.addProperty("section", section(menu, i, inv));
+            String sec = section(menu, i, inv);
+            s.addProperty("section", sec);
+            s.addProperty("slot_role", slotRole(slot, inv, sec));
+            if (!slot.isActive()) {
+                s.addProperty("active", false);
+            }
             if (inv != null) {
                 s.addProperty("inv_index", inv);
             }
@@ -438,6 +582,26 @@ public final class JsonViews {
             m.add("offers", offers);
             o.add("merchant", m);
         }
+        if (menu instanceof BrewingStandMenu brewing) {
+            JsonObject b = new JsonObject();
+            b.addProperty("brew_time", brewing.getBrewingTicks());
+            b.addProperty("fuel", brewing.getFuel());
+            o.add("brewing", b);
+        }
+        if (menu instanceof StonecutterMenu sc) {
+            JsonObject scObj = new JsonObject();
+            scObj.addProperty("selected_index", sc.getSelectedRecipeIndex());
+            JsonArray recipes = new JsonArray();
+            int idx = 0;
+            for (StonecutterRecipe r : sc.getRecipes()) {
+                JsonObject ro = new JsonObject();
+                ro.addProperty("index", idx++);
+                ro.add("result", item(r.getResultItem(p.level().registryAccess())));
+                recipes.add(ro);
+            }
+            scObj.add("recipes", recipes);
+            o.add("stonecutter", scObj);
+        }
         return o;
     }
 
@@ -466,6 +630,34 @@ public final class JsonViews {
         return index >= 0 && index <= 40 ? index : null;
     }
 
+    private static final ItemStack PROBE_STONE = new ItemStack(Items.STONE);
+    private static final ItemStack PROBE_STICK = new ItemStack(Items.STICK);
+
+    /**
+     * Generic slot role derived from Minecraft's own Slot/Container contracts (works for all
+     * vanilla workstations AND modded GUIs/Curios/Trinkets without hardcoding mod names).
+     */
+    private static String slotRole(Slot slot, Integer inv, String sec) {
+        if (inv != null) {
+            if (inv >= 36 && inv <= 39) return "armor";
+            if (inv == 40) return "offhand";
+            return inv <= 8 ? "player_hotbar" : "player_main";
+        }
+        if ("mod_extra".equals(sec)) return "mod_extra";
+        if (slot.container instanceof ResultContainer
+                || slot instanceof FurnaceResultSlot
+                || slot instanceof MerchantResultSlot
+                || sec.endsWith("_out")
+                || "output".equals(sec)) {
+            return "output";
+        }
+        if ("fuel".equals(sec) || "brewing_fuel".equals(sec)) return "fuel";
+        if (!slot.mayPlace(PROBE_STONE) && !slot.mayPlace(PROBE_STICK)) {
+            return "restricted_input";
+        }
+        return "container";
+    }
+
     private static String section(AbstractContainerMenu menu, int i, Integer inv) {
         if (inv != null) {
             if (inv >= 36 && inv <= 39) return "armor";
@@ -476,6 +668,7 @@ public final class JsonViews {
         if (menu instanceof InventoryMenu) {
             if (i == 0) return "craft_out";
             if (i <= 4) return "craft_in";
+            return "mod_extra";
         } else if (menu instanceof CraftingMenu) {
             if (i == 0) return "craft_out";
             if (i <= 9) return "craft_in";
@@ -494,6 +687,36 @@ public final class JsonViews {
             if (i == 0) return "trade_in1";
             if (i == 1) return "trade_in2";
             if (i == 2) return "trade_out";
+        } else if (menu instanceof BrewingStandMenu) {
+            if (i >= 0 && i <= 2) return "brewing_bottle";
+            if (i == 3) return "brewing_ingredient";
+            if (i == 4) return "brewing_fuel";
+        } else if (menu instanceof StonecutterMenu) {
+            if (i == 0) return "stonecutter_in";
+            if (i == 1) return "stonecutter_out";
+        } else if (menu instanceof GrindstoneMenu) {
+            if (i == 0) return "grindstone_in1";
+            if (i == 1) return "grindstone_in2";
+            if (i == 2) return "grindstone_out";
+        } else if (menu instanceof SmithingMenu) {
+            if (i == 0) return "smithing_template";
+            if (i == 1) return "smithing_base";
+            if (i == 2) return "smithing_addition";
+            if (i == 3) return "smithing_out";
+        } else if (menu instanceof LoomMenu) {
+            if (i == 0) return "loom_banner";
+            if (i == 1) return "loom_dye";
+            if (i == 2) return "loom_pattern";
+            if (i == 3) return "loom_out";
+        } else if (menu instanceof CartographyTableMenu) {
+            if (i == 0) return "cartography_map";
+            if (i == 1) return "cartography_additional";
+            if (i == 2) return "cartography_out";
+        } else if (menu instanceof BeaconMenu) {
+            if (i == 0) return "beacon_payment";
+        } else if (menu instanceof HorseInventoryMenu) {
+            if (i == 0) return "horse_saddle";
+            if (i == 1) return "horse_armor";
         }
         return "container";
     }

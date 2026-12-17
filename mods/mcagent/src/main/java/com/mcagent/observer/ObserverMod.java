@@ -67,6 +67,7 @@ public class ObserverMod implements ModInitializer {
             }
             HttpApi.stop();
             Surface.clearCache();
+            EntityVisibility.clearAll();
             server = null;
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> {
@@ -80,6 +81,7 @@ public class ObserverMod implements ModInitializer {
                 et.forget(handler.player.getUUID());
             }
             Surface.forget(handler.player.getUUID());
+            EntityVisibility.forget(handler.player.getUUID());
             StreamHub h = hub;
             if (h != null) {
                 h.closeFor(name);
@@ -182,23 +184,49 @@ public class ObserverMod implements ModInitializer {
         if (h == null) {
             return;
         }
-        var surfaces = new HashMap<ServerPlayer, Surface>();
+        var acquired = new HashMap<ServerPlayer, Surface.Acquired>();
+        var topologyChangedPlayers = new HashSet<String>();
         List<EventLog.BlockChange> changes = events.flush(change -> {
             ServerLevel level = levelOf(s, change.dimension());
             if (level == null) return Set.of();
-            BlockPos pos = new BlockPos(change.x(), change.y(), change.z());
+            int cx = change.x(), cy = change.y(), cz = change.z();
             var audience = new HashSet<String>();
             for (ServerPlayer p : level.players()) {
-                if (!pos.closerThan(BlockPos.containing(p.getEyePosition()), 42)) continue;
-                if (surfaces.computeIfAbsent(p, key -> Surface.of(key, Surface.RADIUS)).isExposed(pos)) {
+                double dx = p.getX() - (cx + 0.5);
+                double dy = p.getEyeY() - (cy + 0.5);
+                double dz = p.getZ() - (cz + 0.5);
+                if (dx * dx + dy * dy + dz * dz >= 42.0 * 42.0) continue;
+                Surface.Acquired acq = acquired.computeIfAbsent(p, key -> Surface.acquire(key, Surface.RADIUS));
+                if (acq.topologyChanged()) {
+                    topologyChangedPlayers.add(p.getName().getString());
+                }
+                if (acq.surface().isExposed(cx, cy, cz)) {
                     audience.add(p.getName().getString());
                 }
             }
             return audience;
         });
         for (EventLog.BlockChange change : changes) {
-            String data = JsonViews.blockChange(change).toString();
-            for (String player : change.audience()) h.sendToPlayer(player, "block_changed", data);
+            JsonObject base = JsonViews.blockChange(change);
+            String local = null;
+            String topo = null;
+            for (String player : change.audience()) {
+                if (topologyChangedPlayers.contains(player)) {
+                    if (topo == null) {
+                        JsonObject withTopo = base.deepCopy();
+                        withTopo.addProperty("topology_changed", true);
+                        topo = withTopo.toString();
+                    }
+                    h.sendToPlayer(player, "block_changed", topo);
+                } else {
+                    if (local == null) {
+                        JsonObject withLocal = base.deepCopy();
+                        withLocal.addProperty("topology_changed", false);
+                        local = withLocal.toString();
+                    }
+                    h.sendToPlayer(player, "block_changed", local);
+                }
+            }
         }
         PlayerDiffTracker t = tracker;
         EntityDiffTracker et = entityTracker;

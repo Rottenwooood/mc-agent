@@ -1,10 +1,11 @@
 // Controlled emergency reflex execution (spec §6.1-4). This class no longer owns
 // danger detection: Session rules decide when to call it, and the assembly layer injects
-// the bounded Flow executor. It only owns the P0 scope, intervention counter and ticket.
+// the bounded Flow executor. It only owns the P0 scope, intervention counter, ticket,
+// pre-execution interrupt signal, and post-execution structured completion receipt.
 
 import type { ActionResult, FlowBudget, ReflexExecutor, ReflexRequest } from '@mc-agent/schema';
 import type { AlertMailbox } from './alerts.js';
-import type { BodyLease } from './lease.js';
+import { LeaseBusyError, type BodyLease } from './lease.js';
 
 export interface ReflexState {
   epoch: number;
@@ -15,6 +16,27 @@ export interface ReflexState {
 
 export interface ReflexTicket {
   intervention: number;
+}
+
+export interface ReflexInterruptEvent {
+  ruleId: string;
+  description?: string;
+  flow?: string;
+  interruptedAction?: string;
+  tick: number;
+}
+
+export interface ReflexCompletionEvent {
+  ruleId: string;
+  description?: string;
+  flow: string;
+  effectStatus: ActionResult['effectStatus'];
+  controlStatus: ActionResult['controlStatus'];
+  reason?: ActionResult['reason'];
+  reasonDetail?: string;
+  interruptedAction?: string;
+  hud: ActionResult['hud'];
+  tick: number;
 }
 
 export type ReflexOutcome = 'reflex' | 'busy' | 'unavailable' | 'cancelled';
@@ -37,6 +59,8 @@ export class IdleReflex {
     private readonly alerts: AlertMailbox,
     private readonly hardLimit: Partial<FlowBudget> = {},
     private readonly onTrigger?: (state: ReflexState, ruleId: string) => void,
+    private readonly onInterruptStart?: (event: ReflexInterruptEvent) => void,
+    private readonly onReflexComplete?: (event: ReflexCompletionEvent) => void,
   ) {}
 
   setExecutor(executor: ReflexExecutor | undefined): void {
@@ -73,26 +97,45 @@ export class IdleReflex {
     this.revoked += 1;
   }
 
+  /** Forcibly preempt an active P0 reflex so the agent can take over the body immediately. */
+  async cancelActive(detail = 'overridden by agent'): Promise<boolean> {
+    if (!this.state.active) return false;
+    this.revoke();
+    await this.lease.preempt(0, 'cancelled', detail);
+    return true;
+  }
+
   bumpIntervention(): void {
     this.interventionCount += 1;
     this.state = { ...this.state, intervention: this.interventionCount };
   }
 
-  async run(request: ReflexRequest, ruleId: string, tick = 0): Promise<ReflexOutcome> {
+  notifyInterrupt(event: ReflexInterruptEvent): void {
+    this.onInterruptStart?.(event);
+  }
+
+  async run(
+    request: ReflexRequest,
+    ruleId: string,
+    tick = 0,
+    opts: { interruptBusy?: boolean; description?: string } = {},
+  ): Promise<ReflexOutcome> {
     if (this.stopped || !this.executor) return 'unavailable';
     const executor = this.executor;
     const generation = this.revoked;
     const stopGeneration = this.lease.stopGeneration;
     if (generation !== this.revoked || stopGeneration !== this.lease.stopGeneration) return 'cancelled';
-    const outcome = await this.lease.tryRunScoped(0, `reflex:${ruleId}`, async (signal) => {
+
+    const interruptedAction = this.lease.info?.label;
+    const executeScoped = async (signal: AbortSignal): Promise<ReflexOutcome> => {
       if (signal.aborted || generation !== this.revoked || stopGeneration !== this.lease.stopGeneration) {
-        return 'cancelled' as const;
+        return 'cancelled';
       }
       const rules = this.hardLimit;
       const budget: FlowBudget = {
-        maxSteps: rules.maxSteps ?? DEFAULT_REFLEX_LIMIT.maxSteps,
-        maxTicks: rules.maxTicks ?? DEFAULT_REFLEX_LIMIT.maxTicks,
-        maxWallMs: rules.maxWallMs ?? DEFAULT_REFLEX_LIMIT.maxWallMs,
+        maxSteps: request.budget.maxSteps ?? rules.maxSteps ?? DEFAULT_REFLEX_LIMIT.maxSteps,
+        maxTicks: request.budget.maxTicks ?? rules.maxTicks ?? DEFAULT_REFLEX_LIMIT.maxTicks,
+        maxWallMs: request.budget.maxWallMs ?? rules.maxWallMs ?? DEFAULT_REFLEX_LIMIT.maxWallMs,
       };
       this.state = {
         epoch: this.state.epoch + 1,
@@ -101,25 +144,68 @@ export class IdleReflex {
         lastRule: ruleId,
       };
       this.bumpIntervention();
-      this.alerts.push({
-        watchId: ruleId,
-        tick,
-        policy: 'preempt',
-        reason: 'reflex_triggered',
-        data: { ruleId, flow: request.flow },
-      });
       this.onTrigger?.(this.state, ruleId);
+      this.onInterruptStart?.({
+        ruleId,
+        ...(opts.description !== undefined ? { description: opts.description } : {}),
+        flow: request.flow,
+        ...(interruptedAction !== undefined ? { interruptedAction } : {}),
+        tick,
+      });
+
+      let result: ActionResult | undefined;
       try {
-        const result: ActionResult = await executor({ ...request, budget }, signal);
+        result = await executor({ ...request, budget }, signal);
         // L1/Flow subcalls may have drained the mailbox into their result HUD. Put
         // those alerts back so the next external response is the single consumer.
         for (const alert of result.hud?.alerts ?? []) this.alerts.push(alert);
-        return result.controlStatus === 'cancelled' ? 'cancelled' as const : 'reflex' as const;
+        return result.controlStatus === 'cancelled' ? 'cancelled' : 'reflex';
       } finally {
         this.bumpIntervention();
         this.state = { ...this.state, active: false, intervention: this.interventionCount };
+        const receiptData = {
+          ruleId,
+          ...(opts.description !== undefined ? { description: opts.description } : {}),
+          flow: request.flow,
+          effectStatus: result?.effectStatus ?? ('unobservable' as const),
+          controlStatus: result?.controlStatus ?? ('blocked' as const),
+          ...(result?.reason !== undefined ? { reason: result.reason } : {}),
+          ...(result?.reasonDetail !== undefined ? { reasonDetail: result.reasonDetail } : {}),
+          ...(interruptedAction !== undefined ? { interruptedAction } : {}),
+        };
+        this.alerts.push({
+          watchId: ruleId,
+          tick,
+          policy: 'preempt',
+          reason: 'reflex_completed',
+          data: receiptData,
+        });
+        if (result) {
+          this.onReflexComplete?.({
+            ...receiptData,
+            hud: result.hud,
+            tick,
+          });
+        }
       }
-    });
+    };
+
+    if (opts.interruptBusy) {
+      try {
+        return await this.lease.preemptAndRunScoped(
+          0,
+          `reflex:${ruleId}`,
+          'reflex_triggered',
+          opts.description ?? ruleId,
+          (signal) => executeScoped(signal),
+        );
+      } catch (e) {
+        if (e instanceof LeaseBusyError) return 'busy';
+        throw e;
+      }
+    }
+
+    const outcome = await this.lease.tryRunScoped(0, `reflex:${ruleId}`, (signal) => executeScoped(signal));
     return outcome ?? 'busy';
   }
 }

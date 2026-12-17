@@ -385,7 +385,7 @@ export const safe = [
     const original = predicate(matches(signal, stone));
     await add(a, id, original);
     try {
-      for (const spec of [timer(0), { kind: 'session', when: true, rearm: false, response: { kind: 'notify' } }]) {
+      for (const spec of [timer(0), { kind: 'session', when: true, repeat: 'untilReset', resetWhen: false, onTrigger: 'record' }]) {
         const rejected = await watch(a, 'add', { id, spec });
         assert.equal(rejected.reason, 'precondition_failed', JSON.stringify(rejected));
         assert.match(rejected.reasonDetail, /already exists/);

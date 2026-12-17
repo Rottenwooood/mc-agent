@@ -77,12 +77,22 @@ export class KernelActionInvoker implements FlowActionInvoker {
           ...(args.budget !== undefined ? { budget: args.budget as ActionBudget } : {}),
         },
       );
-      case 'body.motion.track': return k.track(Number(args.entityId), Number(args.ticks ?? 100), args.until as Expr | undefined, args.budget as ActionBudget | undefined);
+      case 'body.motion.track': return k.track(
+        Number(args.entityId),
+        Number(args.ticks ?? 100),
+        args.until as Expr | undefined,
+        args.budget as ActionBudget | undefined,
+        {
+          ...(args.aimMode !== undefined ? { aimMode: args.aimMode as 'center' | 'lead' } : {}),
+          ...(args.projectileSpeed !== undefined ? { projectileSpeed: Number(args.projectileSpeed) } : {}),
+          ...(args.gravity !== undefined ? { gravity: Number(args.gravity) } : {}),
+        },
+      );
       case 'body.motion.stop': return k.stop();
       case 'body.hand.select': return k.select(Number(args.slot));
       case 'body.hand.mine': {
         if (!isVec3(args.pos)) return this.blocked('body.hand.mine', 'precondition_failed');
-        return k.mine(args.pos, args.face as never, args.budget as ActionBudget | undefined);
+        return k.mine(args.pos, args.face as never, args.budget as ActionBudget | undefined, args.allowWrongTool === true);
       }
       case 'body.hand.use_block': {
         if (!isVec3(args.pos)) return this.blocked('body.hand.use_block', 'precondition_failed');
@@ -90,7 +100,13 @@ export class KernelActionInvoker implements FlowActionInvoker {
       }
       case 'body.hand.use_entity': return k.useEntity(Number(args.entityId), args as never);
       case 'body.hand.attack': return k.attack(Number(args.entityId));
-      case 'body.hand.hold': return k.hold((args.hand as 'main' | 'off') ?? 'main', Number(args.ticks ?? 100), args.until as Expr | undefined, args.budget as ActionBudget | undefined);
+      case 'body.hand.hold': return k.hold(
+        (args.hand as 'main' | 'off') ?? 'main',
+        Number(args.ticks ?? 100),
+        args.until as Expr | undefined,
+        args.budget as ActionBudget | undefined,
+        args.aim !== undefined ? { aim: args.aim as never } : undefined,
+      );
       case 'body.window.click': return k.click(Number(args.menuSlot), args.mode as never, args.hotbar as number | undefined);
       case 'body.window.button': return k.button(Number(args.buttonId));
       case 'body.window.rename': return k.rename(String(args.text));

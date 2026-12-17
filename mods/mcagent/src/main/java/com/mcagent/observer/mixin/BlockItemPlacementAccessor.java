@@ -10,4 +10,7 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 public interface BlockItemPlacementAccessor {
     @Invoker("getPlacementState")
     BlockState mcagent$getPlacementState(BlockPlaceContext context);
+
+    @Invoker("canPlace")
+    boolean mcagent$canPlace(BlockPlaceContext context, BlockState state);
 }

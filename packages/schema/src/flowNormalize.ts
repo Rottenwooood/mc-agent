@@ -1,7 +1,7 @@
 // The one Expr normalizer (spec §3.5). It only runs at Expr positions and rewrites
 // bare JSON/YAML objects to the explicit { object } form. Reserved-key mixing is rejected.
 
-import { DELAYED_ACTION_ARGS, type Expr, type FlowProgram, type GuardInput, type GuardSpec, type GuardTemplate, type QuerySpec, type SessionResponse, type Stmt, type WatchSpec } from './flow.js';
+import { DELAYED_ACTION_ARGS, type Expr, type FlowBudget, type FlowProgram, type GuardInput, type GuardSpec, type GuardTemplate, type QuerySpec, type SessionBusyMode, type SessionRepeatMode, type SessionTriggerAction, type SessionWatchSpec, type Stmt, type WatchSpec } from './flow.js';
 
 const RESERVED = new Set(['var', 'op', 'query', 'array', 'object']);
 
@@ -81,14 +81,17 @@ export function bindExprVars(
     return bound.has(root) ? value : literalExpr(resolveVar(record.var));
   }
   if (record.kind === 'session') {
-    const rearmScope = new Set(bound);
-    rearmScope.add('previous');
-    rearmScope.add('current');
+    const ruleScope = new Set(bound);
+    ruleScope.add('previous');
+    ruleScope.add('current');
+    const params = record.params && typeof record.params === 'object' && !Array.isArray(record.params)
+      ? Object.fromEntries(Object.entries(record.params as Record<string, unknown>).map(([k, v]) => [k, bindExprVars(v, resolveVar, ruleScope)]))
+      : undefined;
     return {
       ...record,
       when: bindExprVars(record.when, resolveVar, bound),
-      rearm: bindExprVars(record.rearm, resolveVar, rearmScope),
-      response: bindExprVars(record.response, resolveVar, rearmScope),
+      ...(record.resetWhen !== undefined ? { resetWhen: bindExprVars(record.resetWhen, resolveVar, ruleScope) } : {}),
+      ...(params !== undefined ? { params } : {}),
     };
   }
   if (record.op === 'map' || record.op === 'filter' || record.op === 'sort_by' || record.op === 'any' || record.op === 'every') {
@@ -197,44 +200,71 @@ function normalizeWatchSpec(value: unknown, path: string): WatchSpec {
         return normalized;
       }) };
     case 'session': {
-      if (!isRecord(value.response)) throw new ExprNormalizationError(path, 'session response must be an object');
-      const response = value.response as Record<string, unknown>;
-      let normalizedResponse: SessionResponse;
-      if (response.kind === 'notify' || response.kind === 'preempt') {
-        normalizedResponse = { kind: response.kind === 'preempt' ? 'preempt' : 'notify' };
-      } else if (response.kind === 'reflex') {
-        if (typeof response.flow !== 'string' || response.flow.trim() === '') {
-          throw new ExprNormalizationError(path, 'session reflex response requires a non-empty flow');
-        }
-        if (response.whenBusy !== 'notify' && response.whenBusy !== 'preempt') {
-          throw new ExprNormalizationError(path, 'session reflex response requires whenBusy notify|preempt');
-        }
-        if (response.params !== undefined && !isRecord(response.params)) {
-          throw new ExprNormalizationError(path, 'session reflex params must be an object');
-        }
-        normalizedResponse = {
-          kind: 'reflex' as const,
-          flow: response.flow,
-          ...(response.params
-            ? { params: Object.fromEntries(Object.entries(response.params as Record<string, unknown>).map(([k, v]) => [k, normalizeExpr(v, `${path}.response.params.${k}`)])) }
-            : {}),
-          whenBusy: response.whenBusy === 'notify' ? 'notify' : 'preempt',
-        };
-      } else {
-        throw new ExprNormalizationError(path, `unknown session response kind ${String(response.kind)}`);
+      if (value.description !== undefined && typeof value.description !== 'string') {
+        throw new ExprNormalizationError(`${path}.description`, 'description must be a string');
       }
-      const minRetriggerTicks = value.minRetriggerTicks;
-      if (minRetriggerTicks !== undefined &&
-          (typeof minRetriggerTicks !== 'number' || !Number.isSafeInteger(minRetriggerTicks) || minRetriggerTicks < 0)) {
-        throw new ExprNormalizationError(`${path}.minRetriggerTicks`, 'expected a non-negative integer');
+      const onTrigger = value.onTrigger;
+      if (onTrigger !== 'record' && onTrigger !== 'stop' && onTrigger !== 'runFlow') {
+        throw new ExprNormalizationError(path, 'session rule onTrigger must be record|stop|runFlow');
       }
-      return {
+      const defaultIfBusy: SessionBusyMode = onTrigger === 'record' ? 'keepRunning' : 'interruptNow';
+      const ifBusy = (value.ifBusy ?? defaultIfBusy) as unknown;
+      if (ifBusy !== 'keepRunning' && ifBusy !== 'queueAfter' && ifBusy !== 'interruptNow') {
+        throw new ExprNormalizationError(`${path}.ifBusy`, 'ifBusy must be keepRunning|queueAfter|interruptNow');
+      }
+      if (onTrigger === 'record' && ifBusy !== 'keepRunning') {
+        throw new ExprNormalizationError(`${path}.ifBusy`, 'record trigger only allows ifBusy keepRunning');
+      }
+      if (onTrigger === 'stop' && ifBusy === 'queueAfter') {
+        throw new ExprNormalizationError(`${path}.ifBusy`, 'stop trigger does not support ifBusy queueAfter');
+      }
+      const repeat: SessionRepeatMode = value.repeat === undefined
+        ? (value.resetWhen !== undefined ? 'untilReset' : 'once')
+        : (value.repeat as SessionRepeatMode);
+      if (repeat !== 'once' && repeat !== 'untilReset') {
+        throw new ExprNormalizationError(`${path}.repeat`, 'repeat must be once|untilReset');
+      }
+      if (repeat === 'untilReset' && value.resetWhen === undefined) {
+        throw new ExprNormalizationError(path, 'session rule with repeat untilReset requires resetWhen');
+      }
+      const cooldownTicks = value.cooldownTicks;
+      if (cooldownTicks !== undefined &&
+          (typeof cooldownTicks !== 'number' || !Number.isSafeInteger(cooldownTicks) || cooldownTicks < 0)) {
+        throw new ExprNormalizationError(`${path}.cooldownTicks`, 'expected a non-negative integer');
+      }
+      let flow: string | undefined;
+      let params: Record<string, Expr> | undefined;
+      let budget: FlowBudget | undefined;
+      if (onTrigger === 'runFlow') {
+        if (typeof value.flow !== 'string' || value.flow.trim() === '') {
+          throw new ExprNormalizationError(path, 'session runFlow rule requires a non-empty flow');
+        }
+        flow = value.flow;
+        if (value.params !== undefined) {
+          if (!isRecord(value.params)) throw new ExprNormalizationError(path, 'session runFlow params must be an object');
+          params = Object.fromEntries(
+            Object.entries(value.params as Record<string, unknown>).map(([k, v]) => [k, normalizeExpr(v, `${path}.params.${k}`)]),
+          );
+        }
+        if (value.budget !== undefined) {
+          if (!isRecord(value.budget)) throw new ExprNormalizationError(`${path}.budget`, 'budget must be an object');
+          budget = value.budget as FlowBudget;
+        }
+      }
+      const spec: SessionWatchSpec = {
         kind: 'session',
+        ...(value.description !== undefined ? { description: value.description } : {}),
         when: normalizeExpr(value.when, `${path}.when`),
-        rearm: normalizeExpr(value.rearm, `${path}.rearm`),
-        ...(minRetriggerTicks === undefined ? {} : { minRetriggerTicks }),
-        response: normalizedResponse,
+        repeat,
+        ...(value.resetWhen !== undefined ? { resetWhen: normalizeExpr(value.resetWhen, `${path}.resetWhen`) } : {}),
+        ...(cooldownTicks === undefined ? {} : { cooldownTicks }),
+        onTrigger: onTrigger as SessionTriggerAction,
+        ifBusy,
+        ...(flow !== undefined ? { flow } : {}),
+        ...(params !== undefined ? { params } : {}),
+        ...(budget !== undefined ? { budget } : {}),
       };
+      return spec;
     }
     default:
       throw new ExprNormalizationError(path, `unknown watch kind ${value.kind}`);
@@ -421,7 +451,7 @@ function normalizeQuery(value: unknown, path: string): QuerySpec {
       let normalizedFilter: Record<string, Expr> | undefined;
       if (filter !== undefined) {
         if (!isRecord(filter)) throw new ExprNormalizationError(`${path}.filter`, 'filter must be an object');
-        onlyKeys(filter, Object.keys(filter), ['type', 'hostile', 'radius', 'inFovDeg'], `${path}.filter`);
+        onlyKeys(filter, Object.keys(filter), ['type', 'hostile', 'projectile', 'radius', 'inFovDeg'], `${path}.filter`);
         normalizedFilter = {};
         for (const key of Object.keys(filter)) normalizedFilter[key] = normalizeExpr(filter[key], `${path}.filter.${key}`);
       }
@@ -431,6 +461,20 @@ function normalizeQuery(value: unknown, path: string): QuerySpec {
         ...(value.sortBy === 'dist' || value.sortBy === 'angle' ? { sortBy: value.sortBy } : {}),
       } as QuerySpec;
     }
+    case 'ground_dist':
+      onlyKeys(value, Object.keys(value), ['kind', 'maxDist'], path);
+      return {
+        kind: 'ground_dist',
+        ...(value.maxDist !== undefined ? { maxDist: normalizeExpr(value.maxDist, `${path}.maxDist`) } : {}),
+      };
+    case 'predict_aim':
+      onlyKeys(value, Object.keys(value), ['kind', 'entityId', 'projectileSpeed', 'gravity'], path);
+      return {
+        kind: 'predict_aim',
+        entityId: normalizeExpr(value.entityId, `${path}.entityId`),
+        ...(value.projectileSpeed !== undefined ? { projectileSpeed: normalizeExpr(value.projectileSpeed, `${path}.projectileSpeed`) } : {}),
+        ...(value.gravity !== undefined ? { gravity: normalizeExpr(value.gravity, `${path}.gravity`) } : {}),
+      };
     case 'entity_alive':
       onlyKeys(value, Object.keys(value), ['kind', 'entityId'], path);
       return { kind: 'entity_alive', entityId: normalizeExpr(value.entityId, `${path}.entityId`) };

@@ -8,26 +8,47 @@ import { matchBlockSelector, normalizeId } from '@mc-agent/schema';
 import type { ExposedCell, WorldObject } from './types.js';
 import { bboxOf, cardinalOf, dist, key } from './util.js';
 
+export type CellLookup = (pos: Vec3) => ExposedCell | undefined;
+
 const NEIGHBOURS: ReadonlyArray<Vec3> = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
 ];
 
-const ORE_TAG_SUFFIXES = [':ores', '_ores'] as const;
-const LOG_TAG_SUFFIXES = [':logs'] as const;
-const LEAF_TAG_SUFFIXES = [':leaves'] as const;
-const CROP_TAG_SUFFIXES = [':crops'] as const;
-const FUNCTIONAL_TAG_SUFFIXES = [':workbenches', ':chests', ':barrels', ':shulker_boxes', ':anvil', ':cauldrons'] as const;
+const TAG_KIND_RULES: ReadonlyArray<{ kind: string; suffixes: readonly string[] }> = [
+  { kind: 'ore', suffixes: [':ores', '_ores'] },
+  { kind: 'log', suffixes: [':logs'] },
+  { kind: 'crop', suffixes: [':crops'] },
+  { kind: 'functional', suffixes: [':workbenches', ':chests', ':barrels', ':shulker_boxes', ':anvil', ':cauldrons'] },
+  { kind: 'foliage', suffixes: [':leaves'] },
+];
 
-function hasMatchingTag(blockTags: Record<string, string[]> | undefined, id: string, suffixes: readonly string[]): boolean {
-  if (!blockTags) return false;
-  for (const [tag, members] of Object.entries(blockTags)) {
-    const normTag = normalizeId(tag);
-    if (!suffixes.some((s) => normTag.endsWith(s))) continue;
-    for (const m of members) {
-      if (normalizeId(m) === id) return true;
+/**
+ * Cached O(1) reverse index from normalized block ID -> tag-derived block kind,
+ * keyed weakly by TagTable instance so tags never leak and classification avoids
+ * scanning every tag array per cell.
+ */
+const tagKindCache = new WeakMap<TagTable, Map<string, string>>();
+
+function tagKindIndex(tags: TagTable): Map<string, string> {
+  let index = tagKindCache.get(tags);
+  if (index) return index;
+  index = new Map<string, string>();
+  const bt = tags.blocks;
+  if (bt) {
+    // Evaluate in priority order (ore > log > crop > functional > foliage) so first match wins.
+    const entries = Object.entries(bt).map(([tag, members]) => [normalizeId(tag), members] as const);
+    for (const rule of TAG_KIND_RULES) {
+      for (const [normTag, members] of entries) {
+        if (!rule.suffixes.some((s) => normTag.endsWith(s))) continue;
+        for (const m of members) {
+          const normId = normalizeId(m);
+          if (!index.has(normId)) index.set(normId, rule.kind);
+        }
+      }
     }
   }
-  return false;
+  tagKindCache.set(tags, index);
+  return index;
 }
 
 export interface ParsedObjectHandle {
@@ -52,15 +73,18 @@ export interface ObjectBuildStats {
 /** Authoritative property- and tag-driven block classification (zero hardcoded vanilla IDs). */
 export function classifyBlock(id: string, spec: BlockSpec, tags?: TagTable): string {
   const norm = normalizeId(id);
-  if (spec.fluid) return 'fluid';
+  // Pure fluid blocks (water/lava) are fluids; waterlogged non-fluid blocks (e.g. glow_lichen,
+  // seagrass, chests, stairs) must NOT flood 'fluid' priority and drown out nearby ores/containers.
+  if (spec.fluid && spec.props?.waterlogged !== 'true') {
+    const tagged = tags ? tagKindIndex(tags).get(norm) : undefined;
+    if (!tagged && !spec.hasBlockEntity && !spec.hasMenu) return 'fluid';
+  }
   if (spec.hasBlockEntity || spec.hasMenu) return 'functional';
   if (spec.isMature !== undefined || spec.maxAge !== undefined) return 'crop';
-  const bt = tags?.blocks;
-  if (hasMatchingTag(bt, norm, ORE_TAG_SUFFIXES)) return 'ore';
-  if (hasMatchingTag(bt, norm, LOG_TAG_SUFFIXES)) return 'log';
-  if (hasMatchingTag(bt, norm, CROP_TAG_SUFFIXES)) return 'crop';
-  if (hasMatchingTag(bt, norm, FUNCTIONAL_TAG_SUFFIXES)) return 'functional';
-  if (hasMatchingTag(bt, norm, LEAF_TAG_SUFFIXES)) return 'foliage';
+  if (tags) {
+    const tagged = tagKindIndex(tags).get(norm);
+    if (tagged) return tagged;
+  }
   return 'object';
 }
 
@@ -101,12 +125,20 @@ export function parseObjectHandle(handle: string): ParsedObjectHandle | undefine
 export function componentCells(
   cells: readonly ExposedCell[],
   seed: ExposedCell,
-  byKey?: ReadonlyMap<string, ExposedCell>,
+  byKeyOrLookup?: ReadonlyMap<string, ExposedCell> | CellLookup,
   stats?: ObjectBuildStats,
 ): ExposedCell[] {
   const id = normalizeId(seed.spec.id);
-  const index = byKey ?? new Map(cells.map((cell) => [key(cell.pos), cell]));
-  if (!byKey && stats) stats.indexBuilds += 1;
+  let lookup: CellLookup;
+  if (typeof byKeyOrLookup === 'function') {
+    lookup = byKeyOrLookup;
+  } else if (byKeyOrLookup) {
+    lookup = (pos) => byKeyOrLookup.get(key(pos));
+  } else {
+    const index = new Map(cells.map((cell) => [key(cell.pos), cell]));
+    if (stats) stats.indexBuilds += 1;
+    lookup = (pos) => index.get(key(pos));
+  }
   const seen = new Set<string>();
   const out: ExposedCell[] = [];
   const queue: ExposedCell[] = [seed];
@@ -118,26 +150,32 @@ export function componentCells(
     out.push(cell);
     if (stats) stats.componentVisits += 1;
     for (const [dx, dy, dz] of NEIGHBOURS) {
-      const next = index.get(key([cell.pos[0] + dx, cell.pos[1] + dy, cell.pos[2] + dz]));
+      const next = lookup([cell.pos[0] + dx, cell.pos[1] + dy, cell.pos[2] + dz]);
       if (next) queue.push(next);
     }
   }
   return out;
 }
 
-/** Resolve only against the supplied current-dimension shell cells, never memory. */
+/** Resolve only against the supplied current-dimension shell cells or direct lookup, never memory. */
 export function resolveObjectHandle(
   handle: string,
   dimension: string,
-  cells: readonly ExposedCell[],
+  cellsOrLookup: readonly ExposedCell[] | CellLookup,
   tags?: TagTable,
 ): ResolvedObject | undefined {
   const parsed = parseObjectHandle(handle);
   if (!parsed || parsed.dimensionHash !== hashText(dimension)) return undefined;
-  const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
-  const seed = byKey.get(key(parsed.anchor));
+  let lookup: CellLookup;
+  if (typeof cellsOrLookup === 'function') {
+    lookup = cellsOrLookup;
+  } else {
+    const byKey = new Map(cellsOrLookup.map((cell) => [key(cell.pos), cell]));
+    lookup = (pos) => byKey.get(key(pos));
+  }
+  const seed = lookup(parsed.anchor);
   if (!seed) return undefined;
-  const component = componentCells(cells, seed, byKey);
+  const component = componentCells([], seed, lookup);
   if (fingerprintCells(component) !== parsed.fingerprint) return undefined;
   if (classifyBlock(normalizeId(seed.spec.id), seed.spec, tags) !== parsed.kind) return undefined;
   return { kind: parsed.kind, anchor: seed.pos, cells: component };
@@ -157,16 +195,24 @@ export function projectObjects(
   tags?: TagTable,
   categories?: Record<string, TagSelector>,
   focusWeights?: Record<string, number>,
+  externalLookup?: CellLookup,
 ): WorldObject[] {
-  const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
-  if (stats) stats.indexBuilds += 1;
+  let lookup: CellLookup;
+  if (externalLookup) {
+    lookup = externalLookup;
+  } else {
+    const byKey = new Map(cells.map((cell) => [key(cell.pos), cell]));
+    if (stats) stats.indexBuilds += 1;
+    lookup = (pos) => byKey.get(key(pos));
+  }
   const seen = new Set<string>();
   const objects: Array<{ obj: WorldObject; weight: number }> = [];
   for (const cell of cells) {
-    if (seen.has(key(cell.pos))) continue;
-    const component = componentCells(cells, cell, byKey, stats);
+    const ck = key(cell.pos);
+    if (seen.has(ck)) continue;
+    if (visible && !visible.has(ck)) continue;
+    const component = componentCells([], cell, lookup, stats);
     for (const member of component) seen.add(key(member.pos));
-    if (visible && !component.some((member) => visible.has(key(member.pos)))) continue;
     const anchorCell = component.reduce((best, c) => dist(c.pos, self.pos) < dist(best.pos, self.pos) ? c : best);
     const id = normalizeId(anchorCell.spec.id);
     const kind = classifyBlock(id, anchorCell.spec, tags);

@@ -36,6 +36,15 @@ export interface WireItem {
   enchants?: Record<string, number>;
   custom_name?: string;
   potion?: string;
+  edible?: boolean;
+  nutrition?: number;
+  saturation_modifier?: number;
+  use_anim?: string;
+  use_duration?: number;
+  equip_slot?: string;
+  is_bucket?: boolean;
+  attack_damage?: number;
+  attack_speed?: number;
   /** Present on snapshot inventory entries. */
   inv_slot?: number;
 }
@@ -62,9 +71,12 @@ export interface WireSelf {
   sky_light: number;
   light: number;
   on_ground: boolean;
+  fall_distance?: number;
   in_lava: boolean;
   in_water: boolean;
   sneaking: boolean;
+  sleeping?: boolean;
+  selected_slot?: number;
   game_mode: 'survival' | 'creative' | 'adventure' | 'spectator';
   attack_cooldown: number;
   window_id: number;
@@ -88,6 +100,10 @@ export interface WireEntity {
   vel: number[];
   yaw: number;
   pitch: number;
+  bb_width?: number;
+  bb_height?: number;
+  aim_pos?: number[];
+  part_entity_id?: number;
   hp?: number;
   max_hp?: number;
   hostile: boolean;
@@ -100,6 +116,8 @@ export interface WireEntity {
 export interface WireWindowSlot {
   menu_slot: number;
   section: string;
+  slot_role?: string;
+  active?: boolean;
   inv_index?: number;
   x?: number;
   y?: number;
@@ -122,6 +140,8 @@ export interface WireWindow {
     cooking_progress: number;
     cooking_total_time: number;
   };
+  brewing?: { brew_time: number; fuel: number };
+  stonecutter?: { selected_index: number; recipes: Array<{ index: number; result: WireItem | null }> };
   enchant?: { options: Array<{ cost: number; clue_enchant?: string; clue_level?: number }> };
   merchant?: {
     offers: Array<{
@@ -233,6 +253,9 @@ export interface WireHealth {
   mod_version: string;
   event_epoch: number;
   event_seq: number;
+  world_name?: string;
+  world_fingerprint?: string;
+  world_game_time?: number;
 }
 
 /** SSE frame payloads, keyed by event name (spec §3.6 StreamFrame). */
@@ -240,10 +263,10 @@ export type WireFrameData =
   | { seq: number; tick: number; dimension: string; sound_id: string; category: string; pos: number[]; dist: number; rel_dir?: { yaw: number; pitch: number }; volume: number }
   | { seq: number; tick: number; dimension: string; component: unknown; overlay: boolean }
   | { tick: number; dimension: string; self: WireSelf }
-  | { seq: number; tick: number; dimension: string; pos: number[]; before: WireBlockSpec; after: WireBlockSpec; actor: string }
+  | { seq: number; tick: number; dimension: string; pos: number[]; before: WireBlockSpec; after: WireBlockSpec; actor: string; topology_changed?: boolean }
   | { seq: number; tick: number; slot_diffs: Array<{ inv_slot: number; before: WireItem | null; after: WireItem | null }> }
   | { seq: number; tick: number; window: WireWindow }
-  | { seq: number; tick: number; dimension: string; spawned: WireEntity[]; updated: WireEntity[]; removed: number[] }
+  | { seq: number; tick: number; dimension: string; spawned: WireEntity[]; updated: WireEntity[]; removed: number[]; died?: number[] }
   | { epoch: number; seq: number; reason: string };
 export interface WirePlaceEval {
   dimension: string;
@@ -257,5 +280,19 @@ export interface WirePlaceEval {
     look_dir: import('@mc-agent/schema').Face;
     sneak: boolean;
     stand_at?: import('@mc-agent/schema').Vec3;
+  }>;
+}
+
+export interface WireOverviewMap {
+  server_tick: number;
+  dimension: string;
+  cell_size: number;
+  sky_visible: boolean;
+  cells: Array<{
+    cx: number;
+    cz: number;
+    surface_y: number | null;
+    biome: string;
+    terrain: 'land' | 'forest' | 'water' | 'lava' | 'cliff' | 'unknown';
   }>;
 }

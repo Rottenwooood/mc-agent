@@ -12,6 +12,8 @@ import type {
   InvItemStack,
   ItemStackData,
   MaybeFact,
+  OverviewMapCell,
+  OverviewMapFact,
   PlacementEvaluation,
   PlacementRequest,
   RaycastResult,
@@ -29,7 +31,7 @@ import type {
   WorldPort,
   WorldSnapshot,
 } from '@mc-agent/schema';
-import { isUnknown, matchBlockSpec, unknown } from '@mc-agent/schema';
+import { isUnknown, matchBlockSpec, normalizeId, unknown } from '@mc-agent/schema';
 import type { EventBus } from './eventBus.js';
 import { DiscoveryGraph } from './discovery.js';
 import { HazardRegistry } from './hazard.js';
@@ -82,13 +84,28 @@ export interface RemovedEntity {
   hp?: number;
 }
 
+/** Fair short-term object-permanence memory for directly observed drops that left LOS without pickup. */
+export interface LostDropMemory {
+  id: number;
+  item: string;
+  count: number;
+  lastPos: Vec3;
+  lastTick: number;
+  dimension: string;
+}
+
+const LOST_DROP_TTL_TICKS = 600;
+const LOST_DROP_MAX = 64;
+
 export class WorldStore implements ShellSource {
   private selfFact: Fact<SelfState> | undefined;
   private inventoryFact: Fact<InvItemStack[]> | undefined;
+  private cachedInventorySig = '';
   private windowFact: Fact<WindowState> | undefined;
   private tagsFact: Fact<TagTable> | undefined;
   private readonly entityMap = new Map<number, EntityFact>();
   private readonly removed = new Map<number, RemovedEntity>();
+  private readonly lostDrops = new Map<number, LostDropMemory>();
   private readonly inventoryMap = new Map<number, ItemStackData>();
   private readonly sounds: SoundEvent[] = [];
   private readonly messages: SystemMessage[] = [];
@@ -100,6 +117,7 @@ export class WorldStore implements ShellSource {
 
   readonly shells = new Map<string, SurfaceShell>();
   readonly discoveries = new Map<string, DiscoveryGraph>();
+  readonly overviewMaps = new Map<string, Map<string, OverviewMapCell>>();
   readonly hazards = new HazardRegistry();
   readonly toolCapabilities = new ToolCapabilityCache();
 
@@ -202,6 +220,37 @@ export class WorldStore implements ShellSource {
 
   get entities(): ReadonlyMap<number, EntityFact> {
     return this.isFresh() ? this.entityMap : EMPTY_ENTITIES;
+  }
+
+  /**
+   * Fair short-term memory of recently observed dropped items that left LOS without
+   * an inventory increase (e.g. a diamond rolling down a ledge edge). Strictly read from
+   * prior lawful observations only; never x-rays live coordinates.
+   */
+  recentLostDrops(radius?: number, filterItem?: string): LostDropMemory[] {
+    if (!this.isFresh()) return [];
+    const self = this.selfFact?.value;
+    if (!self) return [];
+    const minTick = this.tick - LOST_DROP_TTL_TICKS;
+    const normFilter = filterItem ? normalizeId(filterItem) : undefined;
+    const out: LostDropMemory[] = [];
+    for (const [id, entry] of [...this.lostDrops.entries()]) {
+      if (entry.dimension !== self.dimension || entry.lastTick < minTick || this.entityMap.has(id)) {
+        this.lostDrops.delete(id);
+        continue;
+      }
+      if (normFilter && normalizeId(entry.item) !== normFilter) continue;
+      if (radius !== undefined) {
+        const d = Math.hypot(entry.lastPos[0] - self.pos[0], entry.lastPos[1] - self.pos[1], entry.lastPos[2] - self.pos[2]);
+        if (d > radius) continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  }
+
+  forgetLostDrop(id: number): void {
+    this.lostDrops.delete(id);
   }
 
   /** Last crosshair raycast, valid only while self position and view are unchanged. */
@@ -409,6 +458,7 @@ export class WorldStore implements ShellSource {
       : undefined;
     this.entityMap.clear();
     this.removed.clear();
+    this.lostDrops.clear();
     this.raycastRevision += 1;
     this.invalidateCrosshair();
     this.toolCapabilities.clear();
@@ -449,6 +499,7 @@ export class WorldStore implements ShellSource {
           this.messages.length = 0;
           this.entityMap.clear();
           this.removed.clear();
+          this.lostDrops.clear();
         }
         this.tick = Math.max(this.tick, frame.tick);
         this.lastObservationWall = Date.now();
@@ -468,9 +519,23 @@ export class WorldStore implements ShellSource {
       case 'inventory_changed': {
         this.tick = Math.max(this.tick, frame.tick);
         this.seq = Math.max(this.seq, frame.seq);
+        const gainedItems = new Set<string>();
         for (const diff of frame.slotDiffs) {
+          const prev = this.inventoryMap.get(diff.invSlot);
           if (diff.after === null) this.inventoryMap.delete(diff.invSlot);
-          else this.inventoryMap.set(diff.invSlot, { ...diff.after });
+          else {
+            const prevCount = prev && normalizeId(prev.item) === normalizeId(diff.after.item) ? prev.count : 0;
+            if (diff.after.count > prevCount) gainedItems.add(normalizeId(diff.after.item));
+            this.inventoryMap.set(diff.invSlot, { ...diff.after });
+          }
+        }
+        if (gainedItems.size > 0 && this.lostDrops.size > 0) {
+          // Prune recently lost drops of an item we just picked up.
+          for (const [id, entry] of [...this.lostDrops.entries()]) {
+            if (gainedItems.has(normalizeId(entry.item)) && Math.abs(frame.tick - entry.lastTick) <= 40) {
+              this.lostDrops.delete(id);
+            }
+          }
         }
         this.inventoryFact = this.buildInventoryFact(frame.tick, FACT_COVERAGE);
         this.toolCapabilities.invalidateInventory();
@@ -491,20 +556,51 @@ export class WorldStore implements ShellSource {
         if (frame.dimension !== this.selfFact?.value.dimension) return;
         this.tick = Math.max(this.tick, frame.tick);
         this.seq = Math.max(this.seq, frame.seq);
-        for (const entity of frame.spawned) this.entityMap.set(entity.id, entity);
-        for (const entity of frame.updated) this.entityMap.set(entity.id, entity);
+        for (const entity of frame.spawned) {
+          this.entityMap.set(entity.id, entity);
+          this.removed.delete(entity.id);
+          this.lostDrops.delete(entity.id);
+        }
+        for (const entity of frame.updated) {
+          this.entityMap.set(entity.id, entity);
+          this.removed.delete(entity.id);
+          this.lostDrops.delete(entity.id);
+        }
+        const selfPos = this.selfFact?.value.pos;
         for (const id of frame.removed) {
           const before = this.entityMap.get(id);
           if (before) {
             this.removed.set(id, {
               type: before.type,
               pos: before.pos,
-              ...(before.hp !== undefined ? { hp: before.hp } : {}),
+              ...(frame.died?.includes(id) ? { hp: 0 } : before.hp !== undefined ? { hp: before.hp } : {}),
             });
             while (this.removed.size > 256) {
               const first = this.removed.keys().next().value;
               if (first === undefined) break;
               this.removed.delete(first);
+            }
+            // Record directly observed ItemEntities that vanished while outside immediate pickup reach
+            // (>1.6m) so collect() can lawfully peek near lastPos without x-raying.
+            if (before.itemDrop) {
+              const d = selfPos
+                ? Math.hypot(before.pos[0] - selfPos[0], before.pos[1] - selfPos[1], before.pos[2] - selfPos[2])
+                : Infinity;
+              if (d > 1.6) {
+                this.lostDrops.set(id, {
+                  id,
+                  item: before.itemDrop.item,
+                  count: before.itemDrop.count,
+                  lastPos: before.pos,
+                  lastTick: frame.tick,
+                  dimension: frame.dimension,
+                });
+                while (this.lostDrops.size > LOST_DROP_MAX) {
+                  const first = this.lostDrops.keys().next().value;
+                  if (first === undefined) break;
+                  this.lostDrops.delete(first);
+                }
+              }
             }
           }
           this.entityMap.delete(id);
@@ -557,7 +653,12 @@ export class WorldStore implements ShellSource {
     this.raycastRevision += 1;
     this.invalidateCrosshair();
     this.toolCapabilities.invalidatePos(frame.dimension, frame.pos);
-    if (patchShell) this.shells.get(frame.dimension)?.patch(frame.pos);
+    if (patchShell) {
+      this.shells.get(frame.dimension)?.patch(
+        frame.pos,
+        frame.topologyChanged !== undefined ? { topologyChanged: frame.topologyChanged } : undefined,
+      );
+    }
   }
 
   private currentView(): SelfView | undefined {
@@ -586,6 +687,7 @@ export class WorldStore implements ShellSource {
         ...(stack.meta ? { meta: stack.meta } : {}),
       }))
       .sort((a, b) => a.invSlot - b.invSlot);
+    this.cachedInventorySig = stableInventoryKey(value);
     return { value, source: 'authoritative', observedTick: tick, coverage };
   }
 
@@ -754,7 +856,7 @@ export class WorldStore implements ShellSource {
     if (!self || !inv) return undefined;
     const current = this.blockAt(pos);
     if (isUnknown(current)) return undefined;
-    const entry = this.toolCapabilities.get(this.epoch, self.dimension, pos, current.value, stableInventoryKey(inv));
+    const entry = this.toolCapabilities.get(this.epoch, self.dimension, pos, current.value, this.cachedInventorySig);
     if (!entry) return undefined;
     return {
       pos: entry.pos,
@@ -917,7 +1019,7 @@ export class WorldStore implements ShellSource {
     if (!self) return undefined;
     const shell = this.shells.get(self.dimension);
     if (!shell?.ready) return undefined;
-    return resolveObjectHandle(handle, self.dimension, shell.all(), this.tags?.value);
+    return resolveObjectHandle(handle, self.dimension, (pos) => shell.get(pos), this.tags?.value);
   }
 
   /** Object cells in the same order and membership as a successful handle resolution. */
@@ -985,6 +1087,87 @@ export class WorldStore implements ShellSource {
 
   entityList(): EntityFact[] {
     return this.isFresh() ? [...this.entityMap.values()] : [];
+  }
+
+  /**
+   * Read coarse 4x4 surface overview within `radius` (defaults to 128), merging into
+   * the per-dimension explored cache. Sealed underground views return cached history only.
+   */
+  async readOverviewMap(opts: { radius?: number; cellSize?: number } = {}): Promise<MaybeFact<OverviewMapFact>> {
+    if (!this.isFresh()) return unknown('observation stale');
+    const self = this.selfFact?.value;
+    if (!self) return unknown('self not observed');
+    const radius = Math.max(16, Math.min(192, Math.floor(opts.radius ?? 128)));
+    const cellSize = Math.max(2, Math.min(8, Math.floor(opts.cellSize ?? 4)));
+    let cache = this.overviewMaps.get(self.dimension);
+    if (!cache) {
+      cache = new Map<string, OverviewMapCell>();
+      this.overviewMaps.set(self.dimension, cache);
+    }
+
+    let skyVisible = self.skyLight > 0;
+    let observedTick = this.tick;
+    let source: 'authoritative' | 'observed' = 'observed';
+
+    if (this.port.overviewMap) {
+      const fact = await this.port.overviewMap({ radius, cellSize });
+      if (!isUnknown(fact)) {
+        skyVisible = fact.value.skyVisible;
+        observedTick = fact.observedTick;
+        source = 'authoritative';
+        if (skyVisible) {
+          for (const cell of fact.value.cells) {
+            cache.set(`${cell.cx},${cell.cz}`, cell);
+          }
+        }
+      } else if (!this.activeShell?.ready) {
+        return fact;
+      }
+    } else if (skyVisible && this.activeShell?.ready) {
+      // Fallback for offline/test WorldPorts without /overview_map: aggregate visible top shell blocks.
+      const highest = new Map<string, ExposedCell>();
+      for (const cell of this.activeShell.all()) {
+        if (isAirSpec(cell.spec)) continue;
+        const cx = Math.floor(cell.pos[0] / cellSize);
+        const cz = Math.floor(cell.pos[2] / cellSize);
+        const k = `${cx},${cz}`;
+        const prev = highest.get(k);
+        if (!prev || cell.pos[1] > prev.pos[1]) highest.set(k, cell);
+      }
+      for (const [k, cell] of highest) {
+        const [cx, cz] = k.split(',').map(Number);
+        const fluid = cell.spec.fluid?.kind;
+        const id = cell.spec.id;
+        const terrain = fluid === 'lava'
+          ? 'lava'
+          : fluid === 'water'
+            ? 'water'
+            : (id.includes('leaves') || id.includes('log'))
+              ? 'forest'
+              : 'land';
+        cache.set(k, { cx: cx!, cz: cz!, surfaceY: cell.pos[1], biome: self.biome, terrain });
+      }
+    }
+
+    const px = self.feetCell[0];
+    const pz = self.feetCell[2];
+    const minCx = Math.floor((px - radius) / cellSize);
+    const maxCx = Math.floor((px + radius) / cellSize);
+    const minCz = Math.floor((pz - radius) / cellSize);
+    const maxCz = Math.floor((pz + radius) / cellSize);
+    const cells: OverviewMapCell[] = [];
+    for (let cz = minCz; cz <= maxCz; cz += 1) {
+      for (let cx = minCx; cx <= maxCx; cx += 1) {
+        const hit = cache.get(`${cx},${cz}`);
+        cells.push(hit ?? { cx, cz, surfaceY: null, biome: 'unknown', terrain: 'unknown' });
+      }
+    }
+    return {
+      value: { serverTick: observedTick, dimension: self.dimension, cellSize, skyVisible, cells },
+      source,
+      observedTick,
+      coverage: FACT_COVERAGE,
+    };
   }
 
   playerCursor(): EventCursor | undefined {

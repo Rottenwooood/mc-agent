@@ -252,7 +252,11 @@ export const work = [
       assert.equal(armed.data.watchRegistered, true);
       assert.equal(armed.data.policy, 'preempt');
       assert.equal(a.block(target)?.props?.lit, 'true');
-      const steering = a.call('body__motion', 'steer', { controls: { sneak: true }, ticks: 100 });
+      const steering = a.call('body__motion', 'steer', {
+        controls: { sneak: true },
+        ticks: 140,
+        budget: { stallTicks: 140, maxTicks: 160 },
+      });
       try {
         await until(() => a.activeStep() === 'steer' && a.store.self.value.sneaking, 'active controls before fuel runs out');
       } finally {

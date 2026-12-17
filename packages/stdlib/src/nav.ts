@@ -1,6 +1,6 @@
 // L2 navigation actions: act.nav.goto and shared approach helper.
 
-import type { ActionBudget, AmbientHud, BlockSpec, GuardSpec, InvItemStack, ResolvedWalkProfile, TagSelector, Target, Vec3, WalkProfile } from '@mc-agent/schema';
+import type { ActionBudget, AmbientHud, BlockSpec, GuardSpec, InvItemStack, OverviewMapFact, ResolvedWalkProfile, TagSelector, Target, Vec3, WalkProfile } from '@mc-agent/schema';
 import { isUnknown, normalizeGuardSpec, normalizeId, resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 import { resolveTarget } from '@mc-agent/kernel';
 import type { L2Context, RawExecutionResult } from './types.js';
@@ -18,21 +18,96 @@ export async function approach(
   range = 3.5,
   trigger = 3.5,
   allowModify = false,
+  preferElevated = false,
 ): Promise<RawExecutionResult | undefined> {
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
   const distance = Math.hypot(self.pos[0] - pos[0] - 0.5, self.pos[1] - pos[1], self.pos[2] - pos[2] - 0.5);
   if (distance <= trigger) return undefined;
+  // Only callers that explicitly ask for elevated-path preservation (e.g. placeBlock on walls/roofs)
+  // try a maxDrop:1 pass first; mining/crafting/transfer run a single clean pathfind.
+  if (preferElevated && !allowModify && pos[1] >= self.feetCell[1] - 1) {
+    const elevated = await goto(ctx, { target: { kind: 'cell', pos }, range, allowMine: false, allowBridge: false, profile: { maxDrop: 1 } });
+    if (succeeded(elevated)) return undefined;
+    if (ctx.signal.aborted || elevated.controlStatus === 'interrupted' || elevated.controlStatus === 'cancelled') {
+      return fail(tool, elevated.hud ?? hud, elevated.reason ?? 'cancelled', elevated.reasonDetail ?? 'approach interrupted');
+    }
+  }
   const nav = await goto(ctx, { target: { kind: 'cell', pos }, range, allowMine: allowModify, allowBridge: allowModify });
   if (succeeded(nav)) return undefined;
   return fail(tool, hud, nav.reason ?? 'no_path', nav.reasonDetail ?? 'cannot approach target');
 }
 
 
+export function pickNextTravelWaypoint(
+  selfPos: Vec3,
+  targetPos: Vec3,
+  overview: OverviewMapFact,
+  opts: { allowWater?: boolean; minStep?: number; maxStep?: number; maxHeightDelta?: number } = {},
+): { waypoint?: Vec3; blockedReason?: string } {
+  if (!overview.skyVisible) {
+    return { blockedReason: 'cannot travel overland while underground (sky not visible)' };
+  }
+  const dx = targetPos[0] - selfPos[0];
+  const dz = targetPos[2] - selfPos[2];
+  const totalDist = Math.hypot(dx, dz);
+  if (totalDist <= 1) return { waypoint: targetPos };
+  const dirX = dx / totalDist;
+  const dirZ = dz / totalDist;
+  const minStep = opts.minStep ?? Math.min(24, totalDist * 0.4);
+  const maxStep = opts.maxStep ?? 112;
+  const maxHeightDelta = opts.maxHeightDelta ?? 16;
+  const cellSize = overview.cellSize;
+
+  let bestScore = -Infinity;
+  let bestWaypoint: Vec3 | undefined;
+  let sawObstacleInSector = false;
+
+  for (const cell of overview.cells) {
+    const wx = cell.cx * cellSize + Math.floor(cellSize / 2);
+    const wz = cell.cz * cellSize + Math.floor(cellSize / 2);
+    const ox = wx - selfPos[0];
+    const oz = wz - selfPos[2];
+    const dist = Math.hypot(ox, oz);
+    if (dist < minStep || dist > maxStep) continue;
+    const cosAngle = (ox * dirX + oz * dirZ) / dist;
+    if (cosAngle < 0.5) continue; // +-60 deg sector toward target
+
+    if (cell.terrain === 'unknown' || cell.surfaceY === null) continue;
+    if (cell.terrain === 'lava' || (cell.terrain === 'water' && !opts.allowWater)) {
+      sawObstacleInSector = true;
+      continue;
+    }
+    const dy = Math.abs(cell.surfaceY + 1 - selfPos[1]);
+    if (dy > maxHeightDelta || cell.terrain === 'cliff') {
+      sawObstacleInSector = true;
+      continue;
+    }
+
+    const progress = ox * dirX + oz * dirZ;
+    const terrainPenalty = cell.terrain === 'forest' ? 6 : cell.terrain === 'water' ? 14 : 0;
+    const score = progress - dy * 1.5 - terrainPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      bestWaypoint = [wx, cell.surfaceY + 1, wz];
+    }
+  }
+
+  if (!bestWaypoint) {
+    return {
+      blockedReason: sawObstacleInSector
+        ? 'forward sector blocked by water, lava, or steep cliff; inspect overviewMap to detour or bridge'
+        : 'no explored passable overland waypoint in forward sector',
+    };
+  }
+  return { waypoint: bestWaypoint };
+}
+
 export async function goto(
   ctx: L2Context,
   args: {
     target: Target;
+    mode?: 'walkTo' | 'travelTo';
     range?: number;
     allowMine?: boolean;
     allowBridge?: boolean;
@@ -49,6 +124,71 @@ export async function goto(
   const hud = ctx.hud();
   const pos = resolveTarget(ctx.store, args.target);
   if (!pos) return fail(tool, hud, 'precondition_failed', 'target did not resolve');
+  const startSelf = ctx.store.self?.value;
+  const horizDist = startSelf ? Math.hypot(pos[0] - startSelf.pos[0], pos[2] - startSelf.pos[2]) : 0;
+  if (args.mode === 'travelTo' || (args.mode !== 'walkTo' && horizDist > 128)) {
+    return travelTo(ctx, pos, args);
+  }
+  return gotoLocal(ctx, pos, args);
+}
+
+async function travelTo(
+  ctx: L2Context,
+  targetPos: Vec3,
+  args: Parameters<typeof goto>[1],
+): Promise<RawExecutionResult> {
+  const tool = 'act.nav.goto';
+  const maxSegments = Math.max(1, Math.floor(args.maxSteps ?? 32));
+  let segments = 0;
+  for (let i = 0; i < maxSegments; i += 1) {
+    if (ctx.signal.aborted) return fail(tool, ctx.hud(), 'cancelled', 'travelTo cancelled');
+    const self = ctx.store.self?.value;
+    if (!self) return fail(tool, ctx.hud(), 'insufficient_evidence', 'self not observed');
+    const rem = Math.hypot(targetPos[0] - self.pos[0], targetPos[2] - self.pos[2]);
+    if (rem <= 96) {
+      const finalLeg = await gotoLocal(ctx, targetPos, args);
+      if (!succeeded(finalLeg)) return finalLeg;
+      return ok(tool, finalLeg.hud ?? ctx.hud(), {
+        resolvedPos: targetPos,
+        mode: 'travelTo',
+        segments: segments + 1,
+      });
+    }
+    const mapFact = await ctx.store.readOverviewMap({ radius: 128, cellSize: 4 });
+    if (isUnknown(mapFact)) {
+      return fail(tool, ctx.hud(), 'insufficient_evidence', mapFact.reason);
+    }
+    const picked = pickNextTravelWaypoint(self.pos, targetPos, mapFact.value, {
+      allowWater: args.profile?.allowWater === true,
+    });
+    if (!picked.waypoint) {
+      return {
+        ...fail(tool, ctx.hud(), 'no_path', picked.blockedReason ?? 'travelTo blocked'),
+        data: { resolvedPos: targetPos, mode: 'travelTo', segments, overviewMap: mapFact.value },
+      };
+    }
+    const leg = await gotoLocal(ctx, picked.waypoint, {
+      ...args,
+      target: { kind: 'cell', pos: picked.waypoint },
+      range: Math.max(4, args.range ?? 4),
+    });
+    if (!succeeded(leg)) return leg;
+    segments += 1;
+    const afterSelf = ctx.store.self?.value;
+    if (!afterSelf || Math.hypot(afterSelf.pos[0] - self.pos[0], afterSelf.pos[2] - self.pos[2]) < 4) {
+      return fail(tool, leg.hud ?? ctx.hud(), 'stalled', 'travelTo segment made insufficient forward progress');
+    }
+  }
+  return fail(tool, ctx.hud(), 'budget_exceeded', `travelTo exceeded ${maxSegments} segments`);
+}
+
+async function gotoLocal(
+  ctx: L2Context,
+  pos: Vec3,
+  args: Parameters<typeof goto>[1],
+): Promise<RawExecutionResult> {
+  const tool = 'act.nav.goto';
+  const hud = ctx.hud();
   let resolvedGuards: GuardSpec[] = [];
   if (args.guards && args.guards.length > 0) {
     try {
@@ -138,21 +278,32 @@ export async function goto(
   const key = (p: Vec3) => `${p[0]},${p[1]},${p[2]}`;
 
   type CellStatus = 'open' | 'water' | 'solid' | 'hazard' | 'fluid_blocked' | 'unknown';
-  const cellStatus = (p: Vec3): { status: CellStatus; spec?: BlockSpec } => {
-    const f = ctx.store.blockAt(p);
-    if (isUnknown(f)) return { status: 'unknown' };
-    if (ctx.store.hazards.isHazard(f.value)) return { status: 'hazard', spec: f.value };
-    if (ctx.store.hazards.isFluid(f.value)) {
-      if (!profile.allowWater || !ctx.store.hazards.isWater(f.value)) {
-        return { status: 'fluid_blocked', spec: f.value };
+  const cellStatusCache = new Map<string, { status: CellStatus; spec?: BlockSpec }>();
+  const cellStatus = (p: Vec3, useCache = false): { status: CellStatus; spec?: BlockSpec } => {
+    const ck = useCache ? key(p) : '';
+    if (useCache) {
+      const cached = cellStatusCache.get(ck);
+      if (cached) return cached;
+    }
+    const compute = (): { status: CellStatus; spec?: BlockSpec } => {
+      const f = ctx.store.blockAt(p);
+      if (isUnknown(f)) return { status: 'unknown' };
+      if (ctx.store.hazards.isHazard(f.value)) return { status: 'hazard', spec: f.value };
+      if (ctx.store.hazards.isFluid(f.value)) {
+        if (!profile.allowWater || !ctx.store.hazards.isWater(f.value)) {
+          return { status: 'fluid_blocked', spec: f.value };
+        }
+        const solid = ctx.store.solidAt(p);
+        if (solid === undefined) return { status: 'unknown', spec: f.value };
+        return { status: solid ? 'solid' : 'water', spec: f.value };
       }
       const solid = ctx.store.solidAt(p);
       if (solid === undefined) return { status: 'unknown', spec: f.value };
-      return { status: solid ? 'solid' : 'water', spec: f.value };
-    }
-    const solid = ctx.store.solidAt(p);
-    if (solid === undefined) return { status: 'unknown', spec: f.value };
-    return { status: solid ? 'solid' : 'open', spec: f.value };
+      return { status: solid ? 'solid' : 'open', spec: f.value };
+    };
+    const res = compute();
+    if (useCache) cellStatusCache.set(ck, res);
+    return res;
   };
 
   let sawUnknownFrontier = false;
@@ -170,10 +321,10 @@ export async function goto(
     dy: number,
     usedBridges: number,
   ): { ok: true; bridgeCost: number; stepCost: number } | { ok: false } => {
-    const feet = cellStatus(q);
-    const head = cellStatus([q[0], q[1] + 1, q[2]]);
+    const feet = cellStatus(q, true);
+    const head = cellStatus([q[0], q[1] + 1, q[2]], true);
     const floorPos: Vec3 = [q[0], q[1] - 1, q[2]];
-    const floor = cellStatus(floorPos);
+    const floor = cellStatus(floorPos, true);
     if (feet.status === 'unknown' || head.status === 'unknown' || floor.status === 'unknown') {
       sawUnknownFrontier = true;
       return { ok: false };
@@ -209,7 +360,7 @@ export async function goto(
     // Terrain modification steps remain bounded to dy in [-1, 1]; pure walk obeys maxDrop.
     if ((needsMine || needsBridge) && dy < -1) return { ok: false };
     if (dy === 1) {
-      const stepHead = cellStatus([from[0], from[1] + 2, from[2]]);
+      const stepHead = cellStatus([from[0], from[1] + 2, from[2]], true);
       if (stepHead.status === 'unknown') {
         sawUnknownFrontier = true;
         return { ok: false };
@@ -221,7 +372,7 @@ export async function goto(
     }
     if (dy < 0) {
       for (let dropY = from[1] + 1; dropY >= q[1] + 2; dropY -= 1) {
-        const col = cellStatus([q[0], dropY, q[2]]);
+        const col = cellStatus([q[0], dropY, q[2]], true);
         if (col.status === 'unknown') {
           sawUnknownFrontier = true;
           return { ok: false };
@@ -237,31 +388,37 @@ export async function goto(
     return { ok: true, bridgeCost: needsBridge ? 1 : 0, stepCost };
   };
 
+  interface SearchNode {
+    k: string;
+    p: Vec3;
+    g: number;
+    f: number;
+    bridges: number;
+    parent?: string;
+  }
   const h = (p: Vec3) => Math.abs(p[0] - pos[0]) + Math.abs(p[1] - pos[1]) + Math.abs(p[2] - pos[2]);
-  const open = new Map<string, { p: Vec3; g: number; f: number; bridges: number; parent?: string }>();
-  const nodes = new Map<string, { p: Vec3; g: number; f: number; bridges: number; parent?: string }>();
+  const heap = new MinHeap<SearchNode>((a, b) => a.f - b.f);
+  const nodes = new Map<string, SearchNode>();
   const closed = new Set<string>();
-  const startNode = { p: startPos, g: 0, f: h(startPos), bridges: 0 };
-  open.set(key(startPos), startNode);
-  nodes.set(key(startPos), startNode);
+  const startKey = key(startPos);
+  const startNode: SearchNode = { k: startKey, p: startPos, g: 0, f: h(startPos), bridges: 0 };
+  heap.push(startNode);
+  nodes.set(startKey, startNode);
   let found: string | undefined;
   let visited = 0;
   let timedOut = false;
-  while (open.size > 0 && visited < searchLimit) {
+  const dirs: ReadonlyArray<Vec3> = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
+  while (heap.size > 0 && visited < searchLimit) {
     if (Date.now() >= deadline) {
       timedOut = true;
       break;
     }
-    let bestKey: string | undefined;
-    let best: { p: Vec3; g: number; f: number; bridges: number; parent?: string } | undefined;
-    for (const [k, n] of open) if (!best || n.f < best.f) { best = n; bestKey = k; }
-    if (!best || bestKey === undefined) break;
-    open.delete(bestKey);
+    const best = heap.pop()!;
+    const bestKey = best.k;
     if (closed.has(bestKey)) continue;
     closed.add(bestKey);
     visited += 1;
     if (withinRange(best.p)) { found = bestKey; break; }
-    const dirs: Vec3[] = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
     for (const d of dirs) {
       for (let dy = 1; dy >= -profile.maxDrop; dy -= 1) {
         const q: Vec3 = [best.p[0] + d[0], best.p[1] + dy, best.p[2] + d[2]];
@@ -270,11 +427,11 @@ export async function goto(
         const evalRes = evaluateMove(best.p, q, dy, best.bridges);
         if (!evalRes.ok) continue;
         const g = best.g + evalRes.stepCost;
-        const prev = open.get(k);
+        const prev = nodes.get(k);
         if (!prev || g < prev.g) {
-          const node = { p: q, g, f: g + h(q), bridges: best.bridges + evalRes.bridgeCost, parent: bestKey };
-          open.set(k, node);
+          const node: SearchNode = { k, p: q, g, f: g + h(q), bridges: best.bridges + evalRes.bridgeCost, parent: bestKey };
           nodes.set(k, node);
+          heap.push(node);
         }
       }
     }
@@ -370,5 +527,55 @@ export async function goto(
   return ok(tool, hud, { resolvedPos: pos, mode: 'terrain_nav', nodes: visited, profile });
   } finally {
     guardScope?.pop();
+  }
+}
+
+/** Compact binary min-heap for O(V log V) A* open-set extraction. */
+class MinHeap<T> {
+  private readonly items: T[] = [];
+
+  constructor(private readonly compare: (a: T, b: T) => number) {}
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(item: T): void {
+    const arr = this.items;
+    let i = arr.length;
+    arr.push(item);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (this.compare(arr[i]!, arr[parent]!) >= 0) break;
+      const tmp = arr[parent]!;
+      arr[parent] = arr[i]!;
+      arr[i] = tmp;
+      i = parent;
+    }
+  }
+
+  pop(): T | undefined {
+    const arr = this.items;
+    if (arr.length === 0) return undefined;
+    const top = arr[0];
+    const last = arr.pop()!;
+    if (arr.length > 0) {
+      arr[0] = last;
+      let i = 0;
+      const n = arr.length;
+      while (true) {
+        const left = (i << 1) + 1;
+        const right = left + 1;
+        let smallest = i;
+        if (left < n && this.compare(arr[left]!, arr[smallest]!) < 0) smallest = left;
+        if (right < n && this.compare(arr[right]!, arr[smallest]!) < 0) smallest = right;
+        if (smallest === i) break;
+        const tmp = arr[i]!;
+        arr[i] = arr[smallest]!;
+        arr[smallest] = tmp;
+        i = smallest;
+      }
+    }
+    return top;
   }
 }

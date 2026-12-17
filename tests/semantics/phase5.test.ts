@@ -1,14 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { validateMcpCall, type ActionResult, type MotionStreamRequest, type Receipt } from '@mc-agent/schema';
-import { FLOW_IR_SPEC, SkillLibrary, WorkingMemory } from '@mc-agent/knowledge';
 import { ClientModBodyAdapter } from '@mc-agent/adapters-client-mod';
 import { BodyLease } from '@mc-agent/kernel';
 import { SurfaceShell } from '../../packages/world/src/v2/surfaceShell.js';
 import { MotionStream } from '../../packages/kernel/src/motionStream.js';
-import { runContextEpisode } from '../../apps/agent/src/contextHost.js';
 import { ResidentRuntime } from '../../apps/agent/src/runtime.js';
 import { projectedRay } from '../../apps/agent/src/vision.js';
 import { emptySnapshot, fact, FakeWorldPort, selfState } from '../helpers/fakePort.js';
@@ -44,46 +42,6 @@ describe('Phase 5 contracts', () => {
     expect(projectedRay(frame, 1, 0.5).yaw).toBeCloseTo(63.4349, 3);
     expect(projectedRay(frame, 0.5, 0).pitch).toBeCloseTo(-45);
     expect(validateMcpCall('obs__query', { op: 'inspect_view', args: { question: '', views: [{ frameId: 'latest' }] } }).ok).toBe(false);
-  });
-
-  it('finishes a committed two-file journal on restart and protects built-in skills', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'mcagent-working-test-'));
-    try {
-      const path = join(dir, 'skills.json');
-      const skills = SkillLibrary.load(path);
-      skills.installBuiltin(FLOW_IR_SPEC);
-      const memory = new WorkingMemory(skills, path);
-      memory.write('original');
-      expect(() => memory.checkpoint('replace', { name: FLOW_IR_SPEC.name, text: 'forged' })).toThrow(/read-only/);
-      expect(memory.read()).toBe('original');
-      const skill = skills.prepareWrite({ name: 'method', text: 'tested steps' });
-      writeFileSync(join(dir, '.working-checkpoint.json'), JSON.stringify({ skill, text: 'checkpoint' }));
-      const next = SkillLibrary.load(path);
-      const restored = new WorkingMemory(next, path);
-      expect(restored.read()).toBe('checkpoint');
-      expect(next.get('method')).toEqual(skill);
-      expect(new WorkingMemory(SkillLibrary.load(path), path).read()).toBe('checkpoint');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('confirms a checkpoint before discarding old context or dispatching further actions', async () => {
-    const call = vi.fn(async (name: string, args: Record<string, unknown> = {}) => ({
-      tool: name, effectStatus: 'pass', controlStatus: 'completed',
-      ...(args.op === 'working_read' ? { data: { text: 'checkpoint clue' } } : {}),
-    }));
-    const result = await runContextEpisode({ call, registry: { list: () => [] } } as never, async (messages) => {
-      const last = messages.at(-1)?.text ?? '';
-      if (last === 'objective') return { text: 'old transcript', contextTokens: 120000 };
-      if (last.includes('Context limit') && !messages.some((m) => m.text.includes('act__nav'))) {
-        return { tool: { name: 'act__nav' } };
-      }
-      if (last.includes('Context limit')) return { tool: { name: 'skill', args: { op: 'checkpoint', args: { text: 'checkpoint clue' } } } };
-      expect(messages.some((m) => m.text === 'old transcript')).toBe(false);
-      expect(messages.some((m) => m.text.includes('checkpoint clue'))).toBe(true);
-      return { done: true };
-    }, { system: 'system', objective: 'objective' });
-    expect(result).toEqual({ resets: 1, outcome: 'done' });
-    expect(call.mock.calls.map(([name]) => name)).toEqual(['skill', 'skill', 'obs__look']);
   });
 
   it('buffers one continuation and normalizes exactly once at the end', async () => {
@@ -168,7 +126,8 @@ describe('Phase 5 contracts', () => {
       expect(first.delta).toBeDefined();
       await runtime.call('obs__query', { op: 'inventory' });
       await runtime.call('watch', { op: 'list' });
-      await runtime.call('skill', { op: 'working_read' });
+      await runtime.call('memory', { op: 'list' });
+      await runtime.call('knowledge', { op: 'list' });
       expect(body.stopCalls).toBe(0);
       const failed = stream();
       await vi.waitFor(() => expect(body.motion.stream).toHaveBeenCalledTimes(2));
@@ -238,26 +197,6 @@ describe('Phase 5 contracts', () => {
       vi.useRealTimers();
     }
   });
-
-  it('includes tool schemas in the checkpoint budget', async () => {
-    const registry = { list: () => [{ name: 'test', inputSchema: { description: 'x'.repeat(330) } }] };
-    const driver = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ done: true });
-    const result = await runContextEpisode({ registry } as never, driver,
-      { system: 'system', objective: 'objective', softTokens: 100, maxTurns: 2 });
-    expect(result.outcome).toBe('turn_limit');
-    expect(driver.mock.calls[1]?.[0].at(-1)?.text).toContain('Context limit');
-  });
-
-  it('stops when even the resumed context exceeds the budget', async () => {
-    const call = vi.fn(async () => ({ effectStatus: 'pass' }));
-    const driver = vi.fn().mockResolvedValueOnce({ contextTokens: 120000 })
-      .mockResolvedValueOnce({ tool: { name: 'skill', args: { op: 'checkpoint' } } })
-      .mockResolvedValueOnce({ contextTokens: 120000, tool: { name: 'act__nav' } });
-    const result = await runContextEpisode({ call, registry: { list: () => [] } } as never, driver,
-      { system: 'system', objective: 'objective' });
-    expect(result).toEqual({ resets: 1, outcome: 'context_too_large' });
-    expect(call.mock.calls).toHaveLength(3);
-  });
 });
 
 async function withResident(
@@ -266,8 +205,7 @@ async function withResident(
   const dir = mkdtempSync(join(tmpdir(), 'mcagent-resident-test-'));
   const world = new FakeWorldPort();
   world.snapshotHandler = () => fact(emptySnapshot({ self: selfState(), airSpans: [] }));
-  const runtime = new ResidentRuntime(world, body, { autoJoin: false, username: 'Agent', survivalRules: [],
-    skillsPath: join(dir, 'skills.json'), actionsPath: join(dir, 'actions.json') });
+  const runtime = new ResidentRuntime(world, body, { autoJoin: false, username: 'Agent', survivalRules: [], dataDir: dir });
   try {
     await runtime.start();
     await test(runtime, world);

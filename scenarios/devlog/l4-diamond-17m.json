@@ -1,0 +1,31 @@
+{
+  "title": "mc-agent · Devlog 03 · DeepSeek 17分钟0死亡挖到钻石",
+  "subtitle": "无时停 · 无透视 · 固定 16 MCP 工具 · 随机种子 441255",
+  "defaultPhase": "阶段 1 · 开局侦察与 L4 规划",
+  "extraLabel": "SEED",
+  "extraValue": "441255",
+  "doneDetail": "达成成就 [Diamonds!] · 17 分钟 0 死亡入手钻石！",
+  "doneMilestone": "达成成就 [Diamonds!]：17 分钟 0 死亡入手钻石！",
+  "cut": {
+    "skipTools": [],
+    "padBefore": 0.25,
+    "padAfter": 0.30,
+    "mergeGap": 1.0,
+    "longWaitThresholdSec": 999999.0,
+    "introLeadSec": 1.0
+  },
+  "annotations": [
+    { "beforeSec": 90, "phase": "阶段 1 · 开局侦察与 L4 策略入库" },
+    { "afterSec": 90, "beforeSec": 350, "phase": "阶段 2 · 伐木采石与石器成型" },
+    { "afterSec": 350, "beforeSec": 640, "phase": "阶段 3 · 挖铁炼铁与合成铁镐" },
+    { "afterSec": 640, "phase": "阶段 4 · 阶梯下矿与垫方块挖钻" },
+    { "idx": 1, "milestone": "竹丛林随机开局：加载 16 工具与环境侦察" },
+    { "idx": 3, "milestone": "读取只读 knowledge(op=spec) Flow IR 规范" },
+    { "atSec": 263, "toleranceSec": 8, "milestone": "达成成就 [Stone Age]：采石开局" },
+    { "atSec": 345, "toleranceSec": 8, "milestone": "达成成就 [Getting an Upgrade]：石镐成型" },
+    { "idx": 89, "milestone": "达成成就 [Isn't It Iron Pick]：熔炉炼铁合成铁镐" },
+    { "idx": 106, "milestone": "lib.std.staircase_down 阶梯深入繁茂洞穴" },
+    { "idx": 111, "milestone": "悬空钻石矿首次掉落空腔，现场改策略垫圆石接物" },
+    { "idx": 131, "milestone": "达成成就 [Diamonds!]：17 分钟 0 死亡入手钻石！" }
+  ]
+}

@@ -689,3 +689,202 @@ export async function stripLog(
   }
   return { tool, effectStatus: 'unobservable', controlStatus: 'completed', reason: 'insufficient_evidence', reasonDetail: `target ${beforeId} did not strip`, hud };
 }
+
+/**
+ * Universal generic GUI workstation driver: operates brewing stands, stonecutters,
+ * grindstones, smithing tables, looms, cartography tables, beacons, and modded machines
+ * strictly through server-exposed WindowState slot roles, sections, buttons, and dataSlots.
+ */
+export async function station(
+  ctx: L2Context,
+  args: {
+    target: Target;
+    inputs?: Array<{ item: string; count?: number; slot?: number; section?: string; mode?: 'add' | 'ensure_at_least' }>;
+    button?: number;
+    buttons?: number[];
+    selectOutputItem?: string;
+    rename?: string;
+    waitOutput?: { slot?: number; section?: string; item?: string; timeoutMs?: number };
+    waitDataSlot?: { index: number; eq?: number; min?: number; max?: number; timeoutMs?: number };
+    take?: boolean | Array<{ slot?: number; section?: string; count?: number }>;
+    close?: boolean;
+    autoApproach?: boolean;
+  },
+): Promise<RawExecutionResult> {
+  const tool = 'act.work.station';
+  const hud = ctx.hud();
+  const pos = resolveTarget(ctx.store, args.target);
+  if (!pos) return fail(tool, hud, 'precondition_failed', 'workstation target did not resolve');
+  if (args.autoApproach !== false) {
+    const approached = await approach(ctx, tool, hud, pos);
+    if (approached) return approached;
+  }
+  const opened = await ctx.kernel.useBlock(pos, 'up');
+  if (!succeeded(opened)) {
+    return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open workstation');
+  }
+  const winReady = await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0, 1500);
+  if (!winReady) return fail(tool, hud, 'insufficient_evidence', 'workstation window did not open');
+  const openedWindow = windowState(ctx)!;
+  const openedWindowId = openedWindow.windowId;
+  const shouldClose = args.close !== false;
+  let completed: RawExecutionResult | undefined;
+
+  try {
+    const usedInputSlots = new Set<number>();
+    const loaded: Array<{ slot: number; item: string; count: number }> = [];
+
+    // 1. Dynamically resolve and load input slots.
+    for (const inp of args.inputs ?? []) {
+      checkActive(ctx);
+      const state = windowState(ctx);
+      if (!state || state.windowId !== openedWindowId) throw new Error('workstation window closed during input load');
+      let targetSlot = inp.slot;
+      if (targetSlot === undefined) {
+        const candidates = state.slots.filter((s) => {
+          if (s.invIndex !== undefined || s.active === false) return false;
+          if (s.slotRole === 'output') return false;
+          if (inp.section && s.section !== inp.section) return false;
+          if (s.stack && !sameItem(s.stack, inp.item)) return false;
+          return true;
+        });
+        const unused = candidates.find((s) => !usedInputSlots.has(s.menuSlot));
+        targetSlot = (unused ?? candidates[0])?.menuSlot;
+      }
+      if (targetSlot === undefined) {
+        return fail(tool, hud, 'precondition_failed', `no compatible input slot for ${inp.item}${inp.section ? ` in section ${inp.section}` : ''} (${state.type})`);
+      }
+      usedInputSlots.add(targetSlot);
+      const slotMeta = state.slots.find((s) => s.menuSlot === targetSlot);
+      const isFuelSlot = slotMeta?.slotRole === 'fuel' || slotMeta?.section === 'fuel' || slotMeta?.section === 'brewing_fuel';
+      const consumedCheck = isFuelSlot
+        ? (before: NonNullable<ReturnType<typeof windowState>>, now: NonNullable<ReturnType<typeof windowState>>) =>
+            (now.brewing?.fuel ?? 0) > (before.brewing?.fuel ?? 0)
+            || (now.furnace?.litTime ?? 0) > (before.furnace?.litTime ?? 0)
+            || (now.dataSlots?.[1] ?? 0) > (before.dataSlots?.[1] ?? 0)
+        : undefined;
+      await loadSlot(ctx, targetSlot, inp.item, inp.count ?? 1, openedWindowId, inp.mode ?? 'ensure_at_least', consumedCheck);
+      loaded.push({ slot: targetSlot, item: inp.item, count: inp.count ?? 1 });
+    }
+
+    // 2. Optional rename (anvil / modded renameable GUI).
+    if (args.rename !== undefined) {
+      const r = await ctx.kernel.rename(args.rename, openedWindowId);
+      if (!succeeded(r)) return fail(tool, hud, r.reason ?? 'effect_not_observed', r.reasonDetail ?? 'workstation rename rejected');
+    }
+
+    // 3. Optional dynamic output selection (e.g. Stonecutter recipe list) or explicit button click(s).
+    const buttonsToClick: number[] = [];
+    if (args.selectOutputItem !== undefined) {
+      const wantId = normalizeId(args.selectOutputItem);
+      await waitWindow(ctx, (w) => w?.windowId === openedWindowId && (w.stonecutter?.recipes?.length ?? 0) > 0, 1000);
+      const scRecipes = windowState(ctx)?.stonecutter?.recipes ?? [];
+      const found = scRecipes.find((r) => r.result && normalizeId(r.result.item) === wantId);
+      if (!found) {
+        return fail(tool, hud, 'precondition_failed', `no selectable recipe producing ${wantId} in ${openedWindow.type}`);
+      }
+      buttonsToClick.push(found.index);
+    }
+    if (args.button !== undefined) buttonsToClick.push(args.button);
+    if (args.buttons) buttonsToClick.push(...args.buttons);
+    for (const btn of buttonsToClick) {
+      checkActive(ctx);
+      const clicked = await ctx.kernel.button(btn, openedWindowId);
+      if (!succeeded(clicked)) return fail(tool, hud, clicked.reason ?? 'effect_not_observed', clicked.reasonDetail ?? `workstation button ${btn} rejected`);
+    }
+
+    // 4. Optional DataSlot wait (e.g. brewing stand brew_time == 0 or modded progress bar).
+    if (args.waitDataSlot) {
+      const { index, eq, min, max, timeoutMs = 15000 } = args.waitDataSlot;
+      const okData = await waitWindow(ctx, (w) => {
+        if (!w || w.windowId !== openedWindowId) return false;
+        const val = w.dataSlots?.[index];
+        if (val === undefined) return false;
+        if (eq !== undefined && val !== eq) return false;
+        if (min !== undefined && val < min) return false;
+        if (max !== undefined && val > max) return false;
+        return true;
+      }, timeoutMs);
+      if (!okData) {
+        return fail(tool, hud, 'effect_not_observed', `dataSlot[${index}] did not reach expected value within ${timeoutMs}ms`);
+      }
+    }
+
+    // 5. Optional output-ready wait.
+    const findOutputSlots = (w: NonNullable<ReturnType<typeof windowState>>, spec?: { slot?: number; section?: string }) => {
+      if (spec?.slot !== undefined) return w.slots.filter((s) => s.menuSlot === spec.slot);
+      if (spec?.section !== undefined) return w.slots.filter((s) => s.section === spec.section && s.active !== false);
+      const byRole = w.slots.filter((s) => s.slotRole === 'output' && s.active !== false);
+      if (byRole.length > 0) return byRole;
+      return w.slots.filter((s) => s.invIndex === undefined && s.active !== false && (s.section.endsWith('_out') || s.section === 'output'));
+    };
+
+    if (args.waitOutput) {
+      const timeoutMs = args.waitOutput.timeoutMs ?? 2000;
+      const ready = await waitWindow(ctx, (w) => {
+        if (!w || w.windowId !== openedWindowId) return false;
+        const outs = findOutputSlots(w, args.waitOutput);
+        return outs.some((s) => s.stack !== null && (!args.waitOutput!.item || sameItem(s.stack, args.waitOutput!.item)));
+      }, timeoutMs);
+      if (!ready) {
+        return fail(tool, hud, 'effect_not_observed', `workstation output not produced within ${timeoutMs}ms`);
+      }
+    }
+
+    // 6. Optional output taking (generic output slots or specified slot/section specs).
+    const taken: Array<{ slot: number; item: string; count: number }> = [];
+    if (args.take) {
+      const takeSpecs = args.take === true ? [{}] : args.take;
+      for (const spec of takeSpecs) {
+        checkActive(ctx);
+        const state = windowState(ctx);
+        if (!state || state.windowId !== openedWindowId) throw new Error('workstation window closed before taking output');
+        const outSlots = findOutputSlots(state, spec).filter((s) => s.stack !== null && s.mayPickup !== false);
+        for (const outSlot of outSlots) {
+          const stack = outSlot.stack!;
+          const beforeTotal = itemCount(inventory(ctx), stack.item);
+          const clicked = await ctx.kernel.click(outSlot.menuSlot, 'shift_left', undefined, openedWindowId);
+          if (!succeeded(clicked)) {
+            return fail(tool, hud, clicked.reason ?? 'effect_not_observed', clicked.reasonDetail ?? `take from slot ${outSlot.menuSlot} rejected`);
+          }
+          await waitInventory(ctx, (inv) => itemCount(inv, stack.item) > beforeTotal, 1500);
+          const gained = itemCount(inventory(ctx), stack.item) - beforeTotal;
+          if (gained <= 0) {
+            return {
+              tool,
+              effectStatus: 'ambiguous',
+              controlStatus: 'completed',
+              reason: 'effect_not_observed',
+              reasonDetail: `output ${stack.item} from slot ${outSlot.menuSlot} was not observed in inventory`,
+              hud,
+            };
+          }
+          taken.push({ slot: outSlot.menuSlot, item: stack.item, count: gained });
+        }
+      }
+    }
+
+    const finalWin = windowState(ctx);
+    completed = ok(tool, hud, {
+      resolvedPos: pos,
+      windowType: openedWindow.type,
+      loaded,
+      buttonsClicked: buttonsToClick,
+      taken,
+      ...(finalWin?.dataSlots ? { dataSlots: finalWin.dataSlots } : {}),
+      ...(finalWin?.brewing ? { brewing: finalWin.brewing } : {}),
+      ...(finalWin?.stonecutter ? { stonecutter: finalWin.stonecutter } : {}),
+    });
+    return completed;
+  } catch (e) {
+    const aborted = abortedFailure(ctx);
+    return fail(tool, hud, aborted?.reason ?? 'effect_not_observed', aborted?.detail ?? String((e as Error)?.message ?? e));
+  } finally {
+    if (shouldClose) {
+      const closed = await closeWindowCleanup(ctx, openedWindowId);
+      if (!closed && completed && (completed.effectStatus === 'pass' || completed.effectStatus === 'no_op')) {
+        throw new Error('window close not confirmed');
+      }
+    }
+  }
+}

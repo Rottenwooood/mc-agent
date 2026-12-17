@@ -17,6 +17,7 @@ const EXPECTED_TOOLS = [
   'act__inv',
   'act__work',
   'act__farm',
+  'act__entity',
   'body__motion',
   'body__hand',
   'body__window',
@@ -24,14 +25,13 @@ const EXPECTED_TOOLS = [
   'watch',
   'flow__run',
   'flow__lib',
-  'skill',
+  'memory',
+  'knowledge',
 ];
 
 function makeRuntime(tag: string) {
-  const actionsPath = `/tmp/opencode/p4c-${tag}-actions-${process.pid}.json`;
-  const skillsPath = `/tmp/opencode/p4c-${tag}-skills-${process.pid}.json`;
-  rmSync(actionsPath, { force: true });
-  rmSync(skillsPath, { force: true });
+  const dataDir = `/tmp/opencode/p4c-${tag}-${process.pid}`;
+  rmSync(dataDir, { recursive: true, force: true });
   let tick = 100;
   let inv = [{ invSlot: 0, item: 'minecraft:stone', count: 4 }];
   const self = selfState({ pos: [0.5, 64, 0.5], feetCell: [0, 64, 0], mainHand: null });
@@ -95,13 +95,13 @@ function makeRuntime(tag: string) {
     return r;
   };
   const runtime = new ResidentRuntime(worldPort, bodyPort, {
-    username: 'Phase4CBot', actionsPath, skillsPath, autoJoin: false, freshnessMs: 60000,
+    username: 'Phase4CBot', dataDir, autoJoin: false, freshnessMs: 60000,
   });
-  return { runtime, bodyPort, actionsPath, skillsPath, pushTick, closeStream };
+  return { runtime, bodyPort, dataDir, pushTick, closeStream };
 }
 
-describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
-  it('exposes exactly the 15 fixed tools within byte and description budgets and rejects legacy names', async () => {
+describe('Phase 4C: 16-tool MCP surface & single-source contract', () => {
+  it('exposes exactly the 16 fixed tools within byte and description budgets and rejects legacy names', async () => {
     const { runtime, bodyPort, closeStream } = makeRuntime('surface');
     await runtime.start();
     try {
@@ -133,6 +133,7 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
         'lib__std__blueprint3d',
         'body.window.return_cursor',
         'body__window__return_cursor',
+        'skill',
       ];
       bodyPort.calls.length = 0;
       for (const legacy of legacyCalls) {
@@ -205,30 +206,19 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
       };
 
       expect((await runtime.call('flow__lib', { op: 'define', args: { program: prog } }) as ActionResult).effectStatus).toBe('pass');
-      for (let i = 0; i < 3; i++) {
-        await runtime.call('body__hand', { op: 'select', args: { slot: 1 } });
-        await runtime.call('flow__lib', { op: 'test', args: { name: prog.name, params: { item: 'minecraft:stone' } } });
-      }
-      expect((await runtime.call('flow__lib', { op: 'promote', args: { name: prog.name } }) as ActionResult).effectStatus).toBe('pass');
+      expect((await runtime.call('flow__lib', { op: 'define', args: { program: progV2, scope: 'global' } }) as ActionResult).effectStatus).toBe('pass');
+      expect((await runtime.call('flow__lib', { op: 'remove', args: { name: prog.name, scope: 'session' } }) as ActionResult).effectStatus).toBe('pass');
+      expect((await runtime.call('flow__lib', { op: 'remove', args: { name: prog.name, scope: 'global' } }) as ActionResult).effectStatus).toBe('pass');
 
-      expect((await runtime.call('flow__lib', { op: 'define', args: { program: progV2 } }) as ActionResult).effectStatus).toBe('pass');
-      for (let i = 0; i < 3; i++) {
-        await runtime.call('body__hand', { op: 'select', args: { slot: 1 } });
-        await runtime.call('flow__lib', { op: 'test', args: { name: prog.name, version: 2, params: { block: 'minecraft:stone' } } });
-      }
-      expect((await runtime.call('flow__lib', { op: 'promote', args: { name: prog.name, version: 2 } }) as ActionResult).effectStatus).toBe('pass');
-      expect((await runtime.call('flow__lib', { op: 'rollback', args: { name: prog.name, reason: 'revert' } }) as ActionResult).effectStatus).toBe('pass');
-      expect((await runtime.call('flow__lib', { op: 'retire', args: { name: prog.name, reason: 'done' } }) as ActionResult).effectStatus).toBe('pass');
-
-      // Wait longer than the 500ms resident sync interval to prove zero tools_changed broadcasts.
-      await new Promise((r) => setTimeout(r, 600));
+      // Wait longer than any sync interval to prove zero tools_changed broadcasts.
+      await new Promise((r) => setTimeout(r, 200));
       const afterTools = JSON.stringify(runtime.registry.list().map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })));
       expect(afterTools).toBe(baselineTools);
       expect(events.filter((e) => e.op === 'tools_changed')).toEqual([]);
 
       const reconnect = await rpc('list');
       const listResp = reconnect.messages[0] as { tools?: unknown[] };
-      expect(listResp.tools?.length).toBe(15);
+      expect(listResp.tools?.length).toBe(17);
       sockClient.destroy();
     } finally {
       sockClient?.destroy();
@@ -254,7 +244,9 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
         ['act__work', { op: 'trade', args: { entityId: 42, target: { kind: 'entity', id: 42 }, index: 0 } }, 'act.work.trade'],
         ['flow__run', {}, 'flow.run'],
         ['flow__run', { name: 'a', program: { steps: [{ op: 'let', name: 'x', value: 1 }] } }, 'flow.run'],
-        ['flow__lib', { op: 'test', args: { name: 'lib.agent.x', program: { steps: [] } } }, 'flow.test'],
+        ['flow__lib', { op: 'remove', args: { name: 'lib.agent.x', scope: 'bogus' } }, 'flow.remove'],
+        ['memory', { op: 'put', args: { title: 'missing note' } }, 'memory.put'],
+        ['knowledge', { op: 'put', args: { title: 'missing content' } }, 'knowledge.put'],
       ];
       bodyPort.calls.length = 0;
       for (const [tool, payload, expectedOp] of badCalls) {
@@ -360,8 +352,8 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
     }
   });
 
-  it('tracks flow accounting cleanly for inline program vs active version vs draft rejection & subflows', async () => {
-    const { runtime, closeStream } = makeRuntime('accounting');
+  it('separates session vs global flows, supports subflows, and rejects removing depended-on flows', async () => {
+    const { runtime, dataDir, closeStream } = makeRuntime('flows');
     await runtime.start();
     try {
       const child = {
@@ -372,88 +364,78 @@ describe('Phase 4C: 15-tool MCP surface & single-source contract', () => {
         name: 'lib.agent.acc_parent',
         steps: [{ op: 'call', action: 'lib.agent.acc_child' }],
       };
-      await runtime.call('flow__lib', { op: 'define', args: { program: child } });
-      expect(runtime.library.active(child.name)?.version).toBe(1);
+      const defChild = await runtime.call('flow__lib', { op: 'define', args: { program: child } }) as ActionResult & { data?: { scope?: string } };
+      expect(defChild.effectStatus).toBe('pass');
+      expect(defChild.data?.scope).toBe('session');
+      expect(existsSync(`${dataDir}/global/flows.json`)).toBe(false);
 
-      // Explicit draft:true parent cannot be executed via named flow__run; error includes active flow names for cold-start discovery.
-      await runtime.call('flow__lib', { op: 'define', args: { program: parent, draft: true } });
-      const draftBlocked = await runtime.call('flow__run', { name: parent.name }) as ActionResult;
-      expect(draftBlocked.controlStatus).toBe('blocked');
-      expect(draftBlocked.reason).toBe('precondition_failed');
-      expect((draftBlocked.data as { activeFlows?: string[] })?.activeFlows).toContain(child.name);
-      expect(draftBlocked.reasonDetail).toContain(child.name);
+      // Unknown flow error lists available flows cleanly.
+      const missingRes = await runtime.call('flow__run', { name: 'lib.agent.does_not_exist' }) as ActionResult;
+      expect(missingRes.controlStatus).toBe('blocked');
+      expect((missingRes.data as { activeFlows?: string[] })?.activeFlows).toContain(child.name);
 
-      // Cold-start obs__look surfaces active lib.agent.* names once defined/promoted.
-      const lookBriefAfter = await runtime.call('obs__look', { detail: 'brief' }) as { data?: { activeAgentFlows?: string[] } };
-      expect(lookBriefAfter.data?.activeAgentFlows).toEqual([child.name]);
-      const lookStdAfter = await runtime.call('obs__look', { detail: 'standard' }) as { data?: { text?: string } };
-      expect(lookStdAfter.data?.text).toContain(`active lib.agent.*: ${child.name}`);
+      // obs__look stays clean and does NOT inject active lib.agent.* text lines.
+      const lookStd = await runtime.call('obs__look', { detail: 'standard' }) as { data?: { text?: string; activeAgentFlows?: unknown } };
+      expect(lookStd.data?.activeAgentFlows).toBeUndefined();
+      expect(lookStd.data?.text ?? '').not.toContain('active lib.agent.*');
 
-      const childBefore = runtime.library.active(child.name)!.stats.uses;
-      const parentDraftBefore = runtime.library.version(parent.name, 1)!.stats.uses;
-
-      // Inline program matching archived name must NOT mutate ActionLibrary evidence.
-      await runtime.call('body__hand', { op: 'select', args: { slot: 1 } });
-      const inlineRes = await runtime.call('flow__run', { program: child }) as ActionResult;
-      expect(inlineRes.effectStatus).toBe('pass');
-      expect(runtime.library.active(child.name)!.stats.uses).toBe(childBefore);
-
-      // Test & promote draft parent, then call via named flow__run: increments parent by 1, does not double-count child.
-      await runtime.call('body__hand', { op: 'select', args: { slot: 1 } });
-      await runtime.call('flow__lib', { op: 'test', args: { name: parent.name } });
-      expect(runtime.library.version(parent.name, 1)!.stats.uses).toBe(parentDraftBefore + 1);
-      expect((await runtime.call('flow__lib', { op: 'promote', args: { name: parent.name } }) as ActionResult).effectStatus).toBe('pass');
-
-      const parentActiveBefore = runtime.library.active(parent.name)!.stats.uses;
-      const childBeforeParentRun = runtime.library.active(child.name)!.stats.uses;
+      // Define parent referencing child and run it.
+      expect((await runtime.call('flow__lib', { op: 'define', args: { program: parent } }) as ActionResult).effectStatus).toBe('pass');
       await runtime.call('body__hand', { op: 'select', args: { slot: 1 } });
       const parentRun = await runtime.call('flow__run', { name: parent.name, report: 'compact' }) as ActionResult & { reportMode?: string };
       expect(parentRun.effectStatus).toBe('pass');
       expect(parentRun.reportMode).toBe('compact');
-      expect(runtime.library.active(parent.name)!.stats.uses).toBe(parentActiveBefore + 1);
-      expect(runtime.library.active(child.name)!.stats.uses).toBe(childBeforeParentRun);
+
+      // Removing child while parent still depends on it is rejected cleanly.
+      const badRemove = await runtime.call('flow__lib', { op: 'remove', args: { name: child.name } }) as ActionResult;
+      expect(badRemove.controlStatus).toBe('blocked');
+
+      // Global scope persists to global/flows.json.
+      const defGlobal = await runtime.call('flow__lib', { op: 'define', args: { program: child, scope: 'global' } }) as ActionResult & { data?: { scope?: string } };
+      expect(defGlobal.effectStatus).toBe('pass');
+      expect(defGlobal.data?.scope).toBe('global');
+      expect(existsSync(`${dataDir}/global/flows.json`)).toBe(true);
     } finally {
       closeStream();
       await runtime.stop();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
-  it('installs read-only built-in skill flow-ir-spec without persisting it to skills.json', async () => {
-    const { runtime, skillsPath, closeStream } = makeRuntime('skill');
+  it('serves read-only flow-ir-spec via knowledge(op:"spec") without polluting global knowledge.json', async () => {
+    const { runtime, dataDir, closeStream } = makeRuntime('knowledge');
     await runtime.start();
     try {
-      const list = await runtime.call('skill', { op: 'list' }) as {
+      const listBefore = await runtime.call('knowledge', { op: 'list' }) as {
         effectStatus: string;
-        data: { skills: Array<{ name: string; description: string; tags: string[]; builtin: boolean; text?: string }> };
+        data: { count: number; entries: Array<{ id: string }> };
       };
-      expect(list.effectStatus).toBe('pass');
-      const specSummary = list.data.skills.find((s) => s.name === 'flow-ir-spec');
-      expect(specSummary).toMatchObject({ name: 'flow-ir-spec', builtin: true });
-      expect(specSummary?.text).toBeUndefined();
+      expect(listBefore.effectStatus).toBe('pass');
+      expect(listBefore.data.count).toBe(0);
 
-      const read = await runtime.call('skill', { op: 'read', args: { name: 'flow-ir-spec' } }) as { effectStatus: string; data: { text: string } };
-      expect(read.effectStatus).toBe('pass');
-      expect(read.data.text).toContain('FlowProgram');
-      expect(read.data.text).toContain('"name": "lib.agent.example"');
-      expect(read.data.text).toContain('"afterTicks": <number>');
-      expect(read.data.text).toContain('Session Survival Rule');
-      expect(read.data.text).toContain(formatAllOpSignatures());
+      const spec = await runtime.call('knowledge', { op: 'spec' }) as { effectStatus: string; data: { name: string; text: string } };
+      expect(spec.effectStatus).toBe('pass');
+      expect(spec.data.name).toBe('flow-ir-spec');
+      expect(spec.data.text).toContain('FlowProgram');
+      expect(spec.data.text).toContain('"name": "lib.agent.example"');
+      expect(spec.data.text).toContain('"afterTicks": <number>');
+      expect(spec.data.text).toContain('Session Rule:');
+      expect(spec.data.text).toContain(formatAllOpSignatures());
 
-      const overwrite = await runtime.call('skill', { op: 'write', args: { name: 'flow-ir-spec', text: 'hijack' } }) as ActionResult;
-      expect(overwrite.controlStatus).toBe('blocked');
-      expect(overwrite.reason).toBe('precondition_failed');
+      const putRes = await runtime.call('knowledge', {
+        op: 'put',
+        args: { id: 'lava-rule', title: 'Lava safety', when: 'mining deep', tags: ['mining'], content: 'Carry water bucket' },
+      }) as ActionResult;
+      expect(putRes.effectStatus).toBe('pass');
 
-      const readAfter = await runtime.call('skill', { op: 'read', args: { name: 'flow-ir-spec' } }) as { data: { text: string } };
-      expect(readAfter.data.text).not.toBe('hijack');
-
-      const userWrite = await runtime.call('skill', { op: 'write', args: { name: 'user-note', text: 'remember cobblestone' } }) as ActionResult;
-      expect(userWrite.effectStatus).toBe('pass');
-      expect(existsSync(skillsPath)).toBe(true);
-      const persisted = JSON.parse(readFileSync(skillsPath, 'utf8')) as { skills: Array<{ name: string }> };
-      expect(persisted.skills.map((s) => s.name)).toEqual(['user-note']);
+      const knowledgePath = `${dataDir}/global/knowledge.json`;
+      expect(existsSync(knowledgePath)).toBe(true);
+      const persisted = JSON.parse(readFileSync(knowledgePath, 'utf8')) as { entries: Array<{ id: string }> };
+      expect(persisted.entries.map((e) => e.id)).toEqual(['lava-rule']);
     } finally {
       closeStream();
       await runtime.stop();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

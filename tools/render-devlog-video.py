@@ -27,7 +27,7 @@ from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1920, 1080
-FPS = 15
+FPS = 60
 
 # Dark visualizer palette (matches diffs/e2e-20261208/e2e-12-viz/index.html)
 C_BG = (11, 14, 20)
@@ -130,6 +130,51 @@ def wrap_two_lines(draw: ImageDraw.ImageDraw, text: str, fnt, max_w: int) -> lis
     rest = text[lo:].lstrip()
     line2 = clip_text(draw, rest, fnt, max_w)
     return [line1, line2] if line2 else [line1]
+
+
+def _extract_truncated_res(out_s: str) -> dict:
+    """Recover span/hud fields from truncated t3_thread_read tool outputs."""
+    if not isinstance(out_s, str) or not out_s:
+        return {}
+    first_line = out_s.splitlines()[0].strip()
+    parsed = safe_literal(first_line)
+    if isinstance(parsed, dict) and parsed:
+        return parsed
+    res: dict = {"_truncated": True}
+    m_tool = re.search(r'"tool":"([^"]+)"', out_s)
+    if m_tool:
+        res["tool"] = m_tool.group(1)
+    m_es = re.search(r'"effectStatus":"([^"]+)"', out_s)
+    if m_es:
+        res["effectStatus"] = m_es.group(1)
+    m_cs = re.search(r'"controlStatus":"([^"]+)"', out_s)
+    if m_cs:
+        res["controlStatus"] = m_cs.group(1)
+    m_span = re.search(r'"elapsedMs":(\d+)', out_s)
+    if m_span:
+        res["delta"] = {"span": {"elapsedMs": int(m_span.group(1))}}
+    hud_self: dict = {}
+    m_pos = re.search(r'"self":\{"pos":\[([^\]]+)\]', out_s)
+    if m_pos:
+        try:
+            hud_self["pos"] = [float(x) for x in m_pos.group(1).split(",")]
+        except ValueError:
+            pass
+    m_hp = re.search(r'"hp":([0-9.]+)', out_s)
+    if m_hp:
+        hud_self["hp"] = float(m_hp.group(1))
+    m_food = re.search(r'"food":([0-9.]+)', out_s)
+    if m_food:
+        hud_self["food"] = float(m_food.group(1))
+    m_held = re.search(r'"held":(?:"([^"]+)"|null)', out_s)
+    if m_held:
+        hud_self["held"] = m_held.group(1) or "empty"
+    hud: dict = {"self": hud_self}
+    m_tick = re.search(r'"hud":\{"tick":(\d+)', out_s)
+    if m_tick:
+        hud["tick"] = int(m_tick.group(1))
+    res["hud"] = hud
+    return res
 
 
 def safe_literal(val):
@@ -305,12 +350,24 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
     if args_ns.no_audio:
         has_audio = False
 
-    video_t0 = args_ns.t0 if args_ns.t0 is not None else parse_ffmpeg_t0(args_ns.ffmpeg_log)
+    if args_ns.t0 is not None:
+        video_t0 = args_ns.t0
+    elif cfg.get("t0") is not None:
+        video_t0 = float(cfg["t0"])
+    else:
+        video_t0 = parse_ffmpeg_t0(args_ns.ffmpeg_log)
 
     rows = [json.loads(line) for line in open(args_ns.trajectory, encoding="utf-8") if line.strip()]
     actions = []
     pending_reason: list[str] = []
     idx = 0
+    prev_end_t = 0.0
+    prev_tick = None
+    last_pre_tool_t = None
+    last_pos = [0.5, 120.0, 0.5]
+    last_hp = 20
+    last_food = 20
+    last_held = "empty"
 
     # Optional blueprint/flow expansion data (for long single-call flows like blueprint3d)
     flow_expand_cfg = cfg.get("flowExpansion")
@@ -325,10 +382,26 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
 
         # Unified parsing for both t3_thread_read (type=dynamic_tool/reasoning) and legacy (kind=call/reasoning)
         rtype = r.get("type") or r.get("kind")
+        if rtype == "frame":
+            idx += 1
+            end_t = min(full_vid_dur, t + r.get("durationMs", 50) / 1000)
+            if t < 0 or t >= end_t:
+                continue
+            if actions:
+                actions[-1]["end"] = min(actions[-1]["end"], t)
+                actions[-1]["dur"] = actions[-1]["end"] - actions[-1]["start"]
+            actions.append(dict(kind="action", idx=idx, start=t, end=end_t, dur=end_t-t,
+                                tool=r["tool"], cat=classify_tool(r["tool"], {}), detail=r["detail"],
+                                status=r.get("status", "observed"), phase=cfg.get("defaultPhase", "实机执行"),
+                                milestone=None, reasoning=None, hp=r["hp"], food=r["food"], pos=r["pos"],
+                                held=r.get("held", "empty"), extra_label="TICK", extra_val=str(r["tick"]),
+                                raw_args=r.get("args", {})))
+            continue
         if rtype == "reasoning":
             txt = (r.get("text") or "").strip()
             if txt:
                 pending_reason.append(txt)
+            last_pre_tool_t = t
             continue
 
         # Handle expanded offloaded command_execution (e.g. cottage blueprint3d flow)
@@ -388,54 +461,95 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
         tool_name = ""
         call_args = {}
         call_res = {}
+        raw_out_s = ""
         if rtype == "dynamic_tool":
             j = safe_literal(r.get("text"))
             tn = j.get("toolName", "")
             if not tn.startswith("mc-agent"):
+                last_pre_tool_t = t
                 continue
             tool_name = (tn.split(".", 1)[1] if "." in tn else tn).replace("__", ".").replace(" ", ".")
             call_args = j.get("input") or {}
-            out_s = j.get("output") or ""
-            call_res = safe_literal(out_s.splitlines()[0] if isinstance(out_s, str) and out_s else "")
-        elif rtype == "call":
+            raw_out_s = j.get("output") or ""
+            call_res = _extract_truncated_res(raw_out_s)
+        elif rtype == "call" or (rtype is None and r.get("tool")):
             raw_t = r.get("tool") or ""
             if raw_t == "Read":
+                last_pre_tool_t = t
                 continue
             tool_name = raw_t.replace("__", ".").replace(" ", ".")
             call_args = safe_literal(r.get("args"))
             call_res = safe_literal(r.get("result"))
         else:
+            last_pre_tool_t = t
             continue
 
-        # Skip blocked schema pre-attempts that executed nothing in game
-        if isinstance(call_res, dict) and call_res.get("controlStatus") == "blocked" and call_res.get("reason") == "precondition_failed":
-            continue
         if tool_name == "flow.run" and not call_res and flow_expand_cfg:
+            last_pre_tool_t = None
             continue
 
         idx += 1
+        hud = (call_res.get("hud") or {}) if isinstance(call_res, dict) else {}
+        hud_tick = hud.get("tick")
+        if hud_tick is None and raw_out_s:
+            m_tick = re.search(r'"hud":\{"tick":(\d+)', raw_out_s)
+            if m_tick:
+                hud_tick = int(m_tick.group(1))
+        dt_tick = (hud_tick - prev_tick) / 20.0 if (hud_tick and prev_tick) else None
+
         span = (call_res.get("delta") or {}).get("span") or {} if isinstance(call_res, dict) else {}
-        elapsed_ms = span.get("elapsedMs")
+        elapsed_ms = span.get("elapsedMs") or r.get("durationMs")
+        if elapsed_ms is None and raw_out_s:
+            m_span = re.search(r'"elapsedMs":(\d+)', raw_out_s)
+            if m_span:
+                elapsed_ms = int(m_span.group(1))
+
+        end_t = min(full_vid_dur, max(0.0, t))
+        gap = max(0.0, end_t - prev_end_t)
+
         if tool_name == "watch" and (call_args.get("op") == "await"):
             ticks = ((call_res.get("data") or {}).get("ticks")) if isinstance(call_res, dict) else None
             if isinstance(ticks, (int, float)) and ticks > 0:
                 dur = max(0.35, ticks / 20.0)
+            elif dt_tick is not None and dt_tick > 0:
+                dur = max(0.35, min(gap, dt_tick))
             else:
                 dur = max(0.5, ((call_args.get("args") or {}).get("maxTicks") or 20) / 20.0)
         elif isinstance(elapsed_ms, (int, float)) and elapsed_ms > 0:
-            dur = max(0.15, min(30.0, elapsed_ms / 1000.0))
+            dur = max(0.15, elapsed_ms / 1000.0)
+        elif tool_name in ("flow.run", "act.nav", "watch") or (isinstance(call_res, dict) and call_res.get("_truncated")):
+            if last_pre_tool_t is not None and last_pre_tool_t >= prev_end_t - 0.05 and end_t > last_pre_tool_t:
+                dur = max(0.25, end_t - last_pre_tool_t)
+            elif dt_tick is not None and dt_tick > 0:
+                dur = max(0.25, min(gap, dt_tick))
+            else:
+                dur = min(gap, 2.0) if gap > 0 else 0.25
         else:
-            dur = 0.25
+            dur = 0.25 if tool_name.startswith(("act.", "body.")) else 0.15
 
-        end_t = min(full_vid_dur, max(0.0, t))
-        start_t = max(0.0, end_t - dur)
+        start_t = max(prev_end_t, end_t - dur)
+        if start_t > end_t - 0.1:
+            start_t = max(0.0, end_t - 0.15)
+        if hud_tick:
+            prev_tick = hud_tick
+        prev_end_t = end_t
+        last_pre_tool_t = None
 
         hud = (call_res.get("hud") or {}) if isinstance(call_res, dict) else {}
         sh = hud.get("self") or {}
         pos = sh.get("pos")
-        hp = sh.get("hp", 20)
-        food = sh.get("food", 20)
-        held = (sh.get("held") or "empty").replace("minecraft:", "")
+        if isinstance(pos, list) and len(pos) >= 3:
+            last_pos = [round(float(x), 1) for x in pos[:3]]
+        hp = sh.get("hp", last_hp)
+        if sh.get("hp") is not None:
+            last_hp = hp
+        food = sh.get("food", last_food)
+        if sh.get("food") is not None:
+            last_food = food
+        held_raw = sh.get("held")
+        if held_raw is not None:
+            last_held = str(held_raw).replace("minecraft:", "") or "empty"
+        held = last_held
         status = (call_res.get("effectStatus") or "pass") if isinstance(call_res, dict) else "pass"
 
         r_txt = " ".join(pending_reason)[:240] if pending_reason else None
@@ -456,7 +570,7 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
             "reasoning": r_txt,
             "hp": hp,
             "food": food,
-            "pos": [round(float(x), 1) for x in pos[:3]] if isinstance(pos, list) and len(pos) >= 3 else [0.5, 120.0, 0.5],
+            "pos": list(last_pos),
             "held": held,
             "extra_label": cfg.get("extraLabel", "STATUS"),
             "extra_val": cfg.get("extraValue", "LIVE"),
@@ -560,14 +674,14 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
 
     # Build tight no-thinking cut segments driven by config cut policy
     cut_cfg = cfg.get("cut") or {}
-    skip_tools = set(cut_cfg.get("skipTools", ["obs.look", "obs.query"]))
-    pad_before = float(cut_cfg.get("padBefore", 0.12))
-    pad_after = float(cut_cfg.get("padAfter", 0.24))
+    skip_tools = set(cut_cfg.get("skipTools", []))
+    pad_before = float(cut_cfg.get("padBefore", 0.25))
+    pad_after = float(cut_cfg.get("padAfter", 0.30))
     open_pad_after = float(cut_cfg.get("openPadAfter", 0.35))
-    merge_gap = float(cut_cfg.get("mergeGap", 0.45))
-    long_wait_sec = float(cut_cfg.get("longWaitThresholdSec", 10.0))
+    merge_gap = float(cut_cfg.get("mergeGap", 1.0))
+    long_wait_sec = float(cut_cfg.get("longWaitThresholdSec", 999999.0))
     long_wait_edge = float(cut_cfg.get("longWaitKeepEdgeSec", 3.0))
-    intro_sec = float(cut_cfg.get("introLeadSec", 0.7))
+    intro_sec = float(cut_cfg.get("introLeadSec", 1.0))
 
     raw_keeps: list[tuple[float, float]] = []
     if flow_window:
@@ -583,7 +697,7 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
                 raw_keeps.append((max(a["start"], a["end"] - long_wait_edge), min(clip_end, a["end"] + 0.25)))
             continue
         if a["tool"] == "watch":
-            raw_keeps.append((a["start"], min(clip_end, a["end"] + 0.15)))
+            raw_keeps.append((max(clip_start, a["start"] - pad_before), min(clip_end, a["end"] + pad_after)))
             continue
         pa = open_pad_after if a["tool"] == "body.hand" else pad_after
         if a["tool"] == "body.motion" and (a.get("raw_args") or {}).get("op") == "aim":
@@ -593,6 +707,8 @@ def load_dataset(args_ns: argparse.Namespace) -> dict:
     if raw_keeps and not flow_window and intro_sec > 0:
         first_s = min(s for s, _ in raw_keeps)
         raw_keeps.append((max(clip_start, first_s - intro_sec), first_s))
+    if raw_keeps and not flow_window and actions and clip_end > actions[-1]["end"]:
+        raw_keeps.append((actions[-1]["end"], clip_end))
 
     merged: list[list[float]] = []
     for s, e in sorted(raw_keeps):
@@ -643,7 +759,7 @@ class DevlogRenderer:
         self.full_dur = ds["clip_end"] - ds["clip_start"]
         self.saved_sec = max(0.0, self.full_dur - self.out_dur)
 
-        self.vx, self.vy, self.vw, self.vh = 24, 84, 1144, 644
+        self.vx, self.vy, self.vw, self.vh = 14, 58, 1568, 882
         self.base_bg = self._render_static_chrome()
         self._last_ui_key = None
         self._cached_overlay = None
@@ -695,11 +811,11 @@ class DevlogRenderer:
         img = Image.new("RGB", (W, H), C_BG)
         d = ImageDraw.Draw(img)
 
-        d.rectangle([0, 0, W, 64], fill=C_PANEL)
-        d.line([0, 64, W, 64], fill=C_BORDER, width=1)
-        d.ellipse([22, 24, 38, 40], fill=C_EXEC)
-        d.text((50, 12), self.ds["title"], font=f_sans(21, True), fill=C_TEXT)
-        d.text((50, 40), self.ds["subtitle"], font=f_mono(12, False), fill=C_MUTED)
+        d.rectangle([0, 0, W, 50], fill=C_PANEL)
+        d.line([0, 50, W, 50], fill=C_BORDER, width=1)
+        d.ellipse([18, 18, 32, 32], fill=C_EXEC)
+        d.text((42, 6), self.ds["title"], font=f_sans(18, True), fill=C_TEXT)
+        d.text((42, 30), self.ds["subtitle"], font=f_sans(12, False), fill=C_MUTED)
 
         if self.compact:
             pill_txt = f"去思考剪辑版  (省 {int(round(self.saved_sec))}s)"
@@ -707,22 +823,22 @@ class DevlogRenderer:
         else:
             pill_txt = "完整实机版  (1.0x 原速含思考)"
             pill_bg, pill_bd, pill_fg = (18, 45, 34), C_EXEC, (134, 239, 172)
-        pw = int(d.textlength(pill_txt, font=f_sans(14, True))) + 26
-        px = W - 24 - pw - 160
-        d.rounded_rectangle([px, 16, px + pw, 48], radius=8, fill=pill_bg, outline=pill_bd, width=1)
-        d.text((px + 13, 22), pill_txt, font=f_sans(14, True), fill=pill_fg)
+        pw = int(d.textlength(pill_txt, font=f_sans(13, True))) + 22
+        px = W - 18 - pw - 152
+        d.rounded_rectangle([px, 11, px + pw, 39], radius=7, fill=pill_bg, outline=pill_bd, width=1)
+        d.text((px + 11, 16), pill_txt, font=f_sans(13, True), fill=pill_fg)
 
-        d.rectangle([1192, 65, W, H], fill=C_PANEL)
-        d.line([1192, 65, 1192, H], fill=C_BORDER, width=1)
-        d.line([1192, 114, W, 114], fill=C_BORDER, width=1)
-        d.text((1210, 78), "Agent 实时轨迹 · MCP Tool Calls", font=f_sans(16, True), fill=C_TEXT)
+        d.rectangle([1594, 51, W, H], fill=C_PANEL)
+        d.line([1594, 51, 1594, H], fill=C_BORDER, width=1)
+        d.line([1594, 92, W, 92], fill=C_BORDER, width=1)
+        d.text((1606, 62), "Agent 实时轨迹", font=f_sans(15, True), fill=C_TEXT)
 
-        d.rounded_rectangle([22, 82, 24 + self.vw + 2, 84 + self.vh + 2], radius=10, fill=(0, 0, 0), outline=C_BORDER, width=2)
-        d.rounded_rectangle([24, 742, 1168, 852], radius=10, fill=C_PANEL, outline=C_BORDER, width=1)
+        d.rounded_rectangle([self.vx - 2, self.vy - 2, self.vx + self.vw + 2, self.vy + self.vh + 2], radius=8, fill=(0, 0, 0), outline=C_BORDER, width=2)
+        d.rounded_rectangle([14, 948, 1582, 1072], radius=9, fill=C_PANEL, outline=C_BORDER, width=1)
 
-        bx0, by0, bx1, by1 = 40, 782, 1152, 806
+        bx0, by0, bx1, by1 = 26, 980, 1570, 996
         bw = bx1 - bx0
-        d.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=C_BG, outline=C_BORDER, width=1)
+        d.rounded_rectangle([bx0, by0, bx1, by1], radius=4, fill=C_BG, outline=C_BORDER, width=1)
         for it in self.timeline:
             if self.compact and it["kind"] == "thinking":
                 continue
@@ -739,13 +855,12 @@ class DevlogRenderer:
             ("观测 obs", C_OBS), ("容器/方块", C_EXEC), ("组合流 flow", C_FLOW),
             ("移动 nav", C_MOVE), ("背包/熔炼", C_CRAFT), ("控制/监听", C_WARN), ("模型思考", (71, 85, 105)),
         ]
-        lx = 40
+        lx = 230
         for lbl, col in legends:
-            d.rounded_rectangle([lx, 822, lx + 12, 834], radius=2, fill=col)
-            d.text((lx + 18, 819), lbl, font=f_sans(13, False), fill=C_MUTED)
-            lx += int(d.textlength(lbl, font=f_sans(13, False))) + 38
+            d.rounded_rectangle([lx, 960, lx + 10, 970], radius=2, fill=col)
+            d.text((lx + 15, 957), lbl, font=f_sans(11, False), fill=C_MUTED)
+            lx += int(d.textlength(lbl, font=f_sans(11, False))) + 28
 
-        d.rounded_rectangle([24, 866, 1168, 1058], radius=10, fill=C_PANEL, outline=C_BORDER, width=1)
         return img
 
     def render_frame(self, out_t: float, game_img: Image.Image) -> Image.Image:
@@ -780,16 +895,54 @@ class DevlogRenderer:
         return frame
 
     def _draw_video_overlays(self, frame: Image.Image, item: dict, live_blocks, total_blocks: int, live_blk_name, toast_skip: float):
-        ov = Image.new("RGBA", (self.vw, 60), (0, 0, 0, 0))
+        has_hud_card = bool(item.get("interrupted") or item.get("thinking_text") or item.get("feedback_image"))
+        ov_h = 200 if has_hud_card else 60
+        ov = Image.new("RGBA", (self.vw, ov_h), (0, 0, 0, 0))
         od = ImageDraw.Draw(ov)
 
         is_think = (item["kind"] == "thinking")
-        dot_col = C_THINK if is_think else CAT_COLORS.get(item["cat"], C_EXEC)
-        badge_txt = f"模型思考中 · {item['dur']:.1f}s" if is_think else f"执行中 · {item['tool']}"
+        is_int = bool(item.get("interrupted"))
+        dot_col = C_WARN if is_int else (C_THINK if is_think else CAT_COLORS.get(item["cat"], C_EXEC))
+        if is_int:
+            badge_txt = f"中断抢占 · {item.get('interrupt_reason') or item['tool']}"
+        elif is_think:
+            badge_txt = f"模型思考中 · {item['dur']:.1f}s"
+        else:
+            badge_txt = f"执行中 · {item['tool']}"
         bw = int(od.textlength(badge_txt, font=f_sans(14, True))) + 38
-        od.rounded_rectangle([14, 12, 14 + bw, 44], radius=16, fill=(11, 14, 20, 212), outline=(255, 255, 255, 42), width=1)
+        badge_bd = (251, 146, 60, 220) if is_int else (255, 255, 255, 42)
+        od.rounded_rectangle([14, 12, 14 + bw, 44], radius=16, fill=(11, 14, 20, 212), outline=badge_bd, width=1)
         od.ellipse([26, 23, 36, 33], fill=(*dot_col, 255))
         od.text((44, 18), badge_txt, font=f_sans(14, True), fill=(*C_TEXT, 255))
+
+        if has_hud_card:
+            card_w = 540
+            card_h = 128
+            card_x, card_y = 14, 52
+            od.rounded_rectangle(
+                [card_x, card_y, card_x + card_w, card_y + card_h],
+                radius=10,
+                fill=(11, 14, 20, 200),
+                outline=(251, 146, 60, 180) if is_int else (56, 189, 248, 120),
+                width=1,
+            )
+            tx = card_x + 12
+            tw = card_w - 24
+            fb_path = item.get("feedback_image")
+            if isinstance(fb_path, str) and os.path.isfile(fb_path):
+                try:
+                    thumb = Image.open(fb_path).convert("RGBA").resize((160, 90), Image.Resampling.LANCZOS)
+                    ov.paste(thumb, (card_x + card_w - 172, card_y + 19))
+                    tw -= 174
+                except Exception:
+                    pass
+            header = "[中断已定格]" if is_int else "[实时思考/意图]"
+            h_col = (253, 230, 138, 255) if is_int else (125, 211, 252, 255)
+            od.text((tx, card_y + 10), header, font=f_sans(12, True), fill=h_col)
+            body = str(item.get("thinking_text") or item.get("summary") or "")
+            lines = wrap_two_lines(od, body, f_sans(13, False), tw)
+            for idx, ln in enumerate(lines[:3]):
+                od.text((tx, card_y + 32 + idx * 24), ln, font=f_sans(13, False), fill=(*C_TEXT, 240))
 
         if toast_skip > 0:
             ttxt = f"已跳过 {toast_skip:.1f}s 思考/等待"
@@ -803,20 +956,20 @@ class DevlogRenderer:
             od.rounded_rectangle([self.vw - 14 - pw, 12, self.vw - 14, 44], radius=16, fill=(11, 14, 20, 212), outline=(168, 85, 247, 150), width=1)
             od.text((self.vw - 14 - pw + 13, 18), ptxt, font=f_sans(14, True), fill=(233, 213, 255, 255))
 
-        patch = frame.crop((self.vx, self.vy, self.vx + self.vw, self.vy + 60)).convert("RGBA")
+        patch = frame.crop((self.vx, self.vy, self.vx + self.vw, self.vy + ov_h)).convert("RGBA")
         frame.paste(Image.alpha_composite(patch, ov).convert("RGB"), (self.vx, self.vy))
 
     def _draw_dynamic_ui(self, out_t: float, src_t: float, active_idx: int, item: dict, live_blocks, total_blocks: int, live_blk_name) -> Image.Image:
         img = self.base_bg.copy()
         d = ImageDraw.Draw(img)
 
-        d.text((W - 156, 22), f"{fmt_time(out_t)} / {fmt_time(self.out_dur)}", font=f_mono(16, True), fill=C_ACCENT)
-        d.text((40, 753), f"{fmt_time_ms(out_t)}  /  {fmt_time_ms(self.out_dur)}", font=f_mono(14, True), fill=C_TEXT)
+        d.text((W - 152, 16), f"{fmt_time(out_t)} / {fmt_time(self.out_dur)}", font=f_mono(15, True), fill=C_ACCENT)
+        d.text((26, 955), f"{fmt_time_ms(out_t)}  /  {fmt_time_ms(self.out_dur)}", font=f_mono(13, True), fill=C_TEXT)
         rel_full = src_t - self.ds["clip_start"]
         mode_hint = f"原片时间 {fmt_time(rel_full)}  ·  1.0x 原速" if self.compact else "1.0x 实机原速 · 无剪辑"
-        d.text((1152 - d.textlength(mode_hint, font=f_sans(13, False)), 753), mode_hint, font=f_sans(13, False), fill=C_MUTED)
+        d.text((1570 - d.textlength(mode_hint, font=f_sans(12, False)), 956), mode_hint, font=f_sans(12, False), fill=C_MUTED)
 
-        bx0, by0, bx1, by1 = 40, 782, 1152, 806
+        bx0, by0, bx1, by1 = 26, 980, 1570, 996
         phx = bx0 + int(max(0.0, min(1.0, out_t / max(0.01, self.out_dur))) * (bx1 - bx0))
         d.rectangle([phx - 1, by0 - 2, phx + 2, by1 + 2], fill=(255, 255, 255))
 
@@ -828,47 +981,68 @@ class DevlogRenderer:
         else:
             sp_txt, sp_bg, sp_bd, sp_fg = f"动作执行 · {item['tool']}", (16, 46, 33), C_EXEC, (134, 239, 172)
 
-        spw = int(d.textlength(sp_txt, font=f_sans(14, True))) + 24
-        d.rounded_rectangle([40, 880, 40 + spw, 910], radius=6, fill=sp_bg, outline=sp_bd, width=1)
-        d.text((52, 885), sp_txt, font=f_sans(14, True), fill=sp_fg)
-
-        ph_txt = item.get("phase") or ""
-        d.text((1152 - d.textlength(ph_txt, font=f_sans(14, True)), 885), ph_txt, font=f_sans(14, True), fill=C_ACCENT)
-
-        desc_str = f"[思考] {item['reasoning']}" if (is_think and item.get("reasoning")) else item["detail"]
-        for li, line in enumerate(wrap_two_lines(d, desc_str, f_sans(14, False), 1110)[:2]):
-            d.text((40, 920 + li * 22), line, font=f_sans(14, False), fill=C_TEXT if li == 0 else C_MUTED)
+        spw = int(d.textlength(sp_txt, font=f_sans(13, True))) + 20
+        d.rounded_rectangle([26, 1004, 26 + spw, 1030], radius=6, fill=sp_bg, outline=sp_bd, width=1)
+        d.text((36, 1008), sp_txt, font=f_sans(13, True), fill=sp_fg)
 
         hp_val = item.get("hp", 20)
         food_val = item.get("food", 20)
+        hp_num = 20 if hp_val is None else hp_val
+        food_num = 20 if food_val is None else food_val
+
+        pill_w, pill_gap = 114, 8
+        ph_txt = item.get("phase") or ""
+        ph_max_w = max(80, 866 - (26 + spw + 14) - (2 * pill_w + pill_gap + 14))
+        ph_clipped = clip_text(d, ph_txt, f_sans(13, True), ph_max_w)
+        ph_w = int(d.textlength(ph_clipped, font=f_sans(13, True)))
+        ph_x0 = 866 - ph_w
+        d.text((ph_x0, 1008), ph_clipped, font=f_sans(13, True), fill=C_ACCENT)
+
+        food_x1 = ph_x0 - 14
+        food_x0 = food_x1 - pill_w
+        hp_x1 = food_x0 - pill_gap
+        hp_x0 = hp_x1 - pill_w
+        vit_pills = [
+            (hp_x0, "HP", f"{hp_num}/20", min(1.0, max(0.0, hp_num / 20.0)), C_WARN if hp_num <= 6 else C_EXEC),
+            (food_x0, "FOOD", f"{food_num}/20", min(1.0, max(0.0, food_num / 20.0)), C_CRAFT),
+        ]
+        for px0, pk, pv, pbf, pbc in vit_pills:
+            d.rounded_rectangle([px0, 1004, px0 + pill_w, 1032], radius=6, fill=C_BG, outline=C_BORDER, width=1)
+            d.text((px0 + 8, 1007), pk, font=f_sans(10, True), fill=C_DIM)
+            vw = int(d.textlength(pv, font=f_mono(11, True)))
+            d.text((px0 + pill_w - 8 - vw, 1007), pv, font=f_mono(11, True), fill=C_TEXT)
+            d.rounded_rectangle([px0 + 8, 1023, px0 + pill_w - 8, 1027], radius=2, fill=(30, 41, 59))
+            d.rounded_rectangle([px0 + 8, 1023, px0 + 8 + max(4, int((pill_w - 16) * pbf)), 1027], radius=2, fill=pbc)
+
+        desc_str = f"[思考] {item['reasoning']}" if (is_think and item.get("reasoning")) else item["detail"]
+        d.text((26, 1038), clip_text(d, desc_str, f_sans(13, False), 840), font=f_sans(13, False), fill=C_TEXT)
+
         pos_val = item.get("pos") or [0, 0, 0]
         held_val = live_blk_name or item.get("held") or "empty"
         extra_lbl = item.get("extra_label") or "STATUS"
         extra_val = f"{live_blocks} / {total_blocks}" if (live_blocks is not None and total_blocks > 0) else (item.get("extra_val") or "OK")
         extra_bar = (live_blocks / total_blocks) if (live_blocks is not None and total_blocks > 0) else None
 
-        cells = [
-            ("HP 生命", f"{hp_val} / 20", min(1.0, (hp_val or 20) / 20.0), C_EXEC),
-            ("FOOD 饱食", f"{food_val} / 20", min(1.0, (food_val or 20) / 20.0), C_CRAFT),
-            ("POS 坐标", f"{pos_val[0]}, {pos_val[1]}, {pos_val[2]}", None, None),
-            ("HELD 手持", held_val, None, None),
-            (extra_lbl, extra_val, extra_bar, C_FLOW),
+        cards = [
+            ("POS 坐标", f"{pos_val[0]}, {pos_val[1]}, {pos_val[2]}", 270, None, None),
+            ("HELD 手持", held_val, 270, None, None),
+            (extra_lbl, extra_val, 136, extra_bar, C_FLOW),
         ]
-        gap = 10
-        cw = (1112 - 4 * gap) // 5
-        for ci, (k, v, bar_f, bar_c) in enumerate(cells):
-            cx0 = 40 + ci * (cw + gap)
-            d.rounded_rectangle([cx0, 976, cx0 + cw, 1044], radius=7, fill=C_BG, outline=C_BORDER, width=1)
-            d.text((cx0 + 10, 983), k, font=f_sans(11, True), fill=C_DIM)
-            d.text((cx0 + 10, 1002), clip_text(d, str(v), f_mono(14, True), cw - 20), font=f_mono(14, True), fill=C_TEXT)
+        gap = 8
+        cx0 = 878
+        for k, v, cw, bar_f, bar_c in cards:
+            d.rounded_rectangle([cx0, 1004, cx0 + cw, 1064], radius=6, fill=C_BG, outline=C_BORDER, width=1)
+            d.text((cx0 + 8, 1009), k, font=f_sans(10, True), fill=C_DIM)
+            d.text((cx0 + 8, 1025), clip_text(d, str(v), f_mono(12, True), cw - 16), font=f_mono(12, True), fill=C_TEXT)
             if bar_f is not None:
-                d.rounded_rectangle([cx0 + 10, 1028, cx0 + cw - 10, 1034], radius=3, fill=(30, 41, 59))
-                d.rounded_rectangle([cx0 + 10, 1028, cx0 + 10 + max(4, int((cw - 20) * max(0.0, min(1.0, bar_f)))), 1034], radius=3, fill=bar_c)
+                d.rounded_rectangle([cx0 + 8, 1050, cx0 + cw - 8, 1055], radius=3, fill=(30, 41, 59))
+                d.rounded_rectangle([cx0 + 8, 1050, cx0 + 8 + max(4, int((cw - 16) * max(0.0, min(1.0, bar_f)))), 1055], radius=3, fill=bar_c)
+            cx0 += cw + gap
 
         total_actions = sum(1 for x in self.timeline if x["kind"] == "action")
         done_actions = sum(1 for x in self.timeline[:active_idx + 1] if x["kind"] == "action")
         cnt_txt = f"Step {done_actions} / {total_actions}"
-        d.text((W - 20 - d.textlength(cnt_txt, font=f_mono(14, True)), 81), cnt_txt, font=f_mono(14, True), fill=C_ACCENT)
+        d.text((W - 14 - d.textlength(cnt_txt, font=f_mono(13, True)), 65), cnt_txt, font=f_mono(13, True), fill=C_ACCENT)
 
         visible_list = [(i, x) for i, x in enumerate(self.timeline) if (not self.compact) or x["kind"] != "thinking"]
         vis_pos = 0
@@ -876,9 +1050,9 @@ class DevlogRenderer:
             if orig_i <= active_idx:
                 vis_pos = vi
 
-        start_vi = max(0, min(max(0, len(visible_list) - 8), vis_pos - 2))
-        y_cursor = 124
-        rx0, rx1 = 1208, W - 18
+        start_vi = max(0, min(max(0, len(visible_list) - 10), vis_pos - 2))
+        y_cursor = 100
+        rx0, rx1 = 1604, W - 10
         rw = rx1 - rx0
 
         for vi in range(start_vi, len(visible_list)):
@@ -887,58 +1061,71 @@ class DevlogRenderer:
             is_th = (it["kind"] == "thinking")
             has_ms = bool(it.get("milestone"))
             has_reason = is_th and bool(it.get("reasoning"))
-            card_h = 84 + (22 if has_ms else 0) + (20 if has_reason else 0)
-            if y_cursor + card_h > H - 14:
+            card_h = 74 + (19 if has_ms else 0) + (18 if has_reason else 0)
+            if y_cursor + card_h > H - 10:
                 break
 
             bg = C_ACTIVE_BG if is_act else (C_THINK_BG if is_th else C_BG)
             bd = C_ACCENT if is_act else C_BORDER
             stripe = CAT_COLORS.get(it["cat"], C_MUTED)
-            d.rounded_rectangle([rx0, y_cursor, rx1, y_cursor + card_h], radius=8, fill=bg, outline=bd, width=(2 if is_act else 1))
+            d.rounded_rectangle([rx0, y_cursor, rx1, y_cursor + card_h], radius=7, fill=bg, outline=bd, width=(2 if is_act else 1))
             d.rounded_rectangle([rx0 + 1, y_cursor + 2, rx0 + 5, y_cursor + card_h - 2], radius=2, fill=stripe)
 
-            ty = y_cursor + 9
+            ty = y_cursor + 7
             if has_ms:
-                d.text((rx0 + 14, ty), clip_text(d, f"★ {it['milestone']}", f_sans(13, True), rw - 26), font=f_sans(13, True), fill=C_AMBER_TXT)
-                ty += 22
+                d.text((rx0 + 10, ty), clip_text(d, f"★ {it['milestone']}", f_sans(12, True), rw - 20), font=f_sans(12, True), fill=C_AMBER_TXT)
+                ty += 19
 
-            d.text((rx0 + 14, ty), fmt_time(self.src_to_out_time(it["start"])), font=f_mono(12, True), fill=C_ACCENT)
-            tag_x = rx0 + 64
+            d.text((rx0 + 10, ty), fmt_time(self.src_to_out_time(it["start"])), font=f_mono(11, True), fill=C_ACCENT)
+            tag_x = rx0 + 52
             if it.get("idx") is not None:
                 idx_s = f"#{it['idx']}"
-                d.text((tag_x, ty), idx_s, font=f_mono(12, False), fill=C_DIM)
-                tag_x += int(d.textlength(idx_s, font=f_mono(12, False))) + 8
-
-            d.text((tag_x, ty - 1), clip_text(d, it["tool"], f_mono(13, True), rw - (tag_x - rx0) - 96), font=f_mono(13, True), fill=C_TEXT)
+                d.text((tag_x, ty), idx_s, font=f_mono(11, False), fill=C_DIM)
+                tag_x += int(d.textlength(idx_s, font=f_mono(11, False))) + 5
 
             st = it.get("status") or "pass"
             if st == "thinking":
                 sb_bg, sb_fg, sb_txt = (30, 41, 59), (203, 213, 225), "THINK"
+            elif st == "observed":
+                sb_bg, sb_fg, sb_txt = (16, 48, 33), (134, 239, 172), "OBS"
             elif st == "showcase":
                 sb_bg, sb_fg, sb_txt = (59, 28, 92), (233, 213, 255), "SHOW"
             else:
                 sb_bg, sb_fg, sb_txt = (16, 48, 33), (134, 239, 172), "PASS"
-            sw = int(d.textlength(sb_txt, font=f_mono(11, True))) + 14
-            d.rounded_rectangle([rx1 - 12 - sw, ty - 2, rx1 - 12, ty + 16], radius=4, fill=sb_bg)
-            d.text((rx1 - 12 - sw + 7, ty), sb_txt, font=f_mono(11, True), fill=sb_fg)
+            sw = int(d.textlength(sb_txt, font=f_mono(10, True))) + 10
+            d.rounded_rectangle([rx1 - 8 - sw, ty - 1, rx1 - 8, ty + 14], radius=4, fill=sb_bg)
+            d.text((rx1 - 8 - sw + 5, ty), sb_txt, font=f_mono(10, True), fill=sb_fg)
 
-            ty += 24
+            d.text((tag_x, ty - 1), clip_text(d, it["tool"], f_mono(12, True), max(30, (rx1 - 12 - sw) - tag_x)), font=f_mono(12, True), fill=C_TEXT)
+
+            ty += 21
             if has_reason:
-                d.text((rx0 + 14, ty), clip_text(d, f"[思考] {it['reasoning']}", f_sans(12, False), rw - 28), font=f_sans(12, False), fill=(203, 213, 225))
-                ty += 20
+                d.text((rx0 + 10, ty), clip_text(d, f"[思考] {it['reasoning']}", f_sans(11, False), rw - 20), font=f_sans(11, False), fill=(203, 213, 225))
+                ty += 18
 
-            d.text((rx0 + 14, ty), clip_text(d, it["detail"], f_sans(13, False), rw - 28), font=f_sans(13, False), fill=C_TEXT if is_act else C_MUTED)
-            ty += 22
+            d.text((rx0 + 10, ty), clip_text(d, it["detail"], f_sans(12, False), rw - 20), font=f_sans(12, False), fill=C_TEXT if is_act else C_MUTED)
+            ty += 20
 
-            meta_s = f"dur {it['dur']}s   ·   pos {it['pos']}   ·   {it['held']}"
-            d.text((rx0 + 14, ty), clip_text(d, meta_s, f_mono(11, False), rw - 28), font=f_mono(11, False), fill=C_DIM)
-            y_cursor += card_h + 8
+            p0 = it["pos"] or [0, 0, 0]
+            meta_s = f"{it['dur']}s · {p0[0]:.0f},{p0[1]:.0f},{p0[2]:.0f} · {it['held']}"
+            d.text((rx0 + 10, ty), clip_text(d, meta_s, f_mono(10, False), rw - 20), font=f_mono(10, False), fill=C_DIM)
+            y_cursor += card_h + 6
 
         return img
 
 
+def _ensure_low_priority():
+    try:
+        cur = os.nice(0)
+        if cur < 12:
+            os.nice(12 - cur)
+    except OSError:
+        pass
+
+
 def render_mp4(ds: dict, compact: bool, out_mp4: str, preview_only: bool = False):
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
+    _ensure_low_priority()
     renderer = DevlogRenderer(ds, compact=compact)
     print(f"[{os.path.basename(out_mp4)}] compact={compact} segs={len(renderer.seg_map)} "
           f"full={renderer.full_dur:.1f}s -> out={renderer.out_dur:.1f}s (saved {renderer.saved_sec:.1f}s)", flush=True)
@@ -958,54 +1145,70 @@ def render_mp4(ds: dict, compact: bool, out_mp4: str, preview_only: bool = False
         print(f"  Saved preview: {prev}", flush=True)
         return
 
-    tmp_src = out_mp4 + ".tmp_cut.mp4"
-    flt_file = out_mp4 + ".filter.txt"
-    filter_lines, concat_in = [], []
-    for i, m in enumerate(renderer.seg_map):
-        filter_lines.append(f"[0:v]trim=start={m['src_s']:.3f}:end={m['src_e']:.3f},setpts=PTS-STARTPTS,fps={FPS}[v{i}];")
-        if ds["has_audio"]:
-            filter_lines.append(f"[0:a]atrim=start={m['src_s']:.3f}:end={m['src_e']:.3f},asetpts=PTS-STARTPTS[a{i}];")
-            concat_in.append(f"[v{i}][a{i}]")
-        else:
-            concat_in.append(f"[v{i}]")
+    tmp_aud = None
     if ds["has_audio"]:
-        filter_lines.append(f"{''.join(concat_in)}concat=n={len(renderer.seg_map)}:v=1:a=1[vout][aout]")
-    else:
-        filter_lines.append(f"{''.join(concat_in)}concat=n={len(renderer.seg_map)}:v=1:a=0[vout]")
-
-    with open(flt_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(filter_lines) + "\n")
-
-    cmd_cut = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", ds["src_mp4"], "-filter_complex_script", flt_file, "-map", "[vout]"]
-    if ds["has_audio"]:
-        cmd_cut += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-    cmd_cut += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", tmp_src]
-    subprocess.run(cmd_cut, check=True)
+        tmp_aud = out_mp4 + ".tmp_audio.m4a"
+        aud_flt = out_mp4 + ".audio_filter.txt"
+        aud_lines, aud_in = [], []
+        for i, m in enumerate(renderer.seg_map):
+            aud_lines.append(f"[0:a]atrim=start={m['src_s']:.3f}:end={m['src_e']:.3f},asetpts=PTS-STARTPTS[a{i}];")
+            aud_in.append(f"[a{i}]")
+        aud_lines.append(f"{''.join(aud_in)}concat=n={len(renderer.seg_map)}:v=0:a=1[aout]")
+        with open(aud_flt, "w", encoding="utf-8") as f:
+            f.write("\n".join(aud_lines) + "\n")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-threads", "2", "-i", ds["src_mp4"],
+            "-filter_complex_script", aud_flt, "-map", "[aout]",
+            "-vn", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            tmp_aud,
+        ], check=True)
+        os.remove(aud_flt)
 
     src_w, src_h = ds["src_w"], ds["src_h"]
     frame_bytes = src_w * src_h * 3
     dec = subprocess.Popen(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", tmp_src, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-threads", "2", "-i", ds["src_mp4"],
+            "-vf", f"fps={FPS}", "-an",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
         stdout=subprocess.PIPE,
     )
     enc_cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
     ]
-    if ds["has_audio"]:
-        enc_cmd += ["-i", tmp_src, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+    if tmp_aud:
+        enc_cmd += ["-i", tmp_aud, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
     else:
         enc_cmd += ["-map", "0:v:0"]
-    enc_cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", out_mp4]
+    enc_cmd += [
+        "-c:v", "libx264", "-threads", "4", "-preset", "medium", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", out_mp4,
+    ]
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
 
+    total_out_frames = max(1, int(renderer.out_dur * FPS))
+    cur_k = -1
+    cur_buf = None
     n = 0
-    while True:
-        buf = dec.stdout.read(frame_bytes)
-        if len(buf) < frame_bytes:
-            break
+    eof = False
+    while n < total_out_frames and not eof:
         out_t = n / FPS
-        comp = renderer.render_frame(out_t, Image.frombytes("RGB", (src_w, src_h), buf))
+        src_t, _ = renderer.out_to_src(out_t)
+        want_k = max(0, int(round(src_t * FPS)))
+        while cur_k < want_k:
+            buf = dec.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                eof = True
+                break
+            cur_buf = buf
+            cur_k += 1
+        if cur_buf is None or (eof and cur_k < want_k):
+            break
+        comp = renderer.render_frame(out_t, Image.frombytes("RGB", (src_w, src_h), cur_buf))
         enc.stdin.write(comp.tobytes())
         n += 1
         if n % 450 == 0:
@@ -1015,8 +1218,8 @@ def render_mp4(ds: dict, compact: bool, out_mp4: str, preview_only: bool = False
     dec.wait()
     enc.stdin.close()
     rc = enc.wait()
-    os.remove(tmp_src)
-    os.remove(flt_file)
+    if tmp_aud and os.path.exists(tmp_aud):
+        os.remove(tmp_aud)
     if rc != 0:
         raise RuntimeError(f"ffmpeg encode failed with rc={rc}")
     sz_mb = os.path.getsize(out_mp4) / (1024 * 1024)
@@ -1039,10 +1242,17 @@ def main():
     p.add_argument("--out-cut", help="Output path for compact no-thinking 1080p MP4")
     p.add_argument("--no-audio", action="store_true", help="Force silent output even if source has audio")
     p.add_argument("--preview", action="store_true", help="Only render a single preview PNG per output for QA")
+    global FPS
+    p.add_argument('--fps', type=int, choices=(15, 20, 24, 30, 60), default=FPS)
     args_ns = p.parse_args()
+    FPS = args_ns.fps
 
     if args_ns.t0 is None and not args_ns.ffmpeg_log:
-        p.error("Either --ffmpeg-log or --t0 is required to calibrate trajectory timestamps.")
+        cfg_has_t0 = False
+        if args_ns.config:
+            cfg_has_t0 = json.load(open(args_ns.config, encoding="utf-8")).get("t0") is not None
+        if not cfg_has_t0:
+            p.error("Either --ffmpeg-log or --t0 (or config.t0) is required to calibrate trajectory timestamps.")
     if not args_ns.out_full and not args_ns.out_cut:
         p.error("Specify at least one of --out-full or --out-cut.")
 

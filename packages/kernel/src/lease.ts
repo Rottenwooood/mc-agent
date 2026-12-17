@@ -31,6 +31,7 @@ interface LeaseEntry extends LeaseInfo {
   controller: AbortController;
   done: Promise<void>;
   resolveDone: () => void;
+  wasPreempted?: boolean;
 }
 
 export class LeaseStepAbortedError extends Error {
@@ -68,7 +69,7 @@ export class BodyLease {
   private activeStep: LeaseStep | null = null;
   private nextId = 1;
   private transition: Promise<unknown> = Promise.resolve();
-  private readonly idleListeners = new Set<(idle: boolean) => void>();
+  private readonly idleListeners = new Set<(idle: boolean, completedNormally?: boolean) => void>();
   private lastPreempted: PreemptRecord | null = null;
   /** A new claim must cross the same physical stop barrier as the preempted action. */
   private barrier: Promise<void> | null = null;
@@ -95,7 +96,7 @@ export class BodyLease {
     return this.lastPreempted;
   }
 
-  onIdleChange(listener: (idle: boolean) => void): () => void {
+  onIdleChange(listener: (idle: boolean, completedNormally?: boolean) => void): () => void {
     this.idleListeners.add(listener);
     return () => this.idleListeners.delete(listener);
   }
@@ -126,11 +127,13 @@ export class BodyLease {
     const can = priority === 0 || priority < cur.priority || (priority === 3 && cur.priority === 3);
     if (!can) return;
     if (cur.controller.signal.aborted) {
+      cur.wasPreempted = true;
       // A step-level stop may already be in flight; reuse that same physical stop and
       // still wait for the scope to unwind before returning.
       await this.hardStop(cur);
       return;
     }
+    cur.wasPreempted = true;
     this.lastPreempted = { priority, reason, ...(detail !== undefined ? { detail } : {}), held: this.info };
     // The signal reason is the single source of truth for L1; do not invent a second
     // arbitration path or rewrite a cancellation into a generic "cancelled".
@@ -224,7 +227,31 @@ export class BodyLease {
     try {
       return await this.scopeContext.run(true, () => fn(entry.controller.signal, entry.controller));
     } finally {
-      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true); } }
+      const normal = !entry.wasPreempted && !entry.controller.signal.aborted;
+      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true, normal); } }
+    }
+  }
+
+  /**
+   * Atomically preempt any busy lower-priority holder (confirming the physical stop
+   * barrier) and immediately enter a scoped execution at the target priority.
+   */
+  async preemptAndRunScoped<T>(
+    priority: LeasePriority,
+    label: string,
+    reason: FailureReason,
+    detail: string | undefined,
+    fn: (signal: AbortSignal, controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    if (this.current && this.scopeContext.getStore() === true) {
+      return fn(this.current.controller.signal, this.current.controller);
+    }
+    const entry = await this.claim(priority, label, reason, detail);
+    try {
+      return await this.scopeContext.run(true, () => fn(entry.controller.signal, entry.controller));
+    } finally {
+      const normal = !entry.wasPreempted && !entry.controller.signal.aborted;
+      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true, normal); } }
     }
   }
 
@@ -307,7 +334,8 @@ export class BodyLease {
     try {
       return await this.scopeContext.run(true, () => fn(entry.controller.signal, entry.controller));
     } finally {
-      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true); } }
+      const normal = !entry.wasPreempted && !entry.controller.signal.aborted;
+      try { entry.resolveDone(); } finally { if (this.current === entry) { this.current = null; this.notifyIdle(true, normal); } }
     }
   }
 
@@ -383,7 +411,7 @@ export class BodyLease {
     if (this.barrier === prior) this.barrier = null;
   }
 
-  private async claim(priority: LeasePriority, label: string): Promise<LeaseEntry> {
+  private async claim(priority: LeasePriority, label: string, reason?: FailureReason, detail?: string): Promise<LeaseEntry> {
     return this.withTransition(async () => {
       for (;;) {
         const cur = this.current;
@@ -392,7 +420,7 @@ export class BodyLease {
           if (cur.controller.signal.aborted) {
             throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
           }
-          await this.preempt(priority, preemptReason(priority));
+          await this.preempt(priority, reason ?? preemptReason(priority), detail);
           continue;
         }
         throw new LeaseBusyError(priority, label, { id: cur.id, priority: cur.priority, label: cur.label });
@@ -432,17 +460,18 @@ export class BodyLease {
   }
 
   private release(entry: LeaseEntry): void {
+    const normal = !entry.wasPreempted && !entry.controller.signal.aborted;
     entry.resolveDone();
     if (this.current === entry) {
       this.current = null;
-      this.notifyIdle(true);
+      this.notifyIdle(true, normal);
     }
   }
 
-  private notifyIdle(idle: boolean): void {
+  private notifyIdle(idle: boolean, completedNormally?: boolean): void {
     for (const listener of [...this.idleListeners]) {
       try {
-        listener(idle);
+        listener(idle, completedNormally);
       } catch {
         /* listeners must never break the lock */
       }

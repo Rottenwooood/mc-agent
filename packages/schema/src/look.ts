@@ -2,7 +2,7 @@
 
 import type { TagSelector } from './self.js';
 
-export type LookDetail = 'brief' | 'standard' | 'voxel';
+export type LookDetail = 'brief' | 'standard' | 'voxel' | 'overviewMap';
 export type LookFocus = 'general' | 'mining' | 'building' | 'combat' | 'farming';
 
 export interface LookParams {
@@ -15,6 +15,8 @@ export interface LookParams {
   filter?: TagSelector;
   /** Default depends on detail; 'voxel' is naturally bounded and uses no explicit cap. */
   maxChars?: number;
+  /** Only used by 'overviewMap': optionally render a top-down overview PNG. */
+  renderImage?: boolean;
 }
 
 /** Display-only preferences; never changes handles, objects or capabilities. */
@@ -40,9 +42,11 @@ export const LOOK_DEFAULTS = Object.freeze({
   standardRadius: 20,
   voxelRadius: 5,
   voxelHeight: 3,
+  overviewMapRadius: 128,
   focus: 'general' as LookFocus,
   briefMaxChars: 1200,
   standardMaxChars: 3200,
+  overviewMapMaxChars: 4800,
   /** Ambient HUD budget; every tool response carries it. */
   hudMaxChars: 600,
 } as const);

@@ -5,11 +5,10 @@
 ```sh
 tools/server-up.sh                                   # Fabric 1.20.1 dev server + 只读观测 Mod (:8765)
 tools/agent-up.sh --server 127.0.0.1:25565 --user Bot  # 常驻身体拥有者（默认 mineflayer 后端）
-tools/reset-world.sh 5002                            # 需要固定种子重置世界时（重置后需重启 agent）
 ```
 
-- **系统提示**：[`prompts/mc-agent-system.md`](../prompts/mc-agent-system.md)（对齐固定 15 工具 MCP 面、Flow IR 与 guards）。
-- **MCP 桥接**：[`apps/agent/dist/main-bridge.js`](../apps/agent/dist/main-bridge.js) 通过 Unix socket 连接常驻进程，向客户端暴露固定 15 个工具。
+- **系统提示**：[`prompts/mc-agent-system.md`](../prompts/mc-agent-system.md)（对齐固定 17 工具 MCP 面、Flow IR 与 guards）。
+- **MCP 桥接**：[`apps/agent/dist/main-bridge.js`](../apps/agent/dist/main-bridge.js) 通过 Unix socket 连接常驻进程，向客户端暴露固定 17 个工具。
 - **真实客户端后端（ClientMod）**：
 
 ```sh
@@ -31,6 +30,8 @@ tools/run-prompt.sh <file> --model <provider/model> --agent mc-agent
 
 ## 方式 2 — 固定 benchmark（独立验收器）
 
+该脚本会重置开发服世界，只在专用测试存档使用。每轮会在输出目录新建独立的记忆与技能目录。
+
 ```sh
 tools/bench.sh
 tools/bench.sh --tasks T1,T3 --seeds 5001,5002 --model <provider/model>
@@ -50,7 +51,7 @@ tools/bench.sh --tasks T1,T3 --seeds 5001,5002 --model <provider/model>
 
 ## 方式 4 — 双端自动化实机夹具（`tests/live/`）
 
-用于回归验证 `OBS`、`CONF`、`BODY`、`NAV`、`MINE`、`PLACE`、`INV`、`WORK`、`FARM`、`ENT`、`FLOW`、`SAFE`、`MCP` 共 245 项实机动作/协议契约（与日常开发服 `25565` 隔离在 `25567`）：
+用于回归验证 `OBS`、`CONF`、`BODY`、`NAV`、`MINE`、`PLACE`、`INV`、`WORK`、`FARM`、`ENT`、`FLOW`、`SAFE`、`MCP` 等实机动作与协议契约（与日常开发服 `25565` 隔离在 `25567`）：
 
 ```sh
 sh tests/live/server.sh

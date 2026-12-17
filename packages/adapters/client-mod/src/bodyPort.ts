@@ -8,7 +8,9 @@ import type {
   BodyPort,
   BodyState,
   ConnectOptions,
+  HoldOpts,
   Receipt,
+  TrackAimOpts,
 } from '@mc-agent/schema';
 import { resolveWalkProfile, resolveWalkSearch } from '@mc-agent/schema';
 
@@ -93,7 +95,13 @@ export class ClientModBodyAdapter implements BodyPort {
         profile,
       }, opts);
     },
-    track: (entityId, maxTicks, opts) => this.call('motion.track', { entityId, maxTicks }, opts),
+    track: (entityId, maxTicks, opts?: TrackAimOpts) => this.call('motion.track', {
+      entityId,
+      maxTicks,
+      ...(opts?.aimMode ? { aimMode: opts.aimMode } : {}),
+      ...(opts?.projectileSpeed !== undefined ? { projectileSpeed: opts.projectileSpeed } : {}),
+      ...(opts?.gravity !== undefined ? { gravity: opts.gravity } : {}),
+    }, opts),
     stop: async () => {
       // One physical stop per connection is shared by abort, timeout and the formal stop.
       // The formal stop waits for a valid ACK; callers that only abort settle locally.
@@ -115,7 +123,11 @@ export class ClientModBodyAdapter implements BodyPort {
       return this.call('hand.useEntity', { entityId, ...wireOpts }, signal ? { signal } : undefined);
     },
     attack: (entityId) => this.call('hand.attack', { entityId }),
-    hold: (hand, maxTicks, opts) => this.call('hand.hold', { hand, maxTicks }, opts),
+    hold: (hand, maxTicks, opts?: HoldOpts) => this.call('hand.hold', {
+      hand,
+      maxTicks,
+      ...(opts?.aim ? { aim: opts.aim } : {}),
+    }, opts),
   };
 
   readonly window: BodyPort['window'] = {

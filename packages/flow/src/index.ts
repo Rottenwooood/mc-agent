@@ -17,7 +17,33 @@ export {
   PARKOUR_JUMP,
   COMBAT_MELEE,
   REFLEX_SURVIVAL,
+  STACK_UP,
+  BRIDGE_FORWARD,
+  TRACK_ENDER_EYE,
+  AIM_MOVING_TARGET,
+  TRAVEL_TO,
 } from './stdlibFlows.js';
+
+export {
+  parseBlockString,
+  formatBlockString,
+  compileLayerBlueprint,
+  compileObjBlueprint,
+  compileSchemBlueprint,
+  gridToLayerBlueprint,
+  captureWorldBlueprint,
+  resolveBlueprintInput,
+  renderBlueprintViewsPng,
+} from './blueprintCompiler.js';
+export type {
+  BlueprintGrid,
+  BlueprintSourceInput,
+  CompactLayerBlueprint,
+  CompiledBlueprint,
+  LayerBlueprintInput,
+  LayerSliceInput,
+  ObjCompileOptions,
+} from './blueprintCompiler.js';
 
 export {
   STDLIB_GUARDS,

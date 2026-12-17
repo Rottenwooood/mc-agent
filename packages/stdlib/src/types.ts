@@ -4,15 +4,18 @@ import type {
   ActionResult,
   AmbientHud,
   BlockSpec,
+  ControlFlags,
   ControlStatus,
   EffectStatus,
   Face,
   GuardSpec,
   Hand,
+  HoldOpts,
   LookParams,
   RecipeQuery,
   TagSelector,
   Target,
+  TrackAimOpts,
   Vec3,
   WalkProfile,
   WatchSpec,
@@ -40,9 +43,13 @@ export interface StdlibKernel {
   recipes(item: string, opts?: RecipeQuery & PlanRecipeOptions): Promise<ActionResult>;
   walk(target: Target, range?: number, opts?: { profile?: WalkProfile; maxNodes?: number; thinkTimeoutMs?: number; budget?: ActionBudget; until?: Expr }): Promise<ActionResult>;
   aim(target: { yaw: number; pitch: number } | Vec3 | { pos: Vec3 } | Target): Promise<ActionResult>;
-  mine(pos: Vec3, face?: Face, budget?: ActionBudget): Promise<ActionResult>;
+  steer?(controls: ControlFlags, ticks?: number, mode?: 'motion' | 'mine' | 'generic', until?: Expr, budget?: ActionBudget): Promise<ActionResult>;
+  track?(entityId: number, ticks?: number, until?: Expr, budget?: ActionBudget, aimOpts?: Omit<TrackAimOpts, 'signal'>): Promise<ActionResult>;
+  mine(pos: Vec3, face?: Face, budget?: ActionBudget, allowWrongTool?: boolean): Promise<ActionResult>;
   useBlock(pos: Vec3, face?: Face, opts?: { hitUv?: [number, number]; hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
   useEntity(entityId: number, opts?: { hand?: Hand; sneak?: boolean }): Promise<ActionResult>;
+  attack?(entityId: number): Promise<ActionResult>;
+  hold?(hand?: Hand, ticks?: number, until?: Expr, budget?: ActionBudget, holdOpts?: Omit<HoldOpts, 'signal'>): Promise<ActionResult>;
   select(slot: number): Promise<ActionResult>;
   click(menuSlot: number, mode: 'left' | 'right' | 'shift_left' | 'shift_right' | 'swap_hotbar' | 'drop_one' | 'drop_stack', hotbar?: number, expectedWindowId?: number): Promise<ActionResult>;
   /** Bounded L1 cursor return used only by cleanup scopes. */

@@ -1,6 +1,9 @@
 // Observation middle layer (spec §5.1-5): turns WorldStore facts into three LOD views,
 // the ambient HUD, and the inventory projection. It never touches WorldPort.
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import type {
   AmbientHud,
   BlockSpec,
@@ -8,6 +11,7 @@ import type {
   InvItemStack,
   LookParams,
   MaybeFact,
+  OverviewMapFact,
   ProjectionConfig,
   SelfState,
   TagSelector,
@@ -27,7 +31,7 @@ import type {
   WorldObject,
 } from './types.js';
 import { clampText, directionOf, dist, heldLabel, key, timeOfDay } from './util.js';
-import { classifyBlock, projectObjects } from './objects.js';
+import { classifyBlock, projectObjects, type CellLookup } from './objects.js';
 
 export class ObservationProjector {
   private readonly config: {
@@ -102,33 +106,52 @@ export class ObservationProjector {
     const self = this.store.self?.value;
     if (!self) return unknown('self not observed');
     const detail = params.detail ?? LOOK_DEFAULTS.detail;
+    if (detail === 'overviewMap') {
+      const radius = params.radius ?? LOOK_DEFAULTS.overviewMapRadius;
+      const fact = await this.store.readOverviewMap({ radius, cellSize: 4 });
+      if (isUnknown(fact)) return fact;
+      return {
+        value: this._overviewMap(self, fact.value, radius, params.maxChars ?? LOOK_DEFAULTS.overviewMapMaxChars, params.renderImage === true),
+        source: fact.source,
+        observedTick: fact.observedTick,
+        coverage: fact.coverage,
+      };
+    }
     const radius =
       params.radius ??
       (detail === 'brief' ? LOOK_DEFAULTS.briefRadius : detail === 'standard' ? LOOK_DEFAULTS.standardRadius : LOOK_DEFAULTS.voxelRadius);
     const height = params.height ?? LOOK_DEFAULTS.voxelHeight;
     const center = self.feetCell;
-    const vertical = detail === 'brief' ? 12 : 8;
+    const shell = this.store.activeShell;
+    const shellRadius = shell?.radius ?? 24;
+    const shellHalfHeight = shell?.halfHeight ?? 16;
+    const vertical = detail === 'brief' ? 12 : Math.min(Math.max(8, shellHalfHeight - 2), Math.max(8, Math.floor(radius * 0.75)));
     const yBottom = center[1] - (detail === 'voxel' ? Math.floor((height - 1) / 2) : vertical);
     const box: Box = {
       min: [center[0] - radius, yBottom, center[2] - radius],
       max: [center[0] + radius, detail === 'voxel' ? yBottom + height - 1 : center[1] + vertical, center[2] + radius],
     };
-    const shellRadius = this.store.activeShell?.radius ?? 24;
-    const fact = await this.store.readCells(box, { allowExtended: radius > shellRadius, includeAir: detail === 'voxel' });
+    const needsExtended = radius > shellRadius
+      || (detail === 'voxel' && Math.ceil(height / 2) > shellHalfHeight - 2)
+      || (shell?.ready === true && !shell.covers(box));
+    const fact = await this.store.readCells(box, { allowExtended: needsExtended, includeAir: detail === 'voxel' });
     if (isUnknown(fact)) return fact;
     const selector = this._selector(params.filter);
     const cells = fact.value.cells.filter((c) => selector(c.spec));
     const base = { detail, tick: fact.value.tick, radius, height: detail === 'voxel' ? height : undefined, extended: fact.value.extended, cells: cells.length };
     if (detail === 'brief') return { value: this._brief(self, cells, base, params.maxChars ?? LOOK_DEFAULTS.briefMaxChars), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
     if (detail === 'voxel') return { value: this._voxel(self, cells, fact.value.air ?? [], box, radius, height, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
-    const shell = this.store.activeShell;
-    let identityCells = shell?.ready ? shell.all() : [];
+    let identityLookup: CellLookup;
     if (fact.value.extended) {
-      const byPos = new Map(identityCells.map((cell) => [key(cell.pos), cell]));
-      for (const cell of fact.value.cells) byPos.set(key(cell.pos), cell);
-      identityCells = [...byPos.values()];
+      const extendedByPos = new Map(fact.value.cells.map((cell) => [key(cell.pos), cell]));
+      identityLookup = (pos) => extendedByPos.get(key(pos)) ?? (shell?.ready ? shell.get(pos) : undefined);
+    } else if (shell?.ready) {
+      identityLookup = (pos) => shell.get(pos);
+    } else {
+      const byPos = new Map(fact.value.cells.map((cell) => [key(cell.pos), cell]));
+      identityLookup = (pos) => byPos.get(key(pos));
     }
-    return { value: this._standard(self, cells, identityCells, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
+    return { value: this._standard(self, cells, identityLookup, params, base), source: fact.source, observedTick: fact.observedTick, coverage: fact.coverage };
   }
 
   projectInventory(detail: 'summary' | 'slots' = 'summary'): MaybeFact<InventoryProjection> {
@@ -153,7 +176,14 @@ export class ObservationProjector {
     const extra = new Set(this.config.hudEntityIds);
     return this.store
       .entityList()
-      .filter((e) => (e.hostile || e.projectile || extra.has(e.id)) && dist(e.pos, self.pos) <= this.config.hudRadius)
+      .filter((e) => {
+        if (dist(e.pos, self.pos) > this.config.hudRadius) return false;
+        if (e.hostile || extra.has(e.id)) return true;
+        if (!e.projectile || e.type === 'minecraft:eye_of_ender') return false;
+        // Exclude motionless projectiles stuck in blocks/ground (e.g. spent arrows).
+        const v = e.vel;
+        return !v || Math.hypot(v[0], v[1], v[2]) > 0.05;
+      })
       .map((e) => ({
         id: e.id,
         type: e.type,
@@ -266,7 +296,7 @@ export class ObservationProjector {
 
   // ---- standard ----
 
-  private _standard(self: SelfState, cells: ExposedCell[], identityCells: ExposedCell[], params: LookParams, base: Omit<LookResult, 'text'>): LookResult {
+  private _standard(self: SelfState, cells: ExposedCell[], identityLookup: CellLookup, params: LookParams, base: Omit<LookResult, 'text'>): LookResult {
     const tags = this.store.tags?.value;
     const counts = new Map<string, number>();
     const sampleSpec = new Map<string, BlockSpec>();
@@ -291,8 +321,7 @@ export class ObservationProjector {
       ? [...folded].sort().map((id) => `${shortId(id)}×${counts.get(id) ?? 0}`).join(' ')
       : undefined;
 
-    const identityRemaining = identityCells.filter((c) => !folded.has(normalizeId(c.spec.id)));
-    const objects = this._objects(self, identityRemaining, new Set(remaining.map((c) => key(c.pos))), params.focus ?? 'general');
+    const objects = this._objects(self, remaining, identityLookup, params.focus ?? 'general');
     const limit = params.maxChars ?? LOOK_DEFAULTS.standardMaxChars;
     const header = [
       `look standard r=${base.radius} cells=${cells.length}${base.extended ? ' extended' : ''}`,
@@ -300,11 +329,13 @@ export class ObservationProjector {
       ...(backgroundSummary ? [`background: ${backgroundSummary}`] : []),
     ];
     const lines = [...header];
+    let totalLen = header.join('\n').length;
     let appended = 0;
     for (const obj of objects) {
       const line = objectLine(obj);
-      if ([...lines, line].join('\n').length > limit) break;
+      if (totalLen + 1 + line.length > limit) break;
       lines.push(line);
+      totalLen += 1 + line.length;
       appended += 1;
     }
     const omitted = objects.length - appended;
@@ -316,20 +347,21 @@ export class ObservationProjector {
     };
   }
 
-  private _objects(self: SelfState, cells: ExposedCell[], visible: ReadonlySet<string>, focus: string): WorldObject[] {
+  private _objects(self: SelfState, seedCells: ExposedCell[], identityLookup: CellLookup, focus: string): WorldObject[] {
     return projectObjects(
-      cells,
+      seedCells,
       self,
       this.store.inventory?.value ?? [],
       this.store.hazards,
       (pos) => this._hazardAdjacent(pos),
       focus,
-      visible,
+      undefined,
       undefined,
       (pos) => this.store.peekToolCapability(pos),
       this.store.tags?.value,
       this.config.categories,
       this.config.focusWeights,
+      identityLookup,
     );
   }
 
@@ -420,6 +452,75 @@ export class ObservationProjector {
     if (!filter) return () => true;
     const tags = this.store.tags?.value.blocks;
     return (spec) => matchBlockSelector(spec.id, filter, tags) === true;
+  }
+
+  private _overviewMap(
+    self: SelfState,
+    overview: OverviewMapFact,
+    radius: number,
+    maxChars: number,
+    renderImage: boolean,
+  ): LookResult {
+    const counts: Record<string, number> = { land: 0, forest: 0, water: 0, lava: 0, cliff: 0, unknown: 0 };
+    let minCx = Infinity, maxCx = -Infinity, minCz = Infinity, maxCz = -Infinity;
+    const byKey = new Map<string, typeof overview.cells[number]>();
+    for (const c of overview.cells) {
+      counts[c.terrain] = (counts[c.terrain] ?? 0) + 1;
+      if (c.cx < minCx) minCx = c.cx;
+      if (c.cx > maxCx) maxCx = c.cx;
+      if (c.cz < minCz) minCz = c.cz;
+      if (c.cz > maxCz) maxCz = c.cz;
+      byKey.set(`${c.cx},${c.cz}`, c);
+    }
+    const selfCx = Math.floor(self.feetCell[0] / overview.cellSize);
+    const selfCz = Math.floor(self.feetCell[2] / overview.cellSize);
+    const charFor = (cx: number, cz: number): string => {
+      if (cx === selfCx && cz === selfCz) return '@';
+      const c = byKey.get(`${cx},${cz}`);
+      switch (c?.terrain) {
+        case 'land': return '.';
+        case 'forest': return 'T';
+        case 'water': return '~';
+        case 'lava': return '!';
+        case 'cliff': return '^';
+        default: return '?';
+      }
+    };
+    const gridLines: string[] = [];
+    if (Number.isFinite(minCx) && Number.isFinite(minCz)) {
+      // Sample stride when radius is large so the ASCII overview fits comfortably in maxChars.
+      const span = Math.max(maxCx - minCx + 1, maxCz - minCz + 1);
+      const stride = Math.max(1, Math.ceil(span / 32));
+      for (let cz = minCz; cz <= maxCz; cz += stride) {
+        let row = '';
+        for (let cx = minCx; cx <= maxCx; cx += stride) {
+          row += charFor(cx, cz);
+        }
+        gridLines.push(`  ${row}`);
+      }
+    }
+    let imagePath: string | undefined;
+    if (renderImage && Number.isFinite(minCx) && Number.isFinite(minCz)) {
+      imagePath = writeOverviewPng(overview, selfCx, selfCz, minCx, maxCx, minCz, maxCz);
+    }
+    const lines = [
+      `look overviewMap r=${radius} cellSize=${overview.cellSize} skyVisible=${overview.skyVisible} cells=${overview.cells.length}`,
+      `self=${fmt(self.feetCell)} facing=${self.facing} biome=${self.biome}`,
+      `terrain: land=${counts.land} forest=${counts.forest} water=${counts.water} lava=${counts.lava} cliff=${counts.cliff} unknown=${counts.unknown}`,
+      'legend: @=self .=land T=forest ~=water !=lava ^=cliff ?=unknown',
+      ...gridLines,
+      ...(imagePath ? [`image=${imagePath}`] : []),
+    ];
+    return {
+      detail: 'overviewMap',
+      tick: overview.serverTick,
+      radius,
+      extended: true,
+      cells: overview.cells.length,
+      text: clampText(lines.join('\n'), maxChars).text,
+      overviewMap: overview,
+      ...(imagePath ? { imagePath } : {}),
+    };
   }
 }
 
@@ -541,4 +642,84 @@ function fmt(pos: Vec3): string {
 
 function round(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+const TERRAIN_RGB: Record<string, readonly [number, number, number]> = {
+  land: [118, 168, 86],
+  forest: [42, 108, 48],
+  water: [52, 118, 214],
+  lava: [232, 92, 28],
+  cliff: [128, 128, 136],
+  unknown: [28, 32, 40],
+};
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const tag = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([tag, data])), 0);
+  return Buffer.concat([len, tag, data, crcBuf]);
+}
+
+function writeOverviewPng(
+  overview: OverviewMapFact,
+  selfCx: number,
+  selfCz: number,
+  minCx: number,
+  maxCx: number,
+  minCz: number,
+  maxCz: number,
+): string {
+  const scale = 4;
+  const cols = maxCx - minCx + 1;
+  const rows = maxCz - minCz + 1;
+  const width = Math.max(1, cols * scale);
+  const height = Math.max(1, rows * scale);
+  const byKey = new Map<string, typeof overview.cells[number]>();
+  for (const c of overview.cells) byKey.set(`${c.cx},${c.cz}`, c);
+
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height);
+  for (let py = 0; py < height; py += 1) {
+    raw[py * stride] = 0; // filter None
+    const cz = minCz + Math.floor(py / scale);
+    for (let px = 0; px < width; px += 1) {
+      const cx = minCx + Math.floor(px / scale);
+      let rgb = TERRAIN_RGB[byKey.get(`${cx},${cz}`)?.terrain ?? 'unknown'] ?? TERRAIN_RGB.unknown!;
+      if (cx === selfCx && cz === selfCz) rgb = [255, 240, 64];
+      const off = py * stride + 1 + px * 3;
+      raw[off] = rgb[0];
+      raw[off + 1] = rgb[1];
+      raw[off + 2] = rgb[2];
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const outDir = '/tmp/mc-agent';
+  fs.mkdirSync(outDir, { recursive: true });
+  const outPath = path.join(outDir, `overview-map-${overview.serverTick}.png`);
+  fs.writeFileSync(outPath, png);
+  return outPath;
 }

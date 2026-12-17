@@ -6,9 +6,15 @@ import { StateDiffEngine, type StateCheckpoint, type WorldStore } from '@mc-agen
 import { ActionBudgetExceededError, ActionBudgetInvalidError, LeaseBusyError, LeaseStepAbortedError, type BodyLease } from '@mc-agent/kernel';
 import { GlassBoxRunner, executeL2 } from './runner.js';
 import type { L2Context, L2Defaults, RawExecutionResult, StdlibKernel } from './types.js';
-import { distribute, equip, goto, mineBlock, placeBlock, craft, smeltLoad, smeltTake, collect, farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog } from './actions.js';
+import {
+  distribute, equip, goto, mineBlock, placeBlock, useBlockAction, fluidBlock,
+  craft, smeltLoad, smeltTake, collect, consume, drop,
+  farmTill, farmPlant, farmHarvest, transfer, enchant, anvil, trade, stripLog, station,
+  combat, interactEntity,
+} from './actions.js';
 
 export { formatReport, GlassBoxRunner, executeL2 } from './runner.js';
+export { pickNextTravelWaypoint } from './nav.js';
 export { stripLog } from './actions.js';
 export { PhaseFailure } from './types.js';
 export type { L2ActionOptions, L2Context, L2Defaults, PhaseResult, RawExecutionResult, StdlibKernel } from './types.js';
@@ -19,20 +25,27 @@ const HANDLERS: Record<string, L2Handler> = {
   'act.nav.goto': (ctx, a) => goto(ctx, a as never),
   'act.inv.equip': (ctx, a) => equip(ctx, a as never),
   'act.inv.distribute': (ctx, a) => distribute(ctx, a as never),
+  'act.inv.collect': (ctx, a) => collect(ctx, a as never),
+  'act.inv.transfer': (ctx, a) => transfer(ctx, a as never),
+  'act.inv.consume': (ctx, a) => consume(ctx, a as never),
+  'act.inv.drop': (ctx, a) => drop(ctx, a as never),
   'act.block.mine': (ctx, a) => mineBlock(ctx, a as never),
   'act.block.place': (ctx, a) => placeBlock(ctx, a as never),
+  'act.block.use': (ctx, a) => useBlockAction(ctx, a as never),
+  'act.block.fluid': (ctx, a) => fluidBlock(ctx, a as never),
   'act.work.craft': (ctx, a) => craft(ctx, a as never),
   'act.work.smelt_load': (ctx, a) => smeltLoad(ctx, a as never),
   'act.work.smelt_take': (ctx, a) => smeltTake(ctx, a as never),
-  'act.inv.collect': (ctx, a) => collect(ctx, a as never),
-  'act.inv.transfer': (ctx, a) => transfer(ctx, a as never),
   'act.work.enchant': (ctx, a) => enchant(ctx, a as never),
   'act.work.anvil': (ctx, a) => anvil(ctx, a as never),
   'act.work.trade': (ctx, a) => trade(ctx, a as never),
+  'act.work.strip': (ctx, a) => stripLog(ctx, a as never),
+  'act.work.station': (ctx, a) => station(ctx, a as never),
   'act.farm.till': (ctx, a) => farmTill(ctx, a as never),
   'act.farm.plant': (ctx, a) => farmPlant(ctx, a as never),
   'act.farm.harvest': (ctx, a) => farmHarvest(ctx, a as never),
-  'act.work.strip': (ctx, a) => stripLog(ctx, a as never),
+  'act.entity.combat': (ctx, a) => combat(ctx, a as never),
+  'act.entity.interact': (ctx, a) => interactEntity(ctx, a as never),
 };
 
 export const L2_ACTIONS = Object.freeze(Object.keys(HANDLERS));

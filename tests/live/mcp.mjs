@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { at, pos, resultIs, set, until } from './arena.mjs';
 
 const tools = [
-  'obs__look', 'obs__query', 'act__nav', 'act__block', 'act__inv', 'act__work', 'act__farm', 'body__motion',
-  'body__hand', 'body__window', 'body__session', 'watch', 'flow__run', 'flow__lib', 'skill',
+  'obs__look', 'obs__query', 'act__nav', 'act__block', 'act__inv', 'act__work', 'act__farm', 'act__entity', 'body__motion',
+  'body__hand', 'body__window', 'body__session', 'watch', 'flow__run', 'flow__lib', 'memory', 'knowledge',
 ];
 const target = pos(0, 0, 2);
 const stone = 'minecraft:stone';
@@ -11,34 +11,17 @@ const air = 'minecraft:air';
 const call = async (a, name, args) => (await a.bridge()).call(name, args);
 const op = (a, name, operation, args, extra) => call(a, name, { op: operation, args, ...extra });
 const lib = (a, operation, args) => op(a, 'flow__lib', operation, args);
-const draft = (id, steps) => ({ name: `lib.agent.fixture_${id}`, steps });
+const makeFlow = (id, steps) => ({ name: `lib.agent.fixture_${id}`, steps });
 const place = { op: 'call', action: 'act.block.place', args: { target: at(target), block: stone, autoApproach: false } };
 const readOnly = [{ op: 'let', name: 'hp', value: { query: { kind: 'self', field: 'hp' } } }];
-export const strictGateCases = new Set(['MCP-10', 'MCP-11', 'MCP-13', 'MCP-14', 'MCP-15', 'MCP-16', 'MCP-17', 'MCP-18']);
 const error = (result) => {
   assert.equal(result.controlStatus, 'blocked', JSON.stringify(result));
   assert.equal(result.reason, 'precondition_failed', JSON.stringify(result));
   assert(Number.isInteger(result.hud.tick));
 };
 
-async function train(a, name, args = {}) {
-  await a.commands(a.equip('hotbar.0', stone, 3));
-  for (let i = 0; i < 3; i++) {
-    await a.commands(set(target, air));
-    resultIs(await lib(a, 'test', { name, ...args }), 'pass');
-    await a.verifyBlock(target, stone);
-  }
-}
-
-async function defineActive(a, program, params) {
-  const { name } = program;
-  resultIs(await lib(a, 'define', { program, draft: true }), 'pass');
-  await train(a, name, { params });
-  resultIs(await lib(a, 'promote', { name }), 'pass');
-}
-
 export const mcp = [
-  { id: 'MCP-01', title: 'The real MCP list has the 15 fixed tools within descriptor budgets', async run(a) {
+  { id: 'MCP-01', title: 'The real MCP list has the 17 fixed tools within descriptor budgets', async run(a) {
     const reply = await (await a.bridge()).list();
     assert.deepEqual(reply.tools.map((tool) => tool.name), tools);
     assert(Buffer.byteLength(JSON.stringify(reply), 'utf8') <= 12000);
@@ -47,7 +30,7 @@ export const mcp = [
   { id: 'MCP-02', title: 'Legacy aliases are rejected across the bridge without world changes', async run(a) {
     await a.commands(set(target, stone), a.equip('hotbar.0', 'minecraft:iron_pickaxe'));
     for (const name of ['obs.look', 'obs__inventory', 'act.block.mine', 'act__block__mine',
-      'lib.std.blueprint3d', 'lib__std__blueprint3d', 'body.window.return_cursor', 'body__window__return_cursor']) {
+      'lib.std.blueprint3d', 'lib__std__blueprint3d', 'body.window.return_cursor', 'body__window__return_cursor', 'skill']) {
       error(await call(a, name, { target: at(target) }));
     }
     await a.verifyBlock(target, stone);
@@ -129,185 +112,116 @@ export const mcp = [
       await look();
     }
   } },
-  { id: 'MCP-08', title: 'Skill list returns metadata and read returns the built-in Flow IR and tool signatures', async run(a) {
-    const list = await op(a, 'skill', 'list');
+  { id: 'MCP-08', title: 'knowledge(op="spec") serves built-in Flow IR spec and knowledge.list stays user-only', async run(a) {
+    const spec = await op(a, 'knowledge', 'spec');
+    resultIs(spec, 'pass');
+    for (const section of ['FlowProgram', 'Session Rule:', 'act.block.mine(', 'act.work.trade(']) {
+      assert(spec.data.text.includes(section), section);
+    }
+    const list = await op(a, 'knowledge', 'list');
     resultIs(list, 'pass');
-    assert(list.data.skills.every((skill) => skill.text === undefined));
-    assert(list.data.skills.some((skill) => skill.name === 'flow-ir-spec' && skill.builtin));
-    const read = await op(a, 'skill', 'read', { name: 'flow-ir-spec' });
-    resultIs(read, 'pass');
-    for (const section of ['FlowProgram', 'Session Survival Rule', 'act.block.mine(', 'act.work.trade(']) {
-      assert(read.data.text.includes(section), section);
-    }
+    assert(list.data.entries.every((e) => e.content === undefined && e.id !== 'flow-ir-spec'));
   } },
-  { id: 'MCP-09', title: 'The bridge rejects built-in skill replacement and persists only user skills', async run(a) {
-    const builtIn = { name: 'flow-ir-spec' };
-    const original = await op(a, 'skill', 'read', builtIn);
-    error(await op(a, 'skill', 'write', { ...builtIn, text: 'fixture override' }));
-    assert.deepEqual((await op(a, 'skill', 'read', builtIn)).data, original.data);
-    const note = { name: 'fixture-persisted', text: 'Check the target before placing stone.' };
-    resultIs(await op(a, 'skill', 'write', note), 'pass');
-    assert.equal((await op(a, 'skill', 'read', { name: note.name })).data.text, note.text);
-    const saved = await a.readPersistedSkills();
-    assert(saved.some((skill) => skill.name === note.name && skill.text === note.text));
-    assert(!saved.some((skill) => skill.name === builtIn.name));
+  { id: 'MCP-09', title: 'Global knowledge persists entries and world memory saves coordinates + notes per save', async run(a) {
+    const entry = { id: 'fixture-persisted', title: 'Check stone', when: 'placing blocks', content: 'Check target before placing stone.' };
+    resultIs(await op(a, 'knowledge', 'put', entry), 'pass');
+    assert.equal((await op(a, 'knowledge', 'get', { id: entry.id })).data.entry.content, entry.content);
+    const saved = await a.readPersistedKnowledge();
+    assert(saved.some((k) => k.id === entry.id && k.content === entry.content));
+
+    const mem = await op(a, 'memory', 'put', { id: 'arena-center', title: 'Arena Center', tags: ['base'], note: 'Test arena spot', capture: 'auto' });
+    resultIs(mem, 'pass');
+    const listed = await op(a, 'memory', 'list', { tags: ['base'] });
+    resultIs(listed, 'pass');
+    assert(listed.data.memories.some((m) => m.id === 'arena-center'));
+    const fetched = await op(a, 'memory', 'get', { id: 'arena-center' });
+    resultIs(fetched, 'pass');
+    assert.equal(fetched.data.entry.note, 'Test arena spot');
+    resultIs(await op(a, 'memory', 'delete', { id: 'arena-center' }), 'pass');
   } },
-  { id: 'MCP-10', title: 'Three real effects promote an archived draft for direct and nested execution', async run(a) {
-    const program = draft('promotion', [place]);
+  { id: 'MCP-10', title: 'flow__lib define activates immediately for direct and nested execution and remove deletes it', async run(a) {
+    const program = makeFlow('direct', [place]);
     const { name } = program;
-    resultIs(await lib(a, 'define', { program, draft: true }), 'pass');
-    error(await call(a, 'flow__run', { name }));
-    await a.commands(a.equip('hotbar.0', stone, 5));
-    for (let i = 0; i < 3; i++) {
-      await a.commands(set(target, air));
-      const result = await lib(a, 'test', { name });
-      resultIs(result, 'pass');
-      assert.equal(result.data.gate.activate, i === 2);
-      assert.equal(result.data.gate.stats.pass, i + 1);
-      await a.verifyBlock(target, stone);
-    }
-    resultIs(await lib(a, 'promote', { name }), 'pass');
+    resultIs(await lib(a, 'define', { program }), 'pass');
+    await a.commands(a.equip('hotbar.0', stone, 2));
     for (const request of [{ name }, { program: { steps: [{ op: 'call', action: name }] } }]) {
       await a.commands(set(target, air));
       resultIs(await call(a, 'flow__run', request), 'pass');
       await a.verifyBlock(target, stone);
     }
-    assert.equal(a.count(stone), 0);
-  } },
-  { id: 'MCP-11', title: 'Three no-op draft runs cannot unlock promotion', async run(a) {
-    const program = draft('noop', readOnly);
-    const { name } = program;
-    resultIs(await lib(a, 'define', { program, draft: true }), 'pass');
-    for (let i = 0; i < 3; i++) {
-      const result = await lib(a, 'test', { name });
-      resultIs(result, 'no_op');
-      assert.equal(result.data.gate.activate, false);
-      assert.equal(result.data.gate.stats.unknown, i + 1);
-      assert.equal(result.data.gate.stats.pass, 0);
-    }
-    error(await lib(a, 'promote', { name }));
+    resultIs(await lib(a, 'remove', { name }), 'pass');
     error(await call(a, 'flow__run', { name }));
   } },
-  { id: 'MCP-12', title: 'Archived test rejects injected inline programs without changing its stats', async run(a) {
-    const program = draft('inline', readOnly);
-    const { name } = program;
-    resultIs(await lib(a, 'define', { program, draft: true }), 'pass');
-    const before = await lib(a, 'inspect', { name });
-    resultIs(before, 'pass');
-    const rejected = await lib(a, 'test', { name, program: { steps: [place] } });
-    error(rejected);
-    assert.match(rejected.reasonDetail, /args\.program/);
-    assert.deepEqual((await lib(a, 'inspect', { name })).data, before.data);
-    await a.verifyBlock(target, air);
-  } },
-  { id: 'MCP-13', title: 'Inline Flow does not alter archive stats and a named parent is counted once', async run(a) {
-    const child = draft('account_child', [place]);
-    const parent = draft('account_parent', [{ op: 'call', action: child.name }]);
-    for (const program of [child, parent]) await defineActive(a, program);
-    const uses = async (name) => (await lib(a, 'inspect', { name })).data.version.stats.uses;
-    const before = [await uses(child.name), await uses(parent.name)];
-    await a.commands(a.equip('hotbar.0', stone, 2), set(target, air));
-    resultIs(await call(a, 'flow__run', { program: parent }), 'pass');
-    await a.verifyBlock(target, stone);
-    assert.deepEqual([await uses(child.name), await uses(parent.name)], before);
-    await a.commands(set(target, air));
-    resultIs(await call(a, 'flow__run', { name: parent.name }), 'pass');
-    await a.verifyBlock(target, stone);
-    assert.deepEqual([await uses(child.name), await uses(parent.name)], [before[0], before[1] + 1]);
-  } },
-  { id: 'MCP-14', title: 'Two failed runs flag the upgraded Flow and rollback restores the earlier version', async run(a) {
-    const v1 = draft('rollback', [place]);
-    const { name } = v1;
-    const v2 = { ...v1, params: { fail: { kind: 'boolean', default: false } }, steps: [
-      { op: 'assert', predicate: { op: 'not', args: [{ var: 'fail' }] } }, place,
-    ] };
-    await defineActive(a, v1);
-    resultIs(await lib(a, 'define', { program: v2, draft: true }), 'pass');
-    await train(a, name, { version: 2 });
-    resultIs(await lib(a, 'promote', { name, version: 2 }), 'pass');
-    await a.commands(set(target, air));
-    for (let i = 0; i < 2; i++) {
-      resultIs(await call(a, 'flow__run', { name, params: { fail: true } }), 'fail', 'effect_not_observed');
-      assert.equal((await lib(a, 'inspect', { name })).data.action.rollbackRequired?.version, i === 1 ? 2 : undefined);
-    }
-    await a.verifyBlock(target, air);
-    resultIs(await lib(a, 'rollback', { name }), 'pass');
-    const archive = (await lib(a, 'inspect', { name })).data;
-    assert.equal(archive.version.version, 1);
-    assert.deepEqual(archive.action.versions.map((v) => v.status), ['active', 'broken']);
-    await a.commands(a.equip('hotbar.0', stone));
-    resultIs(await call(a, 'flow__run', { name }), 'pass');
-    await a.verifyBlock(target, stone);
-  } },
-  { id: 'MCP-15', title: 'Retiring or replacing a required child cannot invalidate the active caller', async run(a) {
-    const child = { ...draft('dependency', [place]), params: { old: { kind: 'string', required: true } } };
-    const parent = draft('dependent', [{ op: 'call', action: child.name, args: { old: 'kept' } }]);
-    await defineActive(a, child, { old: 'kept' });
-    await defineActive(a, parent);
-    const name = child.name;
-    error(await lib(a, 'retire', { name }));
+  { id: 'MCP-15', title: 'Removing or breaking a required child cannot invalidate an active caller', async run(a) {
+    const child = { ...makeFlow('dependency', [place]), params: { old: { kind: 'string', required: true } } };
+    const parent = makeFlow('dependent', [{ op: 'call', action: child.name, args: { old: 'kept' } }]);
+    resultIs(await lib(a, 'define', { program: child }), 'pass');
+    resultIs(await lib(a, 'define', { program: parent }), 'pass');
+    error(await lib(a, 'remove', { name: child.name }));
     const revised = { ...child, params: { replacement: { kind: 'string', required: true } } };
-    resultIs(await lib(a, 'define', { program: revised, draft: true }), 'pass');
-    await train(a, name, { version: 2, params: { replacement: 'new' } });
-    error(await lib(a, 'promote', { name, version: 2 }));
-    assert.equal((await lib(a, 'inspect', { name })).data.action.activeVersion, 1);
-    assert.equal((await lib(a, 'inspect', { name: parent.name })).data.action.activeVersion, 1);
+    error(await lib(a, 'define', { program: revised }));
     await a.commands(a.equip('hotbar.0', stone), set(target, air));
     resultIs(await call(a, 'flow__run', { name: parent.name }), 'pass');
     await a.verifyBlock(target, stone);
+    resultIs(await lib(a, 'remove', { name: parent.name }), 'pass');
+    resultIs(await lib(a, 'remove', { name: child.name }), 'pass');
   } },
-  { id: 'MCP-16', title: 'An active session rule prevents retirement of its reflex Flow', async run(a) {
-    const program = draft('session_reflex', [place]);
+  { id: 'MCP-16', title: 'An active session rule prevents removing its reflex Flow', async run(a) {
+    const program = makeFlow('session_reflex', [place]);
     const { name } = program;
-    const id = 'fixture.retirement';
-    await defineActive(a, program);
+    const id = 'fixture.removal';
+    resultIs(await lib(a, 'define', { program }), 'pass');
     try {
       resultIs(await op(a, 'watch', 'add', { id, spec: {
-        kind: 'session', when: false, rearm: true, response: { kind: 'reflex', flow: name, whenBusy: 'notify' },
+        kind: 'session', when: false, repeat: 'untilReset', resetWhen: true, onTrigger: 'runFlow', ifBusy: 'keepRunning', flow: name,
       } }), 'pass');
-      const refused = await lib(a, 'retire', { name });
+      const refused = await lib(a, 'remove', { name });
       error(refused);
       assert.match(refused.reasonDetail, /required by a session rule/);
     } finally {
       resultIs(await op(a, 'watch', 'remove', { id }), 'pass');
     }
-    resultIs(await lib(a, 'retire', { name }), 'pass');
+    resultIs(await lib(a, 'remove', { name }), 'pass');
     error(await call(a, 'flow__run', { name }));
   } },
-  { id: 'MCP-17', title: 'A Flow lifecycle and a new stdio session leave tools/list byte-identical', async run(a) {
+  { id: 'MCP-17', title: 'Flow define/remove and bridge reconnect leave tools/list byte-identical', async run(a) {
     const bridge = await a.bridge();
     const baseline = JSON.stringify(await bridge.list());
-    const program = draft('tool_list', [place]);
+    const program = makeFlow('tool_list', [place]);
     const { name } = program;
-    await defineActive(a, program);
-    resultIs(await lib(a, 'define', { program: { ...program, description: 'revised' }, draft: true }), 'pass');
-    await train(a, name, { version: 2 });
-    for (const [operation, active] of [['promote', 2], ['rollback', 1], ['retire', null]]) {
-      resultIs(await lib(a, operation, { name }), 'pass');
-      assert.equal((await lib(a, 'inspect', { name })).data.action.activeVersion, active);
-      assert.equal(JSON.stringify(await bridge.list()), baseline);
-    }
+    resultIs(await lib(a, 'define', { program, scope: 'session' }), 'pass');
+    assert.equal(JSON.stringify(await bridge.list()), baseline);
+    resultIs(await lib(a, 'define', { program: { ...program, description: 'revised' }, scope: 'global' }), 'pass');
+    assert.equal(JSON.stringify(await bridge.list()), baseline);
+    resultIs(await lib(a, 'remove', { name, scope: 'session' }), 'pass');
+    resultIs(await lib(a, 'remove', { name, scope: 'global' }), 'pass');
+    assert.equal(JSON.stringify(await bridge.list()), baseline);
     assert.equal(bridge.toolChanges(), 0);
     await bridge.reconnect();
     assert.equal(JSON.stringify(await bridge.list()), baseline);
     resultIs(await call(a, 'obs__look', { detail: 'brief' }), 'pass');
     assert.equal(bridge.toolChanges(), 0);
   } },
-  { id: 'MCP-18', title: 'A new Resident reloads active actions and skills and serves the same body', async run(a) {
-    const note = { name: 'fixture-restarted', text: 'Use stone after checking the marked cell.' };
-    const program = draft('restart', [place]);
-    await defineActive(a, program);
-    resultIs(await op(a, 'skill', 'write', note), 'pass');
+  { id: 'MCP-18', title: 'A new Resident reloads global flows, global knowledge, and world memory while dropping session flows', async run(a) {
+    const note = { id: 'fixture-restarted', title: 'Stone rule', when: 'building', content: 'Use stone after checking the marked cell.' };
+    const globalProg = makeFlow('restart_global', [place]);
+    const sessionProg = makeFlow('restart_session', readOnly);
+    resultIs(await lib(a, 'define', { program: globalProg, scope: 'global' }), 'pass');
+    resultIs(await lib(a, 'define', { program: sessionProg, scope: 'session' }), 'pass');
+    resultIs(await op(a, 'knowledge', 'put', note), 'pass');
+    resultIs(await op(a, 'memory', 'put', { id: 'restart-spot', title: 'Restart spot', note: 'Persisted in SQLite', capture: 'none' }), 'pass');
     const store = a.store;
     const before = await (await a.bridge()).list();
     const bridge = await a.restartRuntime();
     assert.notEqual(a.store, store);
     assert.deepEqual(await bridge.list(), before);
-    assert.equal((await op(a, 'skill', 'read', { name: note.name })).data.text, note.text);
-    assert.equal((await lib(a, 'inspect', { name: program.name })).data.action.activeVersion, 1);
+    assert.equal((await op(a, 'knowledge', 'get', { id: note.id })).data.entry.content, note.content);
+    assert.equal((await op(a, 'memory', 'get', { id: 'restart-spot' })).data.entry.note, 'Persisted in SQLite');
+    assert.equal((await lib(a, 'inspect', { name: globalProg.name })).data.flow.scope, 'global');
+    error(await lib(a, 'inspect', { name: sessionProg.name }));
     await a.commands(set(target, air), a.equip('hotbar.0', stone, 2));
     await bridge.withPeer(async (peerCall) => {
-      resultIs(await peerCall('flow__run', { name: program.name }), 'pass');
+      resultIs(await peerCall('flow__run', { name: globalProg.name }), 'pass');
       const seen = await op(a, 'obs__query', 'inspect', { target: at(target) });
       resultIs(seen, 'pass');
       assert.equal(seen.data.block.id, stone);

@@ -251,9 +251,11 @@ describe('LookParams defaults', () => {
       standardRadius: 20,
       voxelRadius: 5,
       voxelHeight: 3,
+      overviewMapRadius: 128,
       focus: 'general',
       briefMaxChars: 1200,
       standardMaxChars: 3200,
+      overviewMapMaxChars: 4800,
       hudMaxChars: 600,
     });
     expect(Object.isFrozen(LOOK_DEFAULTS)).toBe(true);

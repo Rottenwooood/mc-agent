@@ -13,6 +13,7 @@ import type {
   EventCursor,
   EventPage,
   MaybeFact,
+  OverviewMapFact,
   PlacementEvaluation,
   PlacementRequest,
   RaycastResult,
@@ -27,10 +28,11 @@ import type {
   WorldSnapshot,
 } from '@mc-agent/schema';
 import { unknown } from '@mc-agent/schema';
-import { coverage, eventPage, frameCursor, health, placeEval as convertPlaceEval, raycast, recipes as convertRecipes, snapshot, streamFrame, tags, toolCapability } from './convert.js';
+import { coverage, eventPage, frameCursor, health, overviewMap as convertOverviewMap, placeEval as convertPlaceEval, raycast, recipes as convertRecipes, snapshot, streamFrame, tags, toolCapability } from './convert.js';
 import type {
   WireEvents,
   WireHealth,
+  WireOverviewMap,
   WirePlaceEval,
   WireRaycast,
   WireRecipes,
@@ -342,6 +344,23 @@ export class ObserverWorldPort implements WorldPort {
       return {
         value: convertPlaceEval(w),
         source: 'authoritative', observedTick: w.server_tick, coverage: { loaded: true, truncated: false },
+      };
+    } catch (e) {
+      return unknown(reasonOf(e));
+    }
+  }
+
+  async overviewMap(req: { radius?: number; cellSize?: number } = {}): Promise<MaybeFact<OverviewMapFact>> {
+    try {
+      const w = await this.post<WireOverviewMap>('/overview_map', this.withPlayer({
+        ...(req.radius !== undefined ? { radius: req.radius } : {}),
+        ...(req.cellSize !== undefined ? { cell_size: req.cellSize } : {}),
+      }));
+      return {
+        value: convertOverviewMap(w),
+        source: 'authoritative',
+        observedTick: w.server_tick,
+        coverage: { loaded: true, truncated: false },
       };
     } catch (e) {
       return unknown(reasonOf(e));

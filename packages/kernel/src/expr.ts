@@ -2,7 +2,7 @@
 // Queries read only WorldStore; no evaluator here performs I/O or owns control.
 
 import type { BlockSpec, EntityFact, Expr, QuerySpec, SelfField, Vec3 } from '@mc-agent/schema';
-import { cardinalBasis, isTagSelector, isUnknown, matchBlockSelector, matchBlockSpec, normalizeExpr, normalizeId } from '@mc-agent/schema';
+import { cardinalBasis, isTagSelector, isUnknown, matchBlockSelector, matchBlockSpec, normalizeExpr, normalizeId, predictInterceptPoint } from '@mc-agent/schema';
 import { DEFAULT_RAYCAST_DISTANCE, classifyBlock, dayPhase, isAirSpec, type WorldStore } from '@mc-agent/world/v2';
 
 export interface ExprContext {
@@ -103,10 +103,30 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       return args.find((v: unknown) => v !== undefined && v !== null);
     case 'floor':
     case 'ceil':
-    case 'abs': {
+    case 'abs':
+    case 'sqrt': {
       const n = num(args[0]);
       if (n === undefined) return undefined;
+      if (op === 'sqrt') return n < 0 ? undefined : Math.sqrt(n);
       return op === 'floor' ? Math.floor(n) : op === 'ceil' ? Math.ceil(n) : Math.abs(n);
+    }
+    case 'shuffle': {
+      const [source, seed] = args;
+      if (!Array.isArray(source) || !Number.isSafeInteger(seed) || args.length !== 2) return undefined;
+      const copy = source.slice();
+      // Seeded Fisher-Yates. Re-evaluating a guard at the same seed is deterministic.
+      let state = Number(seed) >>> 0;
+      for (let i = copy.length - 1; i > 0; i--) {
+        state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+        const j = Math.floor((state / 0x100000000) * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+    case 'atan2': {
+      const y = num(args[0]);
+      const x = num(args[1]);
+      return y !== undefined && x !== undefined ? Math.atan2(y, x) : undefined;
     }
     case 'min':
     case 'max': {
@@ -171,6 +191,11 @@ function evalOp(expr: Extract<Expr, { op: unknown }>, ctx: ExprContext): unknown
       const b = vec(args[1]);
       return a && b ? Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) : undefined;
     }
+    case 'dot': {
+      const a = vec(args[0]);
+      const b = vec(args[1]);
+      return a && b ? a[0] * b[0] + a[1] * b[1] + a[2] * b[2] : undefined;
+    }
     case 'offset': {
       const a = vec(args[0]);
       const d = vec(args[1]);
@@ -227,7 +252,11 @@ function grid3d(expr: Extract<Expr, { op: 'grid3d_expand' }>, ctx: ExprContext):
       const queue: Array<[number, number]> = [];
       for (const c of layer) {
         const k = `${c.pos[0]},${c.pos[2]}`;
-        if (y === origin[1] || below.has(k)) {
+        // Clicking the top face below produces a bottom slab/stair. An upper
+        // half needs a side face from this layer (or a ceiling already in place).
+        const props = (c.spec as { props?: Record<string, unknown> } | null)?.props;
+        const needsSide = props?.type === 'top' || props?.half === 'top';
+        if (!needsSide && (y === origin[1] || below.has(k))) {
           wave.set(k, 0);
           queue.push([c.pos[0], c.pos[2]]);
         }
@@ -503,6 +532,13 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
           out = out.filter((e) => e.hostile === want);
         }
       }
+      if (q.filter?.projectile !== undefined) {
+        const want = evalExpr(q.filter.projectile, ctx);
+        if (want !== null) {
+          if (typeof want !== 'boolean') return undefined;
+          out = out.filter((e) => e.projectile === want);
+        }
+      }
       if (q.filter?.type !== undefined) {
         const want = evalExpr(q.filter.type, ctx);
         if (want !== null) {
@@ -534,6 +570,39 @@ function evalQuery(q: QuerySpec, ctx: ExprContext): unknown {
         out = [...out].sort((a, b) => entityDistance(self.pos, a.pos) - entityDistance(self.pos, b.pos));
       }
       return out;
+    }
+    case 'ground_dist': {
+      if (!store.isFresh()) return undefined;
+      const self = store.self?.value;
+      if (!self) return undefined;
+      const maxDist = q.maxDist !== undefined ? num(evalExpr(q.maxDist, ctx)) : 64;
+      if (maxDist === undefined || maxDist < 0) return undefined;
+      const [fx, fy, fz] = self.feetCell;
+      const limit = Math.ceil(maxDist);
+      for (let dy = 0; dy <= limit; dy += 1) {
+        const y = fy - dy;
+        const solid = store.solidAt([fx, y, fz]);
+        if (solid === undefined) return undefined;
+        if (solid === true) {
+          return Math.max(0, self.pos[1] - (y + 1));
+        }
+      }
+      return maxDist;
+    }
+    case 'predict_aim': {
+      if (!store.isFresh()) return undefined;
+      const self = store.self?.value;
+      if (!self) return undefined;
+      const id = num(evalExpr(q.entityId, ctx));
+      if (id === undefined) return undefined;
+      const e = store.entities.get(id);
+      if (!e) return undefined;
+      const speed = q.projectileSpeed !== undefined ? num(evalExpr(q.projectileSpeed, ctx)) : 3.0;
+      const gravity = q.gravity !== undefined ? num(evalExpr(q.gravity, ctx)) : 0.05;
+      if (speed === undefined || gravity === undefined) return undefined;
+      const eye: Vec3 = [self.pos[0], self.pos[1] + self.eyeHeight, self.pos[2]];
+      const center: Vec3 = [e.pos[0], e.pos[1] + 0.9, e.pos[2]];
+      return predictInterceptPoint(eye, center, e.vel, speed, gravity);
     }
     case 'nearest_hostile_dist': {
       if (!store.isFresh()) return undefined;
@@ -633,11 +702,13 @@ function selfField(store: WorldStore, field: SelfField): unknown {
   switch (field) {
     case 'pos': return self.pos;
     case 'feet_cell': return self.feetCell;
+    case 'vel': return self.vel;
     case 'hp': return self.hp;
     case 'food': return self.food;
     case 'air_ticks': return self.airTicks;
     case 'air_pct': return self.airPct;
     case 'on_ground': return self.onGround;
+    case 'fall_distance': return self.fallDistance ?? 0;
     case 'attack_cooldown': return self.attackCooldown;
     case 'window_id': return self.windowId;
     case 'held_item': return self.mainHand?.item ?? null;

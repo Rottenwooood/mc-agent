@@ -12,7 +12,7 @@ import { ObservationProjector, StateDiffEngine, type WorldStore } from '@mc-agen
 import { AlertMailbox } from './alerts.js';
 import { DEFAULT_GUARD_CONFIG, GuardEngine, type GuardConfig, type GuardTrip } from './guards.js';
 import { BodyLease } from './lease.js';
-import { IdleReflex } from './reflex.js';
+import { IdleReflex, type ReflexCompletionEvent, type ReflexInterruptEvent } from './reflex.js';
 import { L1Kernel, type L1Config } from './l1.js';
 import { RuleRuntime } from './rules.js';
 import { SessionRuleEngine } from './session.js';
@@ -29,6 +29,8 @@ export interface KernelRuntimeOptions {
   projector?: ObservationProjector;
   onGuardTrip?: (trip: GuardTrip) => void;
   onReflexTrigger?: () => void;
+  onInterruptStart?: (event: ReflexInterruptEvent) => void;
+  onReflexComplete?: (event: ReflexCompletionEvent) => void;
 }
 
 export class KernelRuntime {
@@ -49,7 +51,14 @@ export class KernelRuntime {
     this.rules = new RuleRuntime(opts.store, this.lease);
     this.guards = new GuardEngine(opts.store, this.lease, { ...DEFAULT_GUARD_CONFIG, ...opts.guard }, opts.onGuardTrip, this.rules);
     this.watchers = new WatcherManager(opts.store, this.lease, this.alerts, this.rules);
-    this.reflex = new IdleReflex(this.lease, this.alerts, opts.reflexHardLimit, opts.onReflexTrigger);
+    this.reflex = new IdleReflex(
+      this.lease,
+      this.alerts,
+      opts.reflexHardLimit,
+      opts.onReflexTrigger,
+      opts.onInterruptStart,
+      opts.onReflexComplete,
+    );
     this.sessionRules = new SessionRuleEngine(this.rules, this.lease, this.alerts, this.reflex);
     this.projector = opts.projector ?? new ObservationProjector(opts.store, opts.projection);
     this.l1 = new L1Kernel(

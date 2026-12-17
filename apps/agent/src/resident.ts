@@ -29,6 +29,11 @@ export async function startResident(opts: {
   try { fs.unlinkSync(sockPath); } catch { /* no stale socket */ }
 
   const connections = new Set<net.Socket>();
+  const unsubEvents = runtime.onRuntimeEvent((event) => {
+    for (const conn of connections) {
+      writeLine(conn, { op: 'event', event });
+    }
+  });
 
   const sync = (): void => {
     // Tools are fixed; keep runtime Flow definitions synced with active library versions.
@@ -85,6 +90,20 @@ export async function startResident(opts: {
         writeLine(conn, { id: msg.id, ok: true });
         return;
       }
+      if (msg.op === 'ack_interrupt') {
+        const ack = await runtime.acknowledgeInterrupt({ captureFrame: msg.captureFrame === true });
+        writeLine(conn, { id: msg.id, ok: true, ...ack });
+        return;
+      }
+      if (msg.op === 'l4_brief') {
+        writeLine(conn, { id: msg.id, ok: true, brief: runtime.l4Brief({ includeSession: msg.includeSession === true }) });
+        return;
+      }
+      if (msg.op === 'session_reset') {
+        const cleared = runtime.resetSession(msg.sessionId);
+        writeLine(conn, { id: msg.id, ok: true, ...cleared });
+        return;
+      }
       if (msg.op === 'call') {
         const reqCtrl = new AbortController();
         const onConnAbort = (): void => reqCtrl.abort();
@@ -132,6 +151,7 @@ export async function startResident(opts: {
     runtime,
     sockPath,
     close: async () => {
+      unsubEvents();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       for (const conn of connections) conn.destroy();
       await closed;

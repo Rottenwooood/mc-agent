@@ -5,7 +5,7 @@ export type { LeaseInfo, LeasePriority, PreemptRecord } from './lease.js';
 export { GuardEngine, DEFAULT_GUARD_CONFIG } from './guards.js';
 export type { GuardConfig, GuardScope, GuardTrip } from './guards.js';
 export { IdleReflex, DEFAULT_REFLEX_LIMIT } from './reflex.js';
-export type { ReflexOutcome, ReflexState, ReflexTicket } from './reflex.js';
+export type { ReflexCompletionEvent, ReflexInterruptEvent, ReflexOutcome, ReflexState, ReflexTicket } from './reflex.js';
 export { ProgressWatchdog } from './watchdog.js';
 export type { WatchdogMode, WatchdogOptions } from './watchdog.js';
 export { WatcherManager } from './watcher.js';

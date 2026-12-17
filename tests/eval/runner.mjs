@@ -14,7 +14,7 @@
 //                              [--agent Full-Auto] [--out /tmp/opencode/bench]
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -38,9 +38,13 @@ const health = async () => (await fetch(BASE + '/health')).json();
 
 let resident = null;
 function startResident() {
+  const env = { ...process.env, MCAGENT_DATA_DIR: mkdtempSync(path.resolve(OUT, 'episode-')) };
+  delete env.MCAGENT_FLOWS;
+  delete env.MCAGENT_KNOWLEDGE;
+  delete env.MCAGENT_WORLD_ID;
   resident = spawn('node', ['apps/agent/dist/main-resident.js'], {
     cwd: ROOT,
-    env: { ...process.env, MCAGENT_ACTIONS: path.join(OUT, 'actions.json'), MCAGENT_SKILLS: path.join(OUT, 'skills.json') },
+    env,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   resident.stderr?.on('data', (d) => writeFileSync(path.join(OUT, 'resident.log'), String(d), { flag: 'a' }));

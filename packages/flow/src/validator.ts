@@ -275,8 +275,12 @@ export class StaticValidator {
       serverTick?: Expr;
       branches?: unknown[];
       when?: Expr;
-      rearm?: Expr;
-      response?: { kind?: string; flow?: unknown; params?: Record<string, Expr> };
+      repeat?: string;
+      resetWhen?: Expr;
+      onTrigger?: string;
+      ifBusy?: string;
+      flow?: unknown;
+      params?: Record<string, Expr>;
     };
     if (!spec || typeof spec !== 'object') return;
     if (spec.kind === 'predicate' && spec.predicate) this.expr(spec.predicate, scope, `${path}.predicate`, issues);
@@ -286,25 +290,32 @@ export class StaticValidator {
     if (spec.kind === 'session') {
       if (spec.when !== undefined) this.expr(spec.when, scope, `${path}.when`, issues);
       else issues.push({ path, message: 'session rule requires when' });
-      if (spec.rearm !== undefined) {
-        this.expr(spec.rearm, new Set([...scope, 'previous', 'current']), `${path}.rearm`, issues);
-      } else {
-        issues.push({ path, message: 'session rule requires rearm' });
+      const repeat = spec.repeat ?? (spec.resetWhen !== undefined ? 'untilReset' : 'once');
+      if (repeat !== 'once' && repeat !== 'untilReset') {
+        issues.push({ path, message: 'session repeat must be once|untilReset' });
       }
-      const response = spec.response;
-      if (!response || (response.kind !== 'notify' && response.kind !== 'preempt' && response.kind !== 'reflex')) {
-        issues.push({ path, message: 'session response kind must be notify|preempt|reflex' });
+      if (spec.resetWhen !== undefined) {
+        this.expr(spec.resetWhen, new Set([...scope, 'previous', 'current']), `${path}.resetWhen`, issues);
+      } else if (repeat === 'untilReset') {
+        issues.push({ path, message: 'session rule with repeat untilReset requires resetWhen' });
+      }
+      const onTrigger = spec.onTrigger;
+      if (onTrigger !== 'record' && onTrigger !== 'stop' && onTrigger !== 'runFlow') {
+        issues.push({ path, message: 'session onTrigger must be record|stop|runFlow' });
         return;
       }
-      if (response.kind === 'reflex') {
-        if (typeof response.flow !== 'string' || response.flow.length === 0) {
-          issues.push({ path, message: 'session reflex requires flow' });
-        } else if (!this.actions.has(response.flow) && !this.resolveFlow?.(response.flow)) {
-          issues.push({ path, message: `unknown reflex flow ${response.flow}` });
+      if (spec.ifBusy !== undefined && spec.ifBusy !== 'keepRunning' && spec.ifBusy !== 'queueAfter' && spec.ifBusy !== 'interruptNow') {
+        issues.push({ path, message: 'session ifBusy must be keepRunning|queueAfter|interruptNow' });
+      }
+      if (onTrigger === 'runFlow') {
+        if (typeof spec.flow !== 'string' || spec.flow.length === 0) {
+          issues.push({ path, message: 'session runFlow requires flow' });
+        } else if (!this.actions.has(spec.flow) && !this.resolveFlow?.(spec.flow)) {
+          issues.push({ path, message: `unknown reflex flow ${spec.flow}` });
         }
         const paramScope = new Set([...scope, 'previous', 'current']);
-        for (const [key, expr] of Object.entries(response.params ?? {})) {
-          this.expr(expr, paramScope, `${path}.response.params.${key}`, issues);
+        for (const [key, expr] of Object.entries(spec.params ?? {})) {
+          this.expr(expr, paramScope, `${path}.params.${key}`, issues);
         }
       }
     }

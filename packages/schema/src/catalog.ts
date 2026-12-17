@@ -1,5 +1,5 @@
-// Single source of truth for the fixed 15-tool MCP surface, operation catalog,
-// exact runtime/static parameter validation, and per-op signatures (spec §9.1, §9.4).
+// Single source of truth for the fixed 16-tool MCP surface, operation catalog,
+// exact runtime/static parameter validation, and per-op signatures.
 
 import { MAX_FLOW_IDLE_TIMEOUT_MS } from './flow.js';
 
@@ -11,6 +11,7 @@ export type McpToolName =
   | 'act__inv'
   | 'act__work'
   | 'act__farm'
+  | 'act__entity'
   | 'body__motion'
   | 'body__hand'
   | 'body__window'
@@ -18,7 +19,8 @@ export type McpToolName =
   | 'watch'
   | 'flow__run'
   | 'flow__lib'
-  | 'skill';
+  | 'memory'
+  | 'knowledge';
 
 export type VSchema =
   | { kind: 'string'; minLength?: number }
@@ -66,6 +68,7 @@ export interface McpToolSpec {
 const sStr = (minLength = 0): VSchema => ({ kind: 'string', ...(minLength > 0 ? { minLength } : {}) });
 const sNum = (opts: { integer?: boolean; min?: number; max?: number } = {}): VSchema => ({ kind: 'number', ...opts });
 const sBool: VSchema = { kind: 'boolean' };
+const sAny: VSchema = { kind: 'any' };
 const sEnum = (values: readonly (string | number | boolean)[]): VSchema => ({ kind: 'enum', values });
 const sArr = (items: VSchema, opts: { minItems?: number; maxItems?: number } = {}): VSchema => ({ kind: 'array', items, ...opts });
 const sRec = (value?: VSchema): VSchema => ({ kind: 'record', ...(value ? { value } : {}) });
@@ -86,12 +89,9 @@ const sAnyOf = (variants: readonly VSchema[], summary?: string): VSchema => ({
 });
 
 const f = (schema: VSchema, required = false): VField => ({ schema, required });
-const SKILL_NOTE = sObj({
-  name: f(sStr(1), true),
-  description: f(sStr()),
-  tags: f(sArr(sStr(1))),
-  text: f(sStr(), true),
-});
+const FLOW_SCOPE: VSchema = sEnum(['session', 'global']);
+const FLOW_SCOPE_ALL: VSchema = sEnum(['session', 'global', 'std']);
+const MEMORY_CAPTURE: VSchema = sEnum(['auto', 'pov', 'overview', 'none']);
 
 const VEC3: VSchema = sArr(sNum(), { minItems: 3, maxItems: 3 });
 const FACE: VSchema = sEnum(['up', 'down', 'north', 'south', 'east', 'west']);
@@ -188,14 +188,15 @@ export const OP_CATALOG: readonly OpContract[] = [
   // ---- obs ----
   {
     name: 'obs.look', mcpTool: 'obs__look', op: 'look',
-    summary: 'Project local blocks, objects and entities.',
+    summary: 'Project local blocks, objects, entities, or macro overviewMap.',
     schema: sObj({
-      detail: f(sEnum(['brief', 'standard', 'voxel'])),
+      detail: f(sEnum(['brief', 'standard', 'voxel', 'overviewMap'])),
       radius: f(sNum({ integer: true, min: 1 })),
       height: f(sNum({ integer: true, min: 1 })),
       focus: f(sEnum(['general', 'mining', 'building', 'combat', 'farming'])),
       filter: f(TAG_SELECTOR),
       maxChars: f(sNum({ integer: true, min: 1 })),
+      renderImage: f(sBool),
     }),
   },
   {
@@ -258,13 +259,48 @@ export const OP_CATALOG: readonly OpContract[] = [
       includeStale: f(sBool),
     }),
   },
+  {
+    name: 'obs.screenshot', mcpTool: 'obs__query', op: 'screenshot',
+    summary: 'Capture a temporary live screenshot PNG (POV on client-mod; local overview map fallback on headless backend) without saving to memory.',
+    schema: sObj({
+      highRes: f(sBool),
+      radius: f(sNum({ integer: true, min: 8, max: 128 })),
+    }),
+  },
+  {
+    name: 'obs.blueprint', mcpTool: 'obs__query', op: 'blueprint',
+    summary: 'Compile Layer DSL (palette+layers), load .json/.schem/.nbt/.obj, or capture observed world blocks into a reusable blueprint with BOM, inventory diff, and optional 4-view PNG preview.',
+    schema: sObj({
+      name: f(sStr(1)),
+      palette: f(sRec()),
+      layers: f(sArr(sAny)),
+      file: f(sStr(1)),
+      grid: f(sArr(sAny)),
+      capture: f(sObj({
+        from: f(VEC3, true),
+        to: f(VEC3, true),
+        maxDim: f(sNum({ integer: true, min: 1, max: 48 })),
+      })),
+      saveTo: f(sStr(1)),
+      renderImage: f(sBool),
+      targetHeight: f(sNum({ integer: true, min: 2, max: 48 })),
+      maxDim: f(sNum({ integer: true, min: 2, max: 48 })),
+      material: f(sStr(1)),
+      fillInterior: f(sBool),
+    }, {
+      refine: (o) => ((o.palette !== undefined && o.layers !== undefined) || o.file !== undefined || o.grid !== undefined || o.capture !== undefined)
+        ? null
+        : 'one of (palette+layers), file, grid, or capture is required',
+    }),
+  },
 
   // ---- act ----
   {
     name: 'act.nav.goto', mcpTool: 'act__nav', op: 'goto', supportsReport: true,
-    summary: 'Walk or terrain-plan to a target.',
+    summary: 'Walk, terrain-plan, or segmented travelTo a target.',
     schema: sObj({
       target: f(TARGET, true),
+      mode: f(sEnum(['walkTo', 'travelTo'])),
       range: f(sNum({ min: 0 })),
       allowMine: f(sBool),
       allowBridge: f(sBool),
@@ -286,6 +322,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       allowModifyApproach: f(sBool),
       breakThrough: f(sBool),
       equipBest: f(sBool),
+      allowWrongTool: f(sBool),
       budget: f(ACTION_BUDGET),
     }),
   },
@@ -303,11 +340,41 @@ export const OP_CATALOG: readonly OpContract[] = [
     }),
   },
   {
+    name: 'act.block.use', mcpTool: 'act__block', op: 'use', supportsReport: true,
+    summary: 'Interact with a block (bed sleep/respawn, door, lever, button, cauldron, campfire, portal, etc.).',
+    schema: sObj({
+      target: f(TARGET, true),
+      item: f(ITEM_OR_SELECTOR),
+      face: f(FACE),
+      sneak: f(sBool),
+      autoApproach: f(sBool),
+      expectBlock: f(BLOCK_SPEC),
+      sleep: f(sBool),
+      allowUnsafeBed: f(sBool),
+      waitTicks: f(sNum({ integer: true, min: 1, max: 120 })),
+      budget: f(ACTION_BUDGET),
+    }),
+  },
+  {
+    name: 'act.block.fluid', mcpTool: 'act__block', op: 'fluid', supportsReport: true,
+    summary: 'Place or pick up fluids/powder_snow/cauldron liquids using a bucket or glass bottle.',
+    schema: sObj({
+      target: f(TARGET, true),
+      mode: f(sEnum(['place', 'pickup']), true),
+      item: f(ITEM_OR_SELECTOR),
+      face: f(FACE),
+      allowLava: f(sBool),
+      autoApproach: f(sBool),
+      budget: f(ACTION_BUDGET),
+    }),
+  },
+  {
     name: 'act.inv.equip', mcpTool: 'act__inv', op: 'equip', supportsReport: true,
-    summary: 'Equip an item or bestFor tool to hand/offhand/armor.',
+    summary: 'Equip an item or bestFor tool to hand/offhand/armor/auto or a custom/modded menuSlot.',
     schema: sObj({
       item: f(ITEM_OR_SELECTOR),
-      dest: f(sEnum(['hand', 'offhand', 'head', 'chest', 'legs', 'feet'])),
+      dest: f(sEnum(['hand', 'offhand', 'head', 'chest', 'legs', 'feet', 'auto'])),
+      targetMenuSlot: f(sNum({ integer: true, min: 0, max: 255 })),
       invSlot: f(sNum({ integer: true, min: 0, max: 40 })),
       bestFor: f(TARGET),
       prefer: f(sArr(sStr(1))),
@@ -333,22 +400,54 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'act.inv.collect', mcpTool: 'act__inv', op: 'collect', supportsReport: true,
-    summary: 'Collect nearby dropped items.',
+    summary: 'Collect nearby dropped items (and optionally peek for recently seen lost drops).',
     schema: sObj({
       radius: f(sNum({ min: 0 })),
       filter: f(sStr(1)),
       maxPickups: f(sNum({ integer: true, min: 1 })),
+      includeLostDrops: f(sBool),
       budget: f(ACTION_BUDGET),
     }),
   },
   {
     name: 'act.inv.transfer', mcpTool: 'act__inv', op: 'transfer', supportsReport: true,
-    summary: 'Deposit/withdraw items with an openable container.',
+    summary: 'Deposit/withdraw items with any block or entity container (supports offhand/armor/custom slots).',
     schema: sObj({
       target: f(TARGET, true),
       items: f(sArr(ITEM_STACK_FILTER, { minItems: 1 }), true),
       direction: f(sEnum(['deposit', 'withdraw']), true),
+      includeOffhand: f(sBool),
+      includeArmor: f(sBool),
+      sourceSlots: f(sArr(sNum({ integer: true, min: 0 }), { minItems: 1 })),
+      targetSlots: f(sArr(sNum({ integer: true, min: 0 }), { minItems: 1 })),
       budget: f(ACTION_BUDGET),
+    }),
+  },
+  {
+    name: 'act.inv.consume', mcpTool: 'act__inv', op: 'consume', supportsReport: true,
+    summary: 'Eat food or drink potions/milk/honey using server item metadata.',
+    schema: sObj({
+      item: f(ITEM_OR_SELECTOR),
+      hand: f(HAND),
+      untilFull: f(sBool),
+      maxTicks: f(sNum({ integer: true, min: 1, max: 200 })),
+      budget: f(ACTION_BUDGET),
+    }),
+  },
+  {
+    name: 'act.inv.drop', mcpTool: 'act__inv', op: 'drop', supportsReport: true,
+    summary: 'Drop/toss items from inventory into the world.',
+    schema: sObj({
+      item: f(ITEM_OR_SELECTOR),
+      invSlot: f(sNum({ integer: true, min: 0, max: 40 })),
+      count: f(sNum({ integer: true, min: 1 })),
+      all: f(sBool),
+      aim: f(sAnyOf([VEC3, sObj({ yaw: f(sNum(), true), pitch: f(sNum(), true) }), TARGET], '[x,y,z]|{yaw,pitch}|Target')),
+      budget: f(ACTION_BUDGET),
+    }, {
+      refine: (o) => (o.item !== undefined || o.invSlot !== undefined)
+        ? null
+        : 'at least one of item or invSlot is required',
     }),
   },
   {
@@ -438,6 +537,48 @@ export const OP_CATALOG: readonly OpContract[] = [
     }),
   },
   {
+    name: 'act.work.station', mcpTool: 'act__work', op: 'station', supportsReport: true,
+    summary: 'Operate any vanilla or modded GUI workstation (brewing stand, stonecutter, smithing, grindstone, loom, cartography, beacon, etc.) via dynamic slot introspection.',
+    schema: sObj({
+      target: f(TARGET, true),
+      inputs: f(sArr(sObj({
+        item: f(sStr(1), true),
+        count: f(sNum({ integer: true, min: 1, max: 64 })),
+        slot: f(sNum({ integer: true, min: 0 })),
+        section: f(sStr(1)),
+        mode: f(sEnum(['add', 'ensure_at_least'])),
+      }))),
+      button: f(sNum({ integer: true, min: 0 })),
+      buttons: f(sArr(sNum({ integer: true, min: 0 }), { minItems: 1 })),
+      selectOutputItem: f(sStr(1)),
+      rename: f(sStr()),
+      waitOutput: f(sObj({
+        slot: f(sNum({ integer: true, min: 0 })),
+        section: f(sStr(1)),
+        item: f(sStr(1)),
+        timeoutMs: f(sNum({ integer: true, min: 100, max: 30000 })),
+      })),
+      waitDataSlot: f(sObj({
+        index: f(sNum({ integer: true, min: 0 }), true),
+        eq: f(sNum({ integer: true })),
+        min: f(sNum({ integer: true })),
+        max: f(sNum({ integer: true })),
+        timeoutMs: f(sNum({ integer: true, min: 100, max: 30000 })),
+      })),
+      take: f(sAnyOf([
+        sBool,
+        sArr(sObj({
+          slot: f(sNum({ integer: true, min: 0 })),
+          section: f(sStr(1)),
+          count: f(sNum({ integer: true, min: 1 })),
+        }), { minItems: 1 }),
+      ], 'boolean|Array<{slot?,section?,count?}>')),
+      close: f(sBool),
+      autoApproach: f(sBool),
+      budget: f(ACTION_BUDGET),
+    }),
+  },
+  {
     name: 'act.farm.till', mcpTool: 'act__farm', op: 'till', supportsReport: true,
     summary: 'Till soil into farmland with a hoe.',
     schema: sObj({
@@ -464,6 +605,50 @@ export const OP_CATALOG: readonly OpContract[] = [
       budget: f(ACTION_BUDGET),
     }),
   },
+  {
+    name: 'act.entity.combat', mcpTool: 'act__entity', op: 'combat', supportsReport: true,
+    summary: 'Lock onto a target entity, maintain configurable engagement distance/strafe, optionally block with shield, and attack.',
+    schema: sObj({
+      target: f(ENTITY_TARGET),
+      entityId: f(sNum({ integer: true })),
+      weapon: f(ITEM_OR_SELECTOR),
+      mode: f(sEnum(['melee', 'ranged', 'auto'])),
+      minRange: f(sNum({ min: 0 })),
+      maxRange: f(sNum({ min: 0.5 })),
+      preferredRange: f(sNum({ min: 0.5 })),
+      strafe: f(sEnum(['left', 'right', 'alternate', 'none'])),
+      useShield: f(sBool),
+      attackCooldownThreshold: f(sNum({ min: 0, max: 1 })),
+      retreatHp: f(sNum({ min: 0 })),
+      maxAttacks: f(sNum({ integer: true, min: 1, max: 100 })),
+      maxTicks: f(sNum({ integer: true, min: 1 })),
+      guards: f(sArr(GUARD_INPUT)),
+      budget: f(ACTION_BUDGET),
+    }, {
+      refine: (o) => ((o.target !== undefined) !== (o.entityId !== undefined))
+        ? null
+        : 'exactly one of target or entityId is required',
+    }),
+  },
+  {
+    name: 'act.entity.interact', mcpTool: 'act__entity', op: 'interact', supportsReport: true,
+    summary: 'Approach and interact with an entity (shear, milk, breed, tame, saddle, mount boat/minecart/horse) or dismount.',
+    schema: sObj({
+      target: f(ENTITY_TARGET),
+      entityId: f(sNum({ integer: true })),
+      item: f(ITEM_OR_SELECTOR),
+      hand: f(HAND),
+      sneak: f(sBool),
+      dismount: f(sBool),
+      autoApproach: f(sBool),
+      range: f(sNum({ min: 0.5 })),
+      budget: f(ACTION_BUDGET),
+    }, {
+      refine: (o) => (o.dismount === true || o.target !== undefined || o.entityId !== undefined)
+        ? null
+        : 'target, entityId, or dismount:true is required',
+    }),
+  },
 
   // ---- body ----
   {
@@ -478,12 +663,17 @@ export const OP_CATALOG: readonly OpContract[] = [
           forward: f(sBool), back: f(sBool), left: f(sBool), right: f(sBool),
           jump: f(sBool), sprint: f(sBool), sneak: f(sBool),
         }), true),
+        aim: f(sAnyOf([sObj({ pos: f(VEC3, true) }), sObj({ entityId: f(sNum({ integer: true }), true) })], '{pos}|{entityId}')),
+        slot: f(sNum({ integer: true, min: 0, max: 8 })),
+        press: f(sBool),
         yawDelta: f(sNum({ min: -180, max: 180 })),
         pitchDelta: f(sNum({ min: -180, max: 180 })),
         hand: f(sEnum(['none', 'attack', 'use'])),
-      }), { minItems: 1, maxItems: 16 }), true),
-    }, { refine: (o) => (o.streamId as string).length > 96 || (o.chunks as Array<{ ticks: number }>)
-      .reduce((sum, chunk) => sum + chunk.ticks, 0) > 80 ? 'streamId <=96 characters, batch <=80 ticks' : null }),
+      }, { refine: (c) => c.aim && (c.yawDelta !== undefined || c.pitchDelta !== undefined)
+        ? 'aim cannot be combined with yawDelta/pitchDelta'
+        : c.press && (!c.hand || c.hand === 'none') ? 'press requires attack or use' : null }),
+      { minItems: 1, maxItems: 80 }), true),
+    }, { refine: (o) => (o.streamId as string)?.length > 96 || Array.isArray(o.chunks) && o.chunks.reduce((sum, chunk) => sum + chunk.ticks, 0) > 80 ? 'streamId <=96 characters, batch <=80 ticks' : null }),
   },
   {
     name: 'body.motion.aim', mcpTool: 'body__motion', op: 'aim',
@@ -524,10 +714,13 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'body.motion.track', mcpTool: 'body__motion', op: 'track',
-    summary: 'Track an entity for bounded ticks.',
+    summary: 'Track an entity (center or predicted lead point) for bounded ticks.',
     schema: sObj({
       entityId: f(sNum({ integer: true }), true),
       ticks: f(sNum({ integer: true, min: 1 })),
+      aimMode: f(sEnum(['center', 'lead'])),
+      projectileSpeed: f(sNum({ min: 0.01 })),
+      gravity: f(sNum({ min: 0 })),
       until: f(EXPR_LIKE),
       budget: f(ACTION_BUDGET),
     }),
@@ -544,10 +737,11 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'body.hand.mine', mcpTool: 'body__hand', op: 'mine',
-    summary: 'Mine block at exact pos with strict LOS.',
+    summary: 'Mine block at exact pos with strict LOS and correct-tool check (pass allowWrongTool:true to force).',
     schema: sObj({
       pos: f(VEC3, true),
       face: f(FACE),
+      allowWrongTool: f(sBool),
       budget: f(ACTION_BUDGET),
     }),
   },
@@ -578,10 +772,19 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'body.hand.hold', mcpTool: 'body__hand', op: 'hold',
-    summary: 'Hold hand item for bounded ticks.',
+    summary: 'Hold hand item for bounded ticks, optionally aiming continuously.',
     schema: sObj({
       hand: f(HAND),
       ticks: f(sNum({ integer: true, min: 1 })),
+      aim: f(sAnyOf([
+        sObj({
+          entityId: f(sNum({ integer: true }), true),
+          aimMode: f(sEnum(['center', 'lead'])),
+          projectileSpeed: f(sNum({ min: 0.01 })),
+          gravity: f(sNum({ min: 0 })),
+        }),
+        sObj({ pos: f(VEC3, true) }),
+      ], '{entityId,aimMode?,projectileSpeed?,gravity?}|{pos}')),
       until: f(EXPR_LIKE),
       budget: f(ACTION_BUDGET),
     }),
@@ -654,7 +857,7 @@ export const OP_CATALOG: readonly OpContract[] = [
   // ---- watch ----
   {
     name: 'watch.add', mcpTool: 'watch', op: 'add',
-    summary: 'Register predicate/timer/at_tick/any_of/session watch.',
+    summary: 'Register ordinary (predicate/timer/at_tick/any_of) or session rule watch. Session uses onTrigger ("record"|"stop"|"runFlow") + ifBusy ("keepRunning"|"queueAfter"|"interruptNow") + repeat ("once"|"untilReset").',
     schema: sObj({
       id: f(sStr(1), true),
       spec: f(ANY_OBJ, true),
@@ -675,19 +878,29 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'watch.await', mcpTool: 'watch', op: 'await',
-    summary: 'Await watches or until expression.',
+    summary: 'Await watches, until expression, or join an async flow job (jobId or ids:["flow:<jobId>"]).',
     schema: sObj({
       ids: f(sArr(sStr(1))),
+      jobId: f(sStr(1)),
       until: f(EXPR_LIKE),
-      maxTicks: f(sNum({ integer: true, min: 1 }), true),
+      maxTicks: f(sNum({ integer: true, min: 1 })),
       guards: f(sArr(ANY_OBJ)),
+    }, {
+      refine: (o) => {
+        const isJobJoin = typeof o.jobId === 'string'
+          || (Array.isArray(o.ids) && o.ids.some((id) => typeof id === 'string' && id.startsWith('flow:')));
+        if (!isJobJoin && o.maxTicks === undefined) {
+          return 'missing required field args.maxTicks';
+        }
+        return null;
+      },
     }),
   },
 
   // ---- flow ----
   {
     name: 'flow.run', mcpTool: 'flow__run', op: 'run', supportsReport: true,
-    summary: 'Run active named Flow or inline FlowProgram (name XOR program).',
+    summary: 'Run active named Flow or inline FlowProgram (name XOR program). Set async:true to run in background while keeping non-body tools usable.',
     schema: sObj({
       name: f(sStr(1)),
       program: f(ANY_OBJ),
@@ -695,6 +908,7 @@ export const OP_CATALOG: readonly OpContract[] = [
       guards: f(sArr(GUARD_INPUT)),
       budget: f(FLOW_BUDGET),
       idleTimeoutMs: f(sNum({ integer: true, min: 1, max: MAX_FLOW_IDLE_TIMEOUT_MS })),
+      async: f(sBool),
     }, {
       refine: (o) => ((o.name !== undefined) !== (o.program !== undefined))
         ? null
@@ -703,15 +917,23 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'flow.define', mcpTool: 'flow__lib', op: 'define',
-    summary: 'Define & activate lib.agent.* Flow or lib.guard.* Guard (draft?:true).',
+    summary: 'Define/overwrite lib.agent.* Flow or lib.guard.* Guard (scope: session|global, default session).',
     schema: sObj({
       program: f(ANY_OBJ),
       guard: f(ANY_OBJ),
-      draft: f(sBool),
+      scope: f(FLOW_SCOPE),
     }, {
       refine: (o) => ((o.program !== undefined) !== (o.guard !== undefined))
         ? null
         : 'exactly one of program or guard is required',
+    }),
+  },
+  {
+    name: 'flow.remove', mcpTool: 'flow__lib', op: 'remove',
+    summary: 'Delete a session or global Flow/Guard by name (built-in stdlib is read-only).',
+    schema: sObj({
+      name: f(sStr(1), true),
+      scope: f(FLOW_SCOPE),
     }),
   },
   {
@@ -728,70 +950,104 @@ export const OP_CATALOG: readonly OpContract[] = [
   },
   {
     name: 'flow.list', mcpTool: 'flow__lib', op: 'list',
-    summary: 'List all library Flow versions and gates.',
-    schema: sObj({}),
-  },
-  {
-    name: 'flow.inspect', mcpTool: 'flow__lib', op: 'inspect',
-    summary: 'Inspect one library Flow and its params/IR.',
-    schema: sObj({ name: f(sStr(1), true), version: f(sNum({ integer: true, min: 1 })) }),
-  },
-  {
-    name: 'flow.test', mcpTool: 'flow__lib', op: 'test', supportsReport: true,
-    summary: 'Run archived draft/active Flow version and record evidence.',
+    summary: 'List flows, guards (session/global/std), and recent async jobs.',
     schema: sObj({
-      name: f(sStr(1), true),
-      version: f(sNum({ integer: true, min: 1 })),
-      params: f(sRec()),
-      budget: f(FLOW_BUDGET),
+      scope: f(FLOW_SCOPE_ALL),
     }),
   },
   {
-    name: 'flow.promote', mcpTool: 'flow__lib', op: 'promote',
-    summary: 'Promote tested draft version via evidence gate.',
-    schema: sObj({ name: f(sStr(1), true), version: f(sNum({ integer: true, min: 1 })) }),
-  },
-  {
-    name: 'flow.rollback', mcpTool: 'flow__lib', op: 'rollback',
-    summary: 'Restore previous superseded active version.',
-    schema: sObj({ name: f(sStr(1), true), reason: f(sStr()) }),
-  },
-  {
-    name: 'flow.retire', mcpTool: 'flow__lib', op: 'retire',
-    summary: 'Retire active library version.',
-    schema: sObj({ name: f(sStr(1), true), reason: f(sStr()) }),
+    name: 'flow.inspect', mcpTool: 'flow__lib', op: 'inspect',
+    summary: 'Inspect one Flow or Guard definition and its params/IR.',
+    schema: sObj({
+      name: f(sStr(1), true),
+      scope: f(FLOW_SCOPE_ALL),
+    }),
   },
 
-  // ---- skill ----
+  // ---- memory (world-scoped image + structured memory) ----
   {
-    name: 'skill.write', mcpTool: 'skill', op: 'write',
-    summary: 'Write or replace a user text skill note.',
-    schema: SKILL_NOTE,
+    name: 'memory.put', mcpTool: 'memory', op: 'put',
+    summary: 'Create/update a world-scoped memory entry (coords, note, tags, optional captured image).',
+    schema: sObj({
+      id: f(sStr(1)),
+      title: f(sStr(1), true),
+      note: f(sStr(), true),
+      tags: f(sArr(sStr(1))),
+      pos: f(VEC3),
+      dim: f(sStr(1)),
+      capture: f(MEMORY_CAPTURE),
+      imageFile: f(sStr(1)),
+    }),
   },
   {
-    name: 'skill.working_read', mcpTool: 'skill', op: 'working_read',
-    summary: 'Read untrusted working notes; validate coordinates against live facts.',
-    schema: sObj({}),
+    name: 'memory.list', mcpTool: 'memory', op: 'list',
+    summary: 'Search world memory index by query/tags/dim/near+radius (lightweight, no images).',
+    schema: sObj({
+      query: f(sStr()),
+      tags: f(sArr(sStr(1))),
+      dim: f(sStr(1)),
+      near: f(VEC3),
+      radius: f(sNum({ min: 0 })),
+      limit: f(sNum({ integer: true, min: 1, max: 200 })),
+    }),
   },
   {
-    name: 'skill.working_write', mcpTool: 'skill', op: 'working_write',
-    summary: 'Replace working notes; mark world clues with dimension and tick.',
-    schema: sObj({ text: f(sStr(), true) }),
+    name: 'memory.get', mcpTool: 'memory', op: 'get',
+    summary: 'Read one world memory entry by id, including its saved image when present.',
+    schema: sObj({
+      id: f(sStr(1), true),
+      includeImage: f(sBool),
+    }),
   },
   {
-    name: 'skill.checkpoint', mcpTool: 'skill', op: 'checkpoint',
-    summary: 'Persist working notes and optionally a durable skill in one recoverable operation.',
-    schema: sObj({ text: f(sStr(), true), skill: f(SKILL_NOTE) }),
+    name: 'memory.delete', mcpTool: 'memory', op: 'delete',
+    summary: 'Delete a world memory entry and its saved image.',
+    schema: sObj({
+      id: f(sStr(1), true),
+    }),
+  },
+
+  // ---- knowledge (global cross-world experience + read-only specs) ----
+  {
+    name: 'knowledge.put', mcpTool: 'knowledge', op: 'put',
+    summary: 'Create/update a global cross-world experience entry.',
+    schema: sObj({
+      id: f(sStr(1)),
+      title: f(sStr(1), true),
+      when: f(sStr()),
+      tags: f(sArr(sStr(1))),
+      content: f(sStr(), true),
+    }),
   },
   {
-    name: 'skill.list', mcpTool: 'skill', op: 'list',
-    summary: 'List skill notes (including built-in flow-ir-spec).',
-    schema: sObj({ query: f(sStr()) }),
+    name: 'knowledge.list', mcpTool: 'knowledge', op: 'list',
+    summary: 'Search global knowledge index (id, title, when, tags; no full content).',
+    schema: sObj({
+      query: f(sStr()),
+      tags: f(sArr(sStr(1))),
+      limit: f(sNum({ integer: true, min: 1, max: 200 })),
+    }),
   },
   {
-    name: 'skill.read', mcpTool: 'skill', op: 'read',
-    summary: 'Read a skill note by name (e.g. flow-ir-spec).',
-    schema: sObj({ name: f(sStr(1), true) }),
+    name: 'knowledge.get', mcpTool: 'knowledge', op: 'get',
+    summary: 'Read a global knowledge entry by id.',
+    schema: sObj({
+      id: f(sStr(1), true),
+    }),
+  },
+  {
+    name: 'knowledge.delete', mcpTool: 'knowledge', op: 'delete',
+    summary: 'Delete a global knowledge entry by id.',
+    schema: sObj({
+      id: f(sStr(1), true),
+    }),
+  },
+  {
+    name: 'knowledge.spec', mcpTool: 'knowledge', op: 'spec',
+    summary: 'Read a built-in read-only system spec (default: "flow-ir-spec").',
+    schema: sObj({
+      name: f(sStr(1)),
+    }),
   },
 ];
 
@@ -800,12 +1056,12 @@ export const OP_BY_NAME: ReadonlyMap<string, OpContract> = new Map(OP_CATALOG.ma
 export const MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: 'obs__look', title: 'obs__look', kind: 'direct', directOp: 'obs.look',
-    description: 'Observe nearby world at brief/standard/voxel LOD. Ex: {"detail":"standard","focus":"mining"}.',
+    description: 'Observe nearby world at brief/standard/voxel/overviewMap LOD. Ex: {"detail":"standard","focus":"mining"}.',
   },
   {
     name: 'obs__query', title: 'obs__query', kind: 'multi', prefix: 'obs',
-    ops: ['inventory', 'inspect', 'raycast', 'recipes', 'memory', 'inspect_view', 'pixel_raycast'],
-    description: 'Read inventory, inspect, raycast, recipes, memory, inspect_view (native crops), pixel_raycast (normalized u/v).',
+    ops: ['inventory', 'inspect', 'raycast', 'recipes', 'memory', 'screenshot', 'inspect_view', 'pixel_raycast', 'blueprint'],
+    description: 'Read inventory, inspect, raycast, recipes, memory, screenshot (temp live PNG), inspect_view, pixel_raycast, or blueprint (Layer DSL/.schem/.nbt/world capture + BOM & 4-view PNG).',
   },
   {
     name: 'act__nav', title: 'act__nav', kind: 'direct', directOp: 'act.nav.goto',
@@ -813,23 +1069,28 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'act__block', title: 'act__block', kind: 'multi', prefix: 'act.block',
-    ops: ['mine', 'place'],
-    description: 'Block actions: mine, place. Ex: {"op":"mine","args":{"target":{"kind":"cell","pos":[1,64,0]}}}.',
+    ops: ['mine', 'place', 'use', 'fluid'],
+    description: 'Block & fluid actions: mine, place, use (bed/door/lever/cauldron/etc.), fluid (bucket/bottle place/pickup). Ex: {"op":"mine","args":{"target":{"kind":"cell","pos":[1,64,0]}}}.',
   },
   {
     name: 'act__inv', title: 'act__inv', kind: 'multi', prefix: 'act.inv',
-    ops: ['equip', 'distribute', 'collect', 'transfer'],
-    description: 'Inventory actions: equip, distribute, collect, transfer. Ex: {"op":"equip","args":{"bestFor":{"kind":"cell","pos":[1,64,0]}}}.',
+    ops: ['equip', 'distribute', 'collect', 'transfer', 'consume', 'drop'],
+    description: 'Inventory actions: equip (hand/offhand/armor/auto/menuSlot), distribute, collect, transfer, consume (eat/drink), drop. Ex: {"op":"equip","args":{"bestFor":{"kind":"cell","pos":[1,64,0]}}}.',
   },
   {
     name: 'act__work', title: 'act__work', kind: 'multi', prefix: 'act.work',
-    ops: ['craft', 'smelt_load', 'smelt_take', 'enchant', 'anvil', 'trade', 'strip'],
-    description: 'Workstations & trade: craft, smelt_load (input/fuel/mode/watch), smelt_take, enchant, anvil, trade, strip. Ex: {"op":"trade","args":{"target":{"kind":"entity","id":42},"index":0}}.',
+    ops: ['craft', 'smelt_load', 'smelt_take', 'enchant', 'anvil', 'trade', 'strip', 'station'],
+    description: 'Workstations & trade: craft, smelt_load (input/fuel/mode/watch), smelt_take, enchant, anvil, trade, strip, station (universal GUI: brewing/stonecutter/smithing/etc.). Ex: {"op":"trade","args":{"target":{"kind":"entity","id":42},"index":0}}.',
   },
   {
     name: 'act__farm', title: 'act__farm', kind: 'multi', prefix: 'act.farm',
     ops: ['till', 'plant', 'harvest'],
     description: 'Farming actions: till, plant, harvest. Ex: {"op":"plant","args":{"target":{"kind":"cell","pos":[1,64,0]},"seed":"minecraft:wheat_seeds"}}.',
+  },
+  {
+    name: 'act__entity', title: 'act__entity', kind: 'multi', prefix: 'act.entity',
+    ops: ['combat', 'interact'],
+    description: 'Entity actions: combat (lock target, keep distance/strafe, shield, melee/ranged attack), interact (shear/milk/breed/tame/mount/dismount). Ex: {"op":"combat","args":{"entityId":42,"mode":"melee"}}.',
   },
   {
     name: 'body__motion', title: 'body__motion', kind: 'multi', prefix: 'body.motion',
@@ -854,21 +1115,26 @@ export const MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: 'watch', title: 'watch', kind: 'multi', prefix: 'watch',
     ops: ['add', 'remove', 'list', 'await'],
-    description: 'Event watches & session rules: add, remove, list, await. Ex: {"op":"list"}.',
+    description: 'Async watches & session rules: add (non-blocking alerts/reflexes), remove, list, await (blocking; pass jobId to join async flow). Session: onTrigger(record|stop|runFlow) + ifBusy(keepRunning|queueAfter|interruptNow).',
   },
   {
     name: 'flow__run', title: 'flow__run', kind: 'direct', directOp: 'flow.run',
-    description: 'Run active named Flow or inline FlowProgram (name XOR program). Discover active/std names (lib.std.*) via flow__lib op="list"; optional params/budget/report.',
+    description: 'Run active named Flow or inline FlowProgram (name XOR program). Discover lib.std.* via flow__lib list; async:true runs in background (join via watch await jobId); overrideReflex:true preempts active reflex.',
   },
   {
     name: 'flow__lib', title: 'flow__lib', kind: 'multi', prefix: 'flow',
-    ops: ['define', 'validate', 'list', 'inspect', 'test', 'promote', 'rollback', 'retire'],
-    description: 'Flow library lifecycle: define, validate, list, inspect, test, promote, rollback, retire. Read skill "flow-ir-spec" for IR syntax.',
+    ops: ['define', 'remove', 'validate', 'list', 'inspect'],
+    description: 'Flow/guard library (scope: session|global, default session): define, remove, validate, list, inspect. Read knowledge(op="spec") for Flow IR.',
   },
   {
-    name: 'skill', title: 'skill', kind: 'multi', prefix: 'skill',
-    ops: ['write', 'list', 'read', 'working_read', 'working_write', 'checkpoint'],
-    description: 'Skills and working clues: write/list/read, working_read/working_write, checkpoint. Read "flow-ir-spec" for IR.',
+    name: 'memory', title: 'memory', kind: 'multi', prefix: 'memory',
+    ops: ['put', 'list', 'get', 'delete'],
+    description: 'World-scoped memory (coords, notes, tags, optional image): put, list (index/spatial search), get (full + image), delete.',
+  },
+  {
+    name: 'knowledge', title: 'knowledge', kind: 'multi', prefix: 'knowledge',
+    ops: ['put', 'list', 'get', 'delete', 'spec'],
+    description: 'Global cross-world experience (put/list/get/delete) & read-only system spec (op="spec", default "flow-ir-spec").',
   },
 ];
 
@@ -914,16 +1180,31 @@ export function formatAllOpSignatures(): string {
   return OP_CATALOG.map((c) => `- \`${c.mcpTool}\` op=\`${c.op}\` -> \`${formatOpSignature(c.name)}\`: ${c.summary}`).join('\n');
 }
 
-// ---- lightweight MCP JSON schema builder (strictly <= 12000 UTF-8 bytes across all 15 tools) ----
+// ---- lightweight MCP JSON schema builder (strictly <= 12000 UTF-8 bytes across all 17 tools) ----
+
+const OVERRIDE_REFLEX_TOOLS = new Set<McpToolName>([
+  'act__nav',
+  'act__block',
+  'act__inv',
+  'act__work',
+  'act__farm',
+  'act__entity',
+  'body__motion',
+  'body__hand',
+  'body__window',
+  'flow__run',
+]);
 
 export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> {
   const report = { enum: ['detail', 'compact'] };
+  const overrideField = OVERRIDE_REFLEX_TOOLS.has(spec.name) ? { overrideReflex: { type: 'boolean' } } : {};
   if (spec.kind === 'multi') {
     return {
       type: 'object',
       properties: {
         op: { enum: [...(spec.ops ?? [])] },
         args: { type: 'object', additionalProperties: true },
+        ...overrideField,
         report,
       },
       required: ['op'],
@@ -934,12 +1215,13 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
     return {
       type: 'object',
       properties: {
-        detail: { enum: ['brief', 'standard', 'voxel'], default: 'standard' },
+        detail: { enum: ['brief', 'standard', 'voxel', 'overviewMap'], default: 'standard' },
         radius: { type: 'integer', minimum: 1 },
         height: { type: 'integer', minimum: 1 },
         focus: { enum: ['general', 'mining', 'building', 'combat', 'farming'], default: 'general' },
         filter: { type: 'object', additionalProperties: true },
         maxChars: { type: 'integer', minimum: 1 },
+        renderImage: { type: 'boolean' },
         report,
       },
       additionalProperties: false,
@@ -950,6 +1232,7 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
       type: 'object',
       properties: {
         target: { type: 'object', additionalProperties: true },
+        mode: { enum: ['walkTo', 'travelTo'] },
         range: { type: 'number', minimum: 0 },
         allowMine: { type: 'boolean' },
         allowBridge: { type: 'boolean' },
@@ -960,6 +1243,7 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
         thinkTimeoutMs: { type: 'integer', minimum: 1 },
         guards: { type: 'array', items: { type: 'object', additionalProperties: true } },
         budget: { type: 'object', additionalProperties: true },
+        ...overrideField,
         report,
       },
       required: ['target'],
@@ -976,6 +1260,8 @@ export function buildMcpInputSchema(spec: McpToolSpec): Record<string, unknown> 
       guards: { type: 'array', items: { type: 'object', additionalProperties: true } },
       budget: { type: 'object', additionalProperties: true },
       idleTimeoutMs: { type: 'integer', minimum: 1, maximum: MAX_FLOW_IDLE_TIMEOUT_MS },
+      async: { type: 'boolean' },
+      ...overrideField,
       report,
     },
     additionalProperties: false,
@@ -1108,7 +1394,7 @@ export function validateOpArgs(opName: string, rawArgs: unknown): ValidateOpResu
 }
 
 export type ValidateMcpResult =
-  | { ok: true; opName: string; args: Record<string, unknown>; report: 'detail' | 'compact' }
+  | { ok: true; opName: string; args: Record<string, unknown>; report: 'detail' | 'compact'; overrideReflex?: boolean }
   | { ok: false; opName?: string; error: string; signature?: string };
 
 export function validateMcpCall(mcpName: string, rawPayload: unknown): ValidateMcpResult {
@@ -1127,11 +1413,23 @@ export function validateMcpCall(mcpName: string, rawPayload: unknown): ValidateM
     }
     report = payload.report;
   }
+  const allowOverride = OVERRIDE_REFLEX_TOOLS.has(spec.name);
+  let overrideReflex = false;
+  if ('overrideReflex' in payload && payload.overrideReflex !== undefined) {
+    if (!allowOverride) {
+      return { ok: false, error: `overrideReflex is not supported on ${spec.name}` };
+    }
+    if (typeof payload.overrideReflex !== 'boolean') {
+      return { ok: false, error: 'top-level overrideReflex must be a boolean' };
+    }
+    overrideReflex = payload.overrideReflex;
+  }
 
   if (spec.kind === 'multi') {
     for (const k of Object.keys(payload)) {
-      if (k !== 'op' && k !== 'args' && k !== 'report') {
-        return { ok: false, error: `unknown top-level field ${k}; expected { op, args?, report? }` };
+      if (k !== 'op' && k !== 'args' && k !== 'report' && !(allowOverride && k === 'overrideReflex')) {
+        const expected = allowOverride ? '{ op, args?, overrideReflex?, report? }' : '{ op, args?, report? }';
+        return { ok: false, error: `unknown top-level field ${k}; expected ${expected}` };
       }
     }
     if (typeof payload.op !== 'string' || payload.op.length === 0) {
@@ -1143,18 +1441,18 @@ export function validateMcpCall(mcpName: string, rawPayload: unknown): ValidateM
     const opName = `${spec.prefix}.${payload.op}`;
     const validated = validateOpArgs(opName, payload.args);
     if (!validated.ok) return validated;
-    return { ok: true, opName, args: validated.args, report };
+    return { ok: true, opName, args: validated.args, report, ...(overrideReflex ? { overrideReflex: true } : {}) };
   }
 
   const opName = spec.directOp!;
   const rest: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
-    if (k === 'report') continue;
+    if (k === 'report' || (allowOverride && k === 'overrideReflex')) continue;
     rest[k] = v;
   }
   const validated = validateOpArgs(opName, rest);
   if (!validated.ok) return validated;
-  return { ok: true, opName, args: validated.args, report };
+  return { ok: true, opName, args: validated.args, report, ...(overrideReflex ? { overrideReflex: true } : {}) };
 }
 
 /** Static-validation check for built-in ops inside Flow IR (unwraps normalized literals; skips dynamic subtrees). */

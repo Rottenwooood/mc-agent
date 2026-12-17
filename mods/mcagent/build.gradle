@@ -50,3 +50,23 @@ java {
 	sourceCompatibility = JavaVersion.VERSION_17
 	targetCompatibility = JavaVersion.VERSION_17
 }
+
+tasks.register('surfaceGridScaleTest', JavaExec) {
+	dependsOn tasks.named('testClasses')
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'com.mcagent.observer.SurfaceGridScaleTest'
+}
+
+tasks.register('registryAudit', JavaExec) {
+	dependsOn tasks.named('testClasses')
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'com.mcagent.observer.RegistryCornerCaseAudit'
+}
+
+tasks.named('test') {
+	failOnNoDiscoveredTests = false
+}
+
+tasks.named('check') {
+	dependsOn tasks.named('surfaceGridScaleTest')
+}

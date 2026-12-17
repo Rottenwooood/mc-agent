@@ -1,0 +1,43 @@
+{
+  "title": "mc-agent · Devlog · 纯生存从零到钻石 (Run 2 · 0 死亡)",
+  "subtitle": "不时停 · 固定 15 MCP 工具 · 2026-12-08 实机录屏 (暗部提亮版)",
+  "defaultPhase": "阶段 5 · 深板岩鱼骨矿道与采掘钻石",
+  "extraLabel": "DEATHS",
+  "extraValue": "0",
+  "doneDetail": "纯生存从零到钻石 0 死亡实机验收 PASS",
+  "doneMilestone": "纯生存从零到钻石 0 死亡通关达成",
+  "cut": {
+    "skipTools": [],
+    "padBefore": 0.25,
+    "padAfter": 0.30,
+    "mergeGap": 1.0,
+    "longWaitThresholdSec": 999999.0,
+    "introLeadSec": 1.0
+  },
+  "annotations": [
+    { "beforeSec": 16, "phase": "阶段 1 · 开局侦察与工具加载" },
+    { "afterSec": 16, "beforeSec": 100, "phase": "阶段 1 · 砍树与木镐开局" },
+    { "afterSec": 100, "beforeSec": 212, "phase": "阶段 2 · 下矿采石与石器成型" },
+    { "afterSec": 212, "beforeSec": 340, "phase": "阶段 3 · 挖铁矿与熔炼铁镐" },
+    { "afterSec": 340, "beforeSec": 725, "phase": "阶段 4 · 阶梯下矿至 Y=-54 钻石层" },
+    { "afterSec": 725, "phase": "阶段 5 · 深板岩鱼骨矿道与采掘钻石" },
+    { "idx": 1, "milestone": "开局出生点森林：加载工具库与环境侦察" },
+    { "idx": 8, "milestone": "砍伐橡木收集首批木材" },
+    { "idx": 15, "milestone": "放置工作台准备合成工具" },
+    { "idx": 16, "milestone": "合成木镐开局" },
+    { "idx": 20, "milestone": "阶梯下挖采石（石器时代）" },
+    { "idx": 27, "milestone": "合成石镐与熔炉（获得升级）" },
+    { "idx": 33, "milestone": "开采首批铁矿" },
+    { "idx": 36, "milestone": "扩挖铁矿脉（累计 6× 粗铁）" },
+    { "idx": 42, "milestone": "装炉熔炼 6× 粗铁（异步 watch 监听）" },
+    { "idx": 46, "milestone": "watch.await 监听熔炼完成" },
+    { "idx": 47, "milestone": "熔炼出 6× 铁锭（来硬的）" },
+    { "idx": 48, "milestone": "合成 2× 铁镐（这不是铁镐么？）" },
+    { "idx": 53, "milestone": "阶梯下矿穿越洞穴抵近深板岩层" },
+    { "idx": 62, "milestone": "抵达钻石层 Y=-54" },
+    { "idx": 65, "milestone": "补制石镐节省铁镐耐久" },
+    { "idx": 93, "milestone": "挖掘深层钻石矿！" },
+    { "idx": 94, "milestone": "拾取钻石！0 死亡无伤达成" },
+    { "idx": 95, "milestone": "最终背包盘点：钻石验收 PASS" }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "name": "mc-agent",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Embodied Minecraft agent with evidence-judged actions over MCP",
   "license": "MIT",

@@ -7,9 +7,15 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.shapes.CollisionContext;
 
+import java.util.Set;
+
 /** Restricts vanilla placement and collision reads to the same loaded surface as snapshots. */
-public record PlacementReadScope(Level level, Surface surface, BlockPos cleared, ServerPlayer player) {
+public record PlacementReadScope(Level level, Surface surface, BlockPos cleared, ServerPlayer player, Set<BlockPos> strictCells) {
     private static final ThreadLocal<PlacementReadScope> ACTIVE = new ThreadLocal<>();
+
+    public PlacementReadScope(Level level, Surface surface, BlockPos cleared, ServerPlayer player) {
+        this(level, surface, cleared, player, Set.of());
+    }
 
     static final class Unobserved extends RuntimeException {
         Unobserved() { super(null, null, false, false); }
@@ -24,11 +30,22 @@ public record PlacementReadScope(Level level, Surface surface, BlockPos cleared,
         }
     }
 
-    /** Null leaves the vanilla read unchanged. The only overlay is a known target after a hypothetical clear. */
+    /**
+     * Null leaves the vanilla read unchanged. The only overlay is a known target after a hypothetical clear.
+     * Strict cells (target, reference support, multi-block footprint) enforce exposure strictly; auxiliary
+     * decorative neighbor reads (e.g. door hinge side walls or fence connections) fall back to air when
+     * loaded-but-unexposed instead of aborting valid doorway/wall placements with insufficient_evidence.
+     */
     public static BlockState beforeRead(Level level, BlockPos pos) {
         PlacementReadScope scope = ACTIVE.get();
         if (scope == null || scope.level != level || level.isOutsideBuildHeight(pos)) return null;
-        if (!level.isLoaded(pos) || !scope.surface.isExposed(pos)) throw new Unobserved();
+        if (!level.isLoaded(pos)) throw new Unobserved();
+        if (!scope.surface.isExposed(pos)) {
+            if (scope.strictCells.isEmpty() || scope.strictCells.contains(pos)) {
+                throw new Unobserved();
+            }
+            return Blocks.AIR.defaultBlockState();
+        }
         return pos.equals(scope.cleared) ? Blocks.AIR.defaultBlockState() : null;
     }
 

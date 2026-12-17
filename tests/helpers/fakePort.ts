@@ -80,9 +80,10 @@ export class FakeWorldPort implements WorldPort {
   readonly toolEvalRequests: ToolCapabilityRequest[] = [];
   tagCalls = 0;
   readonly frames = new FrameSource();
+  healthResult?: import('@mc-agent/schema').HealthResponse;
 
   async health() {
-    return { ok: true, serverTick: 0, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 };
+    return this.healthResult ?? { ok: true, serverTick: 0, mc: '1.20.1', modVersion: 'test', epoch: 1, seq: 0 };
   }
 
   async tags(): Promise<MaybeFact<TagTable>> {

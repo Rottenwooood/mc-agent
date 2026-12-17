@@ -134,7 +134,7 @@ describe('Flow progress transport', () => {
       try { return await steer(...args); } finally { body.holdOpen = false; }
     };
     const runtime = new ResidentRuntime(world.port, body, {
-      username: 'ProgressBot', actionsPath: join(dir, 'actions.json'), skillsPath: join(dir, 'skills.json'), freshnessMs: 5000,
+      username: 'ProgressBot', dataDir: dir, freshnessMs: 5000,
     });
     await runtime.start();
     const resident = await startResident({ runtime, sockPath: join(dir, 'sock'), startRuntime: false });

@@ -3,9 +3,9 @@
 export { EventBus } from './eventBus.js';
 export type { EventBusOptions, WorldFrameKind, WorldFrameMap } from './eventBus.js';
 export { WorldStore, DEFAULT_RAYCAST_DISTANCE } from './store.js';
-export type { WorldStoreOptions } from './store.js';
-export { SurfaceShell, computeFaces } from './surfaceShell.js';
-export type { SurfaceShellOptions } from './surfaceShell.js';
+export type { LostDropMemory, WorldStoreOptions } from './store.js';
+export { SurfaceShell, computeFaces, groupPositions } from './surfaceShell.js';
+export type { PatchOptions, SurfaceShellOptions } from './surfaceShell.js';
 export { HazardRegistry } from './hazard.js';
 export type { HazardCellSource } from './hazard.js';
 export { StateDiffEngine } from './diff.js';
@@ -15,7 +15,7 @@ export { ToolCapabilityCache, stableInventoryKey, stableSpecKey } from './toolCa
 export type { ToolCapabilityEntry } from './toolCapability.js';
 export { ObservationProjector } from './projector.js';
 export { classifyBlock, objectHandle, parseObjectHandle, projectObjects, resolveObjectHandle } from './objects.js';
-export type { ObjectBuildStats, ParsedObjectHandle, ResolvedObject } from './objects.js';
+export type { CellLookup, ObjectBuildStats, ParsedObjectHandle, ResolvedObject } from './objects.js';
 export { DiscoveryGraph } from './discovery.js';
 export type { DiscoveryEntry, DiscoveryKind, DiscoveryQuery } from './discovery.js';
 export type {

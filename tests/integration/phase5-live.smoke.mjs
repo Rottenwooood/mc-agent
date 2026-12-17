@@ -80,7 +80,10 @@ try {
   }
   const after = runtime.worldStore.self.value.pos;
   assert(Math.hypot(after[0] - before[0], after[2] - before[2]) > 1);
-  const note = await runtime.call('skill', { op: 'checkpoint', args: { text: '(minecraft:overworld, 1) fixture clue' } });
+  const note = await runtime.call('memory', {
+    op: 'put',
+    args: { id: 'fixture-clue', title: 'Fixture clue', note: '(minecraft:overworld, 1) fixture clue', capture: 'none' },
+  });
   assert.equal(note.effectStatus, 'pass');
   assert.equal(note._images, undefined);
   const oldRay = await runtime.call('obs__query', { op: 'pixel_raycast', args: { frameId: view.view.frameId, u: 0.5, v: 0.5 } });

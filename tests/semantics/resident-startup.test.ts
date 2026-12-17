@@ -49,12 +49,10 @@ describe('ResidentRuntime startup order', () => {
         leave: async () => { calls.push('leave'); return receipt; },
       },
     } as unknown as BodyPort;
-    const actionsPath = `/tmp/opencode/resident-startup-actions-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/resident-startup-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/resident-startup-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
     const runtime = new ResidentRuntime(worldPort, bodyPort, {
-      username: 'StartupBot', actionsPath, skillsPath, freshnessMs: 5000,
+      username: 'StartupBot', dataDir, freshnessMs: 5000,
     });
     try {
       await runtime.start();
@@ -91,18 +89,29 @@ describe('ResidentRuntime Phase 4A safety startup', () => {
       async recipes() { return fact({ recipes: [], fuelTicks: {} }); },
     } as unknown as WorldPort;
     const bodyPort = new FakeBodyPort();
-    const actionsPath = `/tmp/opencode/resident-phase4a-actions-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/resident-phase4a-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/resident-phase4a-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
+    const explicitLowHp = [{
+      id: 'agent.low_hp',
+      spec: {
+        kind: 'session' as const,
+        description: 'HP <= 4',
+        when: { op: '<=' as const, args: [{ query: { kind: 'self' as const, field: 'hp' as const } }, 4] },
+        repeat: 'untilReset' as const,
+        resetWhen: { op: '>' as const, args: [{ query: { kind: 'self' as const, field: 'hp' as const } }, 4] },
+        onTrigger: 'runFlow' as const,
+        ifBusy: 'interruptNow' as const,
+        flow: 'lib.std.reflex_survival',
+      },
+    }];
     const runtime = new ResidentRuntime(worldPort, bodyPort, {
-      username: 'SafetyBot', actionsPath, skillsPath, freshnessMs: 5000,
+      username: 'SafetyBot', dataDir, freshnessMs: 5000, survivalRules: explicitLowHp,
     });
     try {
       await runtime.start();
       const startupHud = runtime.hud();
       expect(startupHud.observationVersion.intervention).toBeGreaterThan(0);
-      expect(startupHud.alerts.some((a) => a.watchId === 'sys.low_hp')).toBe(true);
+      expect(startupHud.alerts.some((a) => a.watchId === 'agent.low_hp')).toBe(true);
       expect(await runtime.call('body__motion', { op: 'steer', args: { typo: true } }))
         .toMatchObject({ reason: 'precondition_failed' });
       const first = await runtime.call('body__motion', { op: 'steer', args: { controls: { forward: true }, ticks: 2 } });
@@ -139,12 +148,24 @@ describe('ResidentRuntime Phase 4A reflex admission', () => {
       async recipes() { return fact({ recipes: [], fuelTicks: {} }); },
     } as unknown as WorldPort;
     const bodyPort = new FakeBodyPort();
-    const actionsPath = `/tmp/opencode/resident-admission-actions-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/resident-admission-skills-${process.pid}.json`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    const dataDir = `/tmp/opencode/resident-admission-${process.pid}`;
+    rmSync(dataDir, { recursive: true, force: true });
     const runtime = new ResidentRuntime(worldPort, bodyPort, {
-      username: 'AdmissionBot', actionsPath, skillsPath, freshnessMs: 5000,
+      username: 'AdmissionBot',
+      dataDir,
+      freshnessMs: 5000,
+      survivalRules: [{
+        id: 'agent.low_hp',
+        spec: {
+          kind: 'session',
+          when: { op: '<=', args: [{ query: { kind: 'self', field: 'hp' } }, 4] },
+          repeat: 'untilReset',
+          resetWhen: { op: '>', args: [{ query: { kind: 'self', field: 'hp' } }, 4] },
+          onTrigger: 'runFlow',
+          ifBusy: 'interruptNow',
+          flow: 'lib.std.reflex_survival',
+        },
+      }],
     });
     let entered!: () => void;
     const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -198,14 +219,12 @@ describe('Resident cancel protocol', () => {
       async recipes() { return fact({ recipes: [], fuelTicks: {} }); },
     } as unknown as WorldPort;
     const bodyPort = new FakeBodyPort();
-    const actionsPath = `/tmp/opencode/resident-cancel-actions-${process.pid}.json`;
-    const skillsPath = `/tmp/opencode/resident-cancel-skills-${process.pid}.json`;
+    const dataDir = `/tmp/opencode/resident-cancel-${process.pid}`;
     const sockPath = `/tmp/opencode/resident-cancel-${process.pid}.sock`;
-    rmSync(actionsPath, { force: true });
-    rmSync(skillsPath, { force: true });
+    rmSync(dataDir, { recursive: true, force: true });
     rmSync(sockPath, { force: true });
     const runtime = new ResidentRuntime(worldPort, bodyPort, {
-      username: 'CancelBot', actionsPath, skillsPath, freshnessMs: 5000,
+      username: 'CancelBot', dataDir, freshnessMs: 5000,
     });
     const res = await startResident({ runtime, sockPath, startRuntime: true });
     try {

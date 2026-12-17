@@ -2,7 +2,7 @@
 
 /** pos = precise feet floats; feet_cell = integer cell; time_of_day is the 'day'/'night' string derived from dayTime. */
 export type SelfField =
-  | 'pos' | 'feet_cell' | 'hp' | 'food' | 'air_ticks' | 'air_pct' | 'on_ground' | 'attack_cooldown'
+  | 'pos' | 'feet_cell' | 'vel' | 'hp' | 'food' | 'air_ticks' | 'air_pct' | 'on_ground' | 'fall_distance' | 'attack_cooldown'
   | 'window_id' | 'held_item' | 'held_durability_left'
   | 'tick' | 'yaw' | 'pitch' | 'facing'
   | 'in_lava' | 'in_water' | 'block_light' | 'sky_light' | 'light'
@@ -10,9 +10,9 @@ export type SelfField =
 
 export type ExprOp =
   | '+' | '-' | '*' | '/' | '%'
-  | 'floor' | 'ceil' | 'min' | 'max' | 'abs'
+  | 'floor' | 'ceil' | 'min' | 'max' | 'abs' | 'sqrt' | 'atan2' | 'shuffle'
   | '==' | '!=' | '<' | '<=' | '>' | '>=' | 'and' | 'or' | 'not' | 'coalesce'
-  | 'vec_add' | 'vec_sub' | 'vec_scale' | 'dist' | 'offset' | 'basis'
+  | 'vec_add' | 'vec_sub' | 'vec_scale' | 'dot' | 'dist' | 'offset' | 'basis'
   | 'len' | 'at' | 'range' | 'sum' | 'concat' | 'contains';
 
 export type QuerySpec =
@@ -30,7 +30,9 @@ export type QuerySpec =
   | { kind: 'object_cells'; handle: Expr; surfaceOnly?: boolean }
   | { kind: 'area_cells'; anchor: Expr; size: Expr; offset?: Expr }
   | { kind: 'exposed_blocks'; match?: Expr; radius?: Expr }
-  | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
+  | { kind: 'entities'; filter?: { type?: Expr; hostile?: Expr; projectile?: Expr; radius?: Expr; inFovDeg?: Expr }; sortBy?: 'dist' | 'angle' }
+  | { kind: 'ground_dist'; maxDist?: Expr }
+  | { kind: 'predict_aim'; entityId: Expr; projectileSpeed?: Expr; gravity?: Expr }
   | { kind: 'nearest_hostile_dist' }
   | { kind: 'hazard_adjacent'; kindFilter?: 'any' | 'lava' | 'fire' | 'fluid' }
   | { kind: 'entity_alive'; entityId: Expr };
@@ -140,10 +142,9 @@ export interface RuleSample {
   serverTick: number;
 }
 
-export type SessionResponse =
-  | { kind: 'notify' }
-  | { kind: 'preempt' }
-  | { kind: 'reflex'; flow: string; params?: Record<string, Expr>; whenBusy: 'notify' | 'preempt' };
+export type SessionTriggerAction = 'record' | 'stop' | 'runFlow';
+export type SessionBusyMode = 'keepRunning' | 'queueAfter' | 'interruptNow';
+export type SessionRepeatMode = 'once' | 'untilReset';
 
 /** The executor is injected by the assembly layer; kernel never imports flow. */
 export interface ReflexRequest {
@@ -155,10 +156,18 @@ export type ReflexExecutor = (request: ReflexRequest, signal: AbortSignal) => Pr
 
 export interface SessionWatchSpec {
   kind: 'session';
-  when: Expr;              // true = dangerous trigger
-  rearm: Expr;             // explicit rearm; may read previous/current RuleSample
-  minRetriggerTicks?: number; // while still dangerous; recovery is not delayed
-  response: SessionResponse;
+  description?: string;        // human/model-readable reason shown on trigger
+  when: Expr;                  // true = rule condition triggers
+  repeat?: SessionRepeatMode;  // 'once' | 'untilReset' (default 'untilReset' when resetWhen is set, else 'once')
+  resetWhen?: Expr;            // required when repeat is 'untilReset'; may read previous/current RuleSample
+  cooldownTicks?: number;      // minimum ticks between retriggers (rate-limits ongoing danger)
+  hardCooldown?: boolean;      // when true, resetWhen also cannot unlatch during cooldownTicks
+  resetDwellTicks?: number;    // consecutive ticks resetWhen must hold true before unlatching (anti-flicker)
+  onTrigger: SessionTriggerAction;
+  ifBusy?: SessionBusyMode;    // 'keepRunning' | 'queueAfter' | 'interruptNow'
+  flow?: string;               // required when onTrigger === 'runFlow'
+  params?: Record<string, Expr>;
+  budget?: FlowBudget;
 }
 
 export interface SurvivalRuleConfig {

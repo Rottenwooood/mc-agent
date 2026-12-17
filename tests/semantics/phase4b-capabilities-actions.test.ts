@@ -524,8 +524,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     };
     const runtime = new ResidentRuntime(port, body, {
       username: 'Agent',
-      actionsPath: '/tmp/mcagent-test-actions-' + Date.now(),
-      skillsPath: '/tmp/mcagent-test-skills-' + Date.now(),
+      dataDir: '/tmp/mcagent-test-p4b-' + Date.now(),
       autoJoin: false,
       walk: { allowSprint: false, maxDrop: 2, allowWater: true },
       actionBudget: { maxTicks: 400, stallTicks: 30 },
@@ -549,8 +548,7 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
     } finally {
       port.frames.end();
       await runtime.stop();
-      rmSync(runtime.config.actionsPath, { recursive: true, force: true });
-      rmSync(runtime.config.skillsPath, { recursive: true, force: true });
+      rmSync(runtime.config.dataDir!, { recursive: true, force: true });
     }
 
     // ClientModBodyAdapter sends resolved WalkProfile over TCP JSON-Lines.
@@ -971,14 +969,14 @@ describe('Phase 4B authoritative capabilities, budgets, and actions', () => {
       expect(res.controlStatus).toBe('interrupted');
       expect(res.reason).toBe('budget_exceeded');
 
-      // Runtime 15-tool MCP surface + single-source OP_CATALOG contracts.
+      // Runtime 16-tool MCP surface + single-source OP_CATALOG contracts.
       const rt = new ResidentRuntime(port, body, {
         username: 'Agent', autoJoin: false,
-        actionsPath: '.mc-agent/phase4b-test/actions.json', skillsPath: '.mc-agent/phase4b-test/skills.json',
+        dataDir: '/tmp/mcagent-phase4b-test-' + process.pid,
       });
       try {
         const tools = new Map(rt.registry.list().map((t) => [t.name, t]));
-        expect(tools.size).toBe(15);
+        expect(tools.size).toBe(17);
         expect((tools.get('flow__run')!.inputSchema as any).properties.budget).toBeDefined();
         const flowRunProps = OP_BY_NAME.get('flow.run')!.schema.properties.budget!.schema;
         expect(flowRunProps.kind).toBe('object');

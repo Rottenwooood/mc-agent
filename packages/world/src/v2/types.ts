@@ -114,6 +114,8 @@ export interface LookResult {
   cells: number;
   text: string;
   omittedCount?: number;
+  overviewMap?: import('@mc-agent/schema').OverviewMapFact;
+  imagePath?: string;
 }
 
 export interface ToolSummary {

@@ -187,7 +187,7 @@ export class FlowEvaluator {
     const lease = this.opts.lease ?? this.opts.actions.lease;
     const name = typeof program === 'string' ? program : program.name ?? 'flow.run';
     if (execution?.signal?.aborted) {
-      return formatReport({ tool: name, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', hud: this.hud }, report) as CompoundActionResult;
+      return formatReport({ tool: name, effectStatus: 'unobservable', controlStatus: 'cancelled', reason: 'cancelled', reasonDetail: 'flow cancelled before start', hud: this.hud }, report) as CompoundActionResult;
     }
     if (lease) {
       this.activeLease = lease;
@@ -444,6 +444,7 @@ export class FlowEvaluator {
         ? bindLexical(v, { store: this.opts.store, vars })
         : evalExpr(v, { store: this.opts.store, vars });
     }
+        const stepStart = this.opts.store.serverTick;
         let result: FlowActionResult;
         if (this.flows.has(stmt.action)) {
           const sub = this.flows.get(stmt.action)!;
@@ -474,8 +475,8 @@ export class FlowEvaluator {
         }
         this.trace.push({
           phase: stmt.action, action: stmt.action,
-          status: result.effectStatus, control: result.controlStatus, ticks: 0,
-          ...(result.reason ? { detail: result.reason } : {}),
+          status: result.effectStatus, control: result.controlStatus, ticks: Math.max(0, this.opts.store.serverTick - stepStart),
+          ...(result.reasonDetail || result.reason ? { detail: result.reasonDetail ?? result.reason } : {}),
         });
         if (stmt.save) vars.set(stmt.save, result.data);
         if (this.elapsedBudgetExceeded()) {
@@ -649,10 +650,11 @@ export class FlowEvaluator {
         // the kernel safety baseline remain active.
         closeScope();
         if (onTrip) await this.cleanup(onTrip, vars, tool);
+        const tripDetail = trip ? `${trip.guardId}: ${trip.detail}` : (unsafe?.detail ?? detail ?? 'guard invariant tripped');
         const result = out.result
-          ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const }
-          : undefined;
-        return { ...out, failed: true, reason: 'guard_tripped', ...(result ? { result } : {}) };
+          ? { ...out.result, controlStatus: 'interrupted' as const, reason: 'guard_tripped' as const, reasonDetail: out.result.reasonDetail || tripDetail }
+          : this.raw(tool, 'unobservable', 'interrupted', undefined, 'guard_tripped', tripDetail);
+        return { ...out, failed: true, reason: 'guard_tripped', result };
       }
       return out;
     } finally {
@@ -734,10 +736,11 @@ export class FlowEvaluator {
     return this.failResult(tool, reason as never, reason);
   }
 
-  private raw(tool: string, effect: 'pass' | 'no_op' | 'fail' | 'unobservable' | 'ambiguous', control: 'completed' | 'blocked' | 'interrupted', data?: unknown, reason?: ActionResult['reason']): RawExecutionResult {
+  private raw(tool: string, effect: 'pass' | 'no_op' | 'fail' | 'unobservable' | 'ambiguous', control: 'completed' | 'blocked' | 'interrupted', data?: unknown, reason?: ActionResult['reason'], reasonDetail?: string): RawExecutionResult {
     return {
       tool, effectStatus: effect, controlStatus: control, data,
       ...(reason ? { reason } : {}),
+      ...(reasonDetail ? { reasonDetail } : {}),
       hud: this.hud, trace: this.trace.slice(), failedPhase: effect === 'pass' ? undefined : this.trace.at(-1)?.phase,
     };
   }

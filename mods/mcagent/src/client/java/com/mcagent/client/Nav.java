@@ -232,12 +232,19 @@ public final class Nav {
             return List.of();
         }
         final double goalRange = Math.max(0, range);
+        // When the goal block itself is standable and range is tight (<= 1.5), avoid stopping on
+        // the exact integer boundary (e.g. dist3 == 1.0 == range), which would otherwise put the
+        // player's continuous position on a knife-edge with WalkTask.arrived() and cause oscillation.
+        final boolean goalStandable = standable(level, goal, allowWater, canSwim, lowClearance, false);
+        final double stopRange = (goalRange > 0.0 && goalRange <= 1.5 && goalStandable)
+                ? Math.max(0.0, goalRange - 0.15)
+                : goalRange;
 
         Map<Long, Node> best = new HashMap<>();
         Set<Long> closed = new HashSet<>();
         PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingDouble(n -> n.f));
 
-        Node root = new Node(s, 0.0, heuristic(s, goal, goalRange), null);
+        Node root = new Node(s, 0.0, heuristic(s, goal, stopRange), null);
         best.put(s.asLong(), root);
         open.add(root);
 
@@ -260,7 +267,7 @@ public final class Nav {
             closed.add(key);
             expanded++;
 
-            if (dist3(cur.pos, goal) <= goalRange) {
+            if (dist3(cur.pos, goal) <= stopRange) {
                 found = cur;
                 break;
             }
@@ -281,7 +288,7 @@ public final class Nav {
                         && (curInWater || lowClearance || passable(level, up.above(), allowWater, true, allowHazardNext))) {
                     double step = curInWater ? 1.6 : 1.4;
                     if (allowHazardNext && isTrapped(level, up)) step += 20.0;
-                    relax(up, cur.g + step, cur, goal, goalRange, best, closed, open);
+                    relax(up, cur.g + step, cur, goal, stopRange, best, closed, open);
                 }
             }
             boolean canDescendVertically = curClimbable
@@ -292,7 +299,7 @@ public final class Nav {
                 if (standable(level, down, allowWater, canSwim, lowClearance, allowHazardNext)) {
                     double step = (canSwim && isWater(level, down)) ? 1.6 : 1.3;
                     if (allowHazardNext && isTrapped(level, down)) step += 20.0;
-                    relax(down, cur.g + step, cur, goal, goalRange, best, closed, open);
+                    relax(down, cur.g + step, cur, goal, stopRange, best, closed, open);
                 }
             }
 
@@ -359,7 +366,7 @@ public final class Nav {
                         double step = (diagonal ? 1.414 : 1.0)
                                 + (dy > 0 ? 1.5 : (dy < 0 ? 0.5 * -dy : 0.0))
                                 + waterCost + doorCost + climbCost + hazardCost;
-                        relax(next, cur.g + step, cur, goal, goalRange, best, closed, open);
+                        relax(next, cur.g + step, cur, goal, stopRange, best, closed, open);
                     }
                 }
             }

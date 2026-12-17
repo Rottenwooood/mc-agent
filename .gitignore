@@ -42,3 +42,7 @@ exports/
 
 # Local Antigravity workspace plugin config
 .agents/
+
+# Local Python caches and historical verification output
+__pycache__/
+/reports/v4-verification-report.html

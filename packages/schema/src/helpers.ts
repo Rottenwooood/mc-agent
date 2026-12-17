@@ -84,3 +84,38 @@ export function receiptCodeToReason(code: ReceiptCode): FailureReason | null {
   const exhaustive: never = code;
   return exhaustive;
 }
+
+/**
+ * Predict a 3D ballistic/linear intercept point for aiming at a moving target.
+ * targetVel is in blocks/tick; defaults match a fully-drawn bow (3.0 b/t, 0.05 b/t^2).
+ */
+export function predictInterceptPoint(
+  shooterEye: Vec3,
+  targetPos: Vec3,
+  targetVel: Vec3,
+  projectileSpeed = 3.0,
+  gravity = 0.05,
+): Vec3 {
+  if (!Number.isFinite(projectileSpeed) || projectileSpeed <= 0) {
+    return [targetPos[0], targetPos[1], targetPos[2]];
+  }
+  const g = Number.isFinite(gravity) ? Math.max(0, gravity) : 0.05;
+  let t = Math.min(
+    60,
+    Math.hypot(targetPos[0] - shooterEye[0], targetPos[1] - shooterEye[1], targetPos[2] - shooterEye[2]) / projectileSpeed,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    const px = targetPos[0] + targetVel[0] * t;
+    const py = targetPos[1] + targetVel[1] * t + 0.5 * g * t * t;
+    const pz = targetPos[2] + targetVel[2] * t;
+    t = Math.min(
+      60,
+      Math.hypot(px - shooterEye[0], py - shooterEye[1], pz - shooterEye[2]) / projectileSpeed,
+    );
+  }
+  return [
+    targetPos[0] + targetVel[0] * t,
+    targetPos[1] + targetVel[1] * t + 0.5 * g * t * t,
+    targetPos[2] + targetVel[2] * t,
+  ];
+}

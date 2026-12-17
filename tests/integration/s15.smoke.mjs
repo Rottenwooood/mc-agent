@@ -102,8 +102,8 @@ await runtime.start();
 const tools = runtime.registry.list();
 const names = tools.map((t) => t.name);
 const expectedTools = MCP_TOOLS.map((t) => t.name);
-if (names.length !== 15 || JSON.stringify(names) !== JSON.stringify(expectedTools)) {
-  throw new Error(`expected fixed 15 MCP tools, got ${JSON.stringify(names)}`);
+if (names.length !== 16 || JSON.stringify(names) !== JSON.stringify(expectedTools)) {
+  throw new Error(`expected fixed 16 MCP tools, got ${JSON.stringify(names)}`);
 }
 if (names.some((n) => n.includes('.'))) throw new Error('MCP tool names left dots');
 const listPayloadBytes = Buffer.byteLength(JSON.stringify({
@@ -113,7 +113,7 @@ if (listPayloadBytes > 12000) throw new Error(`tools/list byte budget exceeded: 
 for (const t of tools) {
   if ((t.description ?? '').length > 320) throw new Error(`tool ${t.name} description exceeded 320 chars`);
 }
-const irSpec = await runtime.call('skill', { op: 'read', args: { name: 'flow-ir-spec' } });
+const irSpec = await runtime.call('knowledge', { op: 'spec' });
 if (irSpec.effectStatus !== 'pass' || !String(irSpec.data?.text ?? '').includes('FlowProgram')) {
   throw new Error(`missing built-in flow-ir-spec: ${JSON.stringify(irSpec)}`);
 }

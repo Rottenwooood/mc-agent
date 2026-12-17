@@ -27,12 +27,20 @@ export function formatReport<T>(raw: RawExecutionResult<T>, requestedMode: Repor
       hud: raw.hud,
     };
   }
+  const resolvedReason = !isCleanSuccess
+    ? (raw.reason ?? (raw.controlStatus === 'cancelled' || raw.controlStatus === 'interrupted' ? 'cancelled' : 'effect_not_observed'))
+    : raw.reason;
+  const resolvedDetail = !isCleanSuccess
+    ? (raw.reasonDetail && raw.reasonDetail.trim().length > 0
+      ? raw.reasonDetail
+      : `${raw.tool} ${raw.controlStatus} (${resolvedReason ?? raw.effectStatus})`)
+    : raw.reasonDetail;
   return {
     tool: raw.tool,
     effectStatus: raw.effectStatus,
     controlStatus: raw.controlStatus,
-    reason: raw.reason,
-    reasonDetail: raw.reasonDetail,
+    ...(resolvedReason !== undefined ? { reason: resolvedReason } : {}),
+    ...(resolvedDetail !== undefined ? { reasonDetail: resolvedDetail } : {}),
     evidence: raw.evidence,
     attribution: raw.attribution,
     failedPhase: raw.failedPhase,

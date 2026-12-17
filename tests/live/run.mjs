@@ -11,10 +11,12 @@ import { nav } from './nav.mjs';
 import { flow } from './flow.mjs';
 import { safe } from './safe.mjs';
 import { ent } from './ent.mjs';
-import { mcp, strictGateCases } from './mcp.mjs';
+import { mcp } from './mcp.mjs';
 import { farm } from './farm.mjs';
+import { v4 } from './v4.mjs';
+import { endgame } from './endgame.mjs';
 
-const cases = [...obs, ...conf, ...mine, ...place, ...work, ...inv, ...nav, ...flow, ...safe, ...ent, ...mcp, ...farm];
+const cases = [...obs, ...conf, ...mine, ...place, ...work, ...inv, ...nav, ...flow, ...safe, ...ent, ...mcp, ...farm, ...v4, ...endgame];
 assert.equal(new Set(cases.map(({ id }) => id)).size, cases.length, 'duplicate fixture case ID');
 const { values, positionals } = parseArgs({
   options: { backend: { type: 'string', default: 'mineflayer' }, list: { type: 'boolean' } },
@@ -31,9 +33,6 @@ if (values.list) {
   for (const { id, title } of selected) console.log(`${id} ${title}`);
 } else {
   let failed = 0;
-  const activationThresholds = selected.some(({ id }) => strictGateCases.has(id))
-    ? { minUses: 3, minPassRate: 1, minRecentPassRate: 1 }
-    : undefined;
   await withArena(values.backend, async (arena) => {
     for (const { id, title, run } of selected) {
       const start = performance.now();
@@ -50,7 +49,7 @@ if (values.list) {
         console.error(`FAIL ${values.backend} ${id} ${(performance.now() - start).toFixed(0)}ms ${title}\n${error.stack}`);
       }
     }
-  }, { activationThresholds, cutSse: selected.some(({ id }) => id === 'OBS-22' || id === 'SAFE-14') });
+  }, { cutSse: selected.some(({ id }) => id === 'OBS-22' || id === 'SAFE-14') });
   console.log(`RESULT ${values.backend} passed=${selected.length - failed} failed=${failed}`);
   if (failed) process.exitCode = 1;
 }

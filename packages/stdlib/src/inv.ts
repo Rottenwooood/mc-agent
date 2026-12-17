@@ -1,13 +1,13 @@
-// L2 inventory actions: act.inv.distribute, act.inv.transfer, act.inv.equip, and act.inv.collect.
+// L2 inventory actions: distribute, transfer, equip, collect, consume, and drop.
 
-import type { Expr, InvItemStack, TagSelector, Target, ToolCapabilityCandidate, Vec3, WindowState } from '@mc-agent/schema';
-import { INVENTORY_MENU, isUnknown, normalizeId } from '@mc-agent/schema';
+import type { ActionBudget, Expr, Hand, InvItemStack, TagSelector, Target, ToolCapabilityCandidate, Vec3, WindowState } from '@mc-agent/schema';
+import { isUnknown, normalizeId } from '@mc-agent/schema';
 import { resolveTarget } from '@mc-agent/kernel';
 import type { L2Context, RawExecutionResult } from './types.js';
 import {
   abortedFailure, bringInvSlotToHotbar0, checkActive, checkedClick, clearCursor, click, clickMenu,
   closeWindowCleanup, describeSelector, emptySlot, fail, inventory, itemCount, matchItem,
-  menuForInv, noOp, ok, sameItem, sameStack, succeeded, waitCursorEmpty, waitForEvent, waitInventory,
+  menuForInv, noOp, ok, resolveEntityId, sameItem, sameStack, succeeded, waitCursorEmpty, waitForEvent, waitInventory,
   waitWindow, windowState,
 } from './shared.js';
 import { approach } from './nav.js';
@@ -155,18 +155,41 @@ export async function distribute(
 
 export async function transfer(
   ctx: L2Context,
-  args: { target: Target; items: Array<{ item: string; count?: number; metaFilter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean } }>; direction: 'deposit' | 'withdraw' },
+  args: {
+    target: Target;
+    items: Array<{ item: string; count?: number; metaFilter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean } }>;
+    direction: 'deposit' | 'withdraw';
+    includeOffhand?: boolean;
+    includeArmor?: boolean;
+    sourceSlots?: number[];
+    targetSlots?: number[];
+  },
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.transfer';
   const hud = ctx.hud();
-  const pos = resolveTarget(ctx.store, args.target);
-  if (!pos) return fail(tool, hud, 'precondition_failed', 'container target did not resolve');
+  const isEntityContainer = args.target.kind === 'entity';
+  let entityId: number | undefined;
+  let pos: Vec3 | undefined;
+  if (isEntityContainer) {
+    const resolved = resolveEntityId(ctx, { target: args.target });
+    if (resolved.error || resolved.entityId === undefined) {
+      return fail(tool, hud, resolved.error?.reason ?? 'precondition_failed', resolved.error?.detail ?? 'entity container did not resolve');
+    }
+    entityId = resolved.entityId;
+    pos = resolveTarget(ctx.store, { kind: 'entity', id: entityId });
+    if (!pos) return fail(tool, hud, 'insufficient_evidence', 'entity container is not observed');
+  } else {
+    pos = resolveTarget(ctx.store, args.target);
+    if (!pos) return fail(tool, hud, 'precondition_failed', 'container target did not resolve');
+  }
   const approached = await approach(ctx, tool, hud, pos);
   if (approached) return approached;
-  const opened = await ctx.kernel.useBlock(pos, 'up');
+  const opened = isEntityContainer
+    ? await ctx.kernel.useEntity(entityId!, { sneak: true })
+    : await ctx.kernel.useBlock(pos, 'up');
   if (!succeeded(opened)) return fail(tool, hud, opened.reason ?? 'precondition_failed', opened.reasonDetail ?? 'could not open container');
   if (!(await waitWindow(ctx, (w) => w !== undefined && w.windowId > 0
-    && w.slots.some((s) => s.section === 'container'), 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
+    && w.slots.some((s) => s.invIndex === undefined && s.active !== false), 1500))) return fail(tool, hud, 'insufficient_evidence', 'container window did not open');
   const openedWindowId = windowState(ctx)?.windowId;
   if (openedWindowId === undefined) return fail(tool, hud, 'insufficient_evidence', 'container window id missing');
   const moved: Array<{ item: string; count: number }> = [];
@@ -181,8 +204,15 @@ export async function transfer(
       const current = windowState(ctx);
       if (!current || current.windowId !== openedWindowId) throw new Error('window changed during transfer');
     };
-    const containerSlots = (): number[] => win().slots.filter((s) => s.section === 'container').map((s) => s.menuSlot);
-    const invSlots = (): number[] => win().slots.filter((s) => s.invIndex !== undefined && (s.section === 'main' || s.section === 'hotbar')).map((s) => s.menuSlot);
+    const allowedPlayerSections = new Set<string>(['main', 'hotbar']);
+    if (args.includeOffhand) allowedPlayerSections.add('offhand');
+    if (args.includeArmor) allowedPlayerSections.add('armor');
+    const containerSlots = (): number[] => win().slots
+      .filter((s) => s.invIndex === undefined && s.active !== false && s.slotRole !== 'output')
+      .map((s) => s.menuSlot);
+    const invSlots = (): number[] => win().slots
+      .filter((s) => s.invIndex !== undefined && s.active !== false && allowedPlayerSections.has(s.section))
+      .map((s) => s.menuSlot);
     const matches = (stack: { item: string; count: number; meta?: { damage?: number; enchants?: Record<string, number> } } | null | undefined, item: string, filter?: { minDamage?: number; maxDamage?: number; enchanted?: boolean }): boolean => {
       if (!stack || normalizeId(stack.item) !== normalizeId(item)) return false;
       const damage = stack.meta?.damage;
@@ -196,21 +226,32 @@ export async function transfer(
       currentItem = want.item;
       currentConfirmed = 0;
       const count = Math.max(1, want.count ?? 1);
-      const sourcePool = args.direction === 'deposit' ? invSlots() : containerSlots();
-      const destPool = args.direction === 'deposit' ? containerSlots() : invSlots();
+      const sourcePool = args.sourceSlots
+        ? args.sourceSlots.filter((ms) => win().slots.some((s) => s.menuSlot === ms && s.active !== false))
+        : (args.direction === 'deposit' ? invSlots() : containerSlots());
+      const destPool = args.targetSlots
+        ? args.targetSlots.filter((ms) => win().slots.some((s) => s.menuSlot === ms && s.active !== false))
+        : (args.direction === 'deposit' ? containerSlots() : invSlots());
       let left = count;
       for (const src of sourcePool) {
         ensureWindow();
         if (left <= 0) break;
-        const stack = win().slots.find((s) => s.menuSlot === src)?.stack;
+        const srcSlotObj = win().slots.find((s) => s.menuSlot === src);
+        if (srcSlotObj?.mayPickup === false) continue;
+        const stack = srcSlotObj?.stack;
         if (!matches(stack, want.item, want.metaFilter)) continue;
         const n = Math.min(left, stack!.count);
         const sourceCapacity = stack!.meta?.maxStack;
         const chooseDestination = (): number[] => destPool.filter((slot) => slot !== src).filter((slot) => {
-          const s = win().slots.find((x) => x.menuSlot === slot)?.stack;
-          if (!s) return true;
+          const slotObj = win().slots.find((x) => x.menuSlot === slot);
+          if (!slotObj || slotObj.active === false) return false;
+          if (slotObj.mayPlaceCarried === false) return false;
+          const s = slotObj.stack;
+          const slotCap = slotObj.maxStackSize;
+          if (!s) return slotCap === undefined || slotCap > 0;
           if (normalizeId(s.item) !== normalizeId(want.item)) return false;
-          const capacity = s.meta?.maxStack ?? sourceCapacity;
+          const itemCap = s.meta?.maxStack ?? sourceCapacity;
+          const capacity = slotCap !== undefined && itemCap !== undefined ? Math.min(slotCap, itemCap) : (slotCap ?? itemCap);
           return capacity === undefined || s.count < capacity;
         }).sort((a, b) => {
           const aEmpty = !win().slots.find((x) => x.menuSlot === a)?.stack;
@@ -286,7 +327,8 @@ export async function equip(
   ctx: L2Context,
   args: {
     item?: string | TagSelector;
-    dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet';
+    dest?: 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet' | 'auto';
+    targetMenuSlot?: number;
     invSlot?: number;
     bestFor?: Target;
     prefer?: string[];
@@ -298,7 +340,7 @@ export async function equip(
     return fail(tool, hud, 'precondition_failed', 'item, bestFor, or invSlot is required');
   }
   const inv = inventory(ctx);
-  const dest = args.dest ?? 'hand';
+  const requestedDest = args.dest ?? 'hand';
   const preferOrder = (args.prefer ?? []).map(normalizeId);
   const preferRank = (itemId: string): number => {
     const idx = preferOrder.indexOf(normalizeId(itemId));
@@ -320,7 +362,7 @@ export async function equip(
       .sort((a, b) => a.invSlot - b.invSlot);
   } else {
     candidates = inv
-      .filter((s) => s.count > 0 && (dest !== 'hand' || s.invSlot < 36 || s.invSlot === 40))
+      .filter((s) => s.count > 0 && (requestedDest !== 'hand' || s.invSlot < 36 || s.invSlot === 40))
       .sort((a, b) => a.invSlot - b.invSlot);
   }
   if (candidates.length === 0) {
@@ -365,6 +407,54 @@ export async function equip(
     stack = candidates[0]!;
   }
 
+  // Generic custom/modded slot equip (e.g. Curios / Trinkets / Accessories slots in window 0).
+  if (args.targetMenuSlot !== undefined) {
+    const win = windowState(ctx);
+    if (win && win.windowId > 0) {
+      const closed = await closeWindowCleanup(ctx, win.windowId);
+      if (!closed) return fail(tool, hud, 'effect_not_observed', 'failed to close container before custom slot equip');
+    }
+    const curWin = windowState(ctx);
+    const slotMeta = curWin?.slots.find((s) => s.menuSlot === args.targetMenuSlot);
+    if (curWin && curWin.slots.length > 0 && !slotMeta) {
+      return fail(tool, hud, 'precondition_failed', `targetMenuSlot ${args.targetMenuSlot} does not exist in player window`);
+    }
+    if (slotMeta?.active === false) {
+      return fail(tool, hud, 'precondition_failed', `targetMenuSlot ${args.targetMenuSlot} is inactive`);
+    }
+    if (slotMeta && sameStack(slotMeta.stack, stack)) {
+      return noOp(tool, hud, { equipped: stack.item, targetMenuSlot: args.targetMenuSlot, invSlot: stack.invSlot });
+    }
+    await click(ctx, stack.invSlot, 'left');
+    await ctx.kernel.click(args.targetMenuSlot, 'left');
+    if (windowState(ctx)?.carried !== null) {
+      if (stack.invSlot <= 35 || stack.invSlot === 40) {
+        await click(ctx, stack.invSlot, 'left');
+      }
+      if (windowState(ctx)?.carried !== null) {
+        const parked = await clearCursor(ctx, undefined, new Set(), 0);
+        if (!parked && windowState(ctx)?.carried !== null) {
+          await checkedClick(ctx, args.targetMenuSlot, 'left');
+          if (windowState(ctx)?.carried !== null) await click(ctx, stack.invSlot, 'left');
+          return fail(tool, hud, 'precondition_failed', 'no empty slot for displaced item');
+        }
+      }
+    }
+    const placed = await waitWindow(ctx, (w) => {
+      const s = w?.slots.find((x) => x.menuSlot === args.targetMenuSlot)?.stack;
+      return !!s && sameStack(s, stack);
+    }, 1500);
+    if (!placed) return fail(tool, hud, 'effect_not_observed', `could not equip ${stack.item} to menuSlot ${args.targetMenuSlot}`);
+    return ok(tool, hud, { equipped: stack.item, targetMenuSlot: args.targetMenuSlot, invSlot: stack.invSlot });
+  }
+
+  // dest === 'auto': use server-authoritative Equipable.get(stack) slot (armor, elytra, pumpkin, heads, shield, modded equipables).
+  const autoSlot = stack.meta?.equipSlot;
+  type EquipDest = 'hand' | 'offhand' | 'head' | 'chest' | 'legs' | 'feet';
+  const resolveAutoDest = (s: string | undefined): EquipDest =>
+    s === 'head' || s === 'chest' || s === 'legs' || s === 'feet' || s === 'offhand' ? s : 'hand';
+  const dest: EquipDest = requestedDest === 'auto' ? resolveAutoDest(autoSlot) : requestedDest;
+
   const beforeSelf = ctx.store.self?.value;
   const armorInvSlot = dest === 'head' ? 39 : dest === 'chest' ? 38 : dest === 'legs' ? 37 : 36;
   const explicitHotbar = args.invSlot !== undefined && dest === 'hand' && stack.invSlot < 9;
@@ -396,7 +486,7 @@ export async function equip(
       const closed = await closeWindowCleanup(ctx, win.windowId);
       if (!closed) return fail(tool, hud, 'effect_not_observed', `failed to close container before ${dest} equip`);
     }
-    const targetMenuSlot = dest === 'offhand' ? INVENTORY_MENU.offhand : menuForInv(ctx, armorInvSlot);
+    const targetMenuSlot = dest === 'offhand' ? menuForInv(ctx, 40) : menuForInv(ctx, armorInvSlot);
     await click(ctx, stack.invSlot, 'left');
     await ctx.kernel.click(targetMenuSlot, 'left');
     if (windowState(ctx)?.carried !== null) {
@@ -428,7 +518,7 @@ export async function equip(
 
 export async function collect(
   ctx: L2Context,
-  args: { radius?: number; filter?: string; maxPickups?: number },
+  args: { radius?: number; filter?: string; maxPickups?: number; includeLostDrops?: boolean },
 ): Promise<RawExecutionResult> {
   const tool = 'act.inv.collect';
   const hud = ctx.hud();
@@ -436,45 +526,263 @@ export async function collect(
   const max = Math.max(1, args.maxPickups ?? 16);
   const self = ctx.store.self?.value;
   if (!self) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
-  const drops = ctx.store.entityList()
-    .filter((e) => (args.filter ? normalizeId(e.itemDrop?.item ?? '') === normalizeId(args.filter) : e.itemDrop !== undefined))
-    .filter((e) => Math.hypot(e.pos[0] - self.pos[0], e.pos[1] - self.pos[1], e.pos[2] - self.pos[2]) <= radius)
-    .sort((a, b) => Math.hypot(a.pos[0] - self.pos[0], a.pos[2] - self.pos[2]) - Math.hypot(b.pos[0] - self.pos[0], b.pos[2] - self.pos[2]))
-    .slice(0, max);
+
   const unreachable: Array<{ id: number; item: string; pos: Vec3 }> = [];
-  const accounted = new Map<string, number>();
-  for (const drop of drops) {
-    if (drop.itemDrop) accounted.set(drop.itemDrop.item, itemCount(inventory(ctx), drop.itemDrop.item));
-  }
+  const lostDrops: Array<{ id: number; item: string; count: number; lastPos: Vec3 }> = [];
+  const seenIds = new Set<number>();
   let picked = 0;
-  for (const drop of drops) {
-    checkActive(ctx);
-    const item = drop.itemDrop?.item ?? '';
-    const present = ctx.store.entities.get(drop.id);
-    const before = present ? itemCount(inventory(ctx), item) : (accounted.get(item) ?? 0);
-    const gained = (inv: InvItemStack[]): boolean => itemCount(inv, item) > before;
-    if (present && !gained(inventory(ctx))) {
-      const until: Expr = { op: 'or', args: [
-        { op: '>', args: [{ query: { kind: 'inv_count', item } }, before] },
-        { op: 'not', args: [{ query: { kind: 'entity_alive', entityId: drop.id } }] },
-      ] };
-      const [x, y, z] = present.pos;
-      const walked = await ctx.kernel.walk({ kind: 'cell', pos: [Math.floor(x), Math.floor(y), Math.floor(z)] }, 0.6, { until });
-      if (walked.controlStatus === 'cancelled' || walked.controlStatus === 'interrupted') return { ...walked, tool };
-      if (!succeeded(walked) && !gained(inventory(ctx)) && ctx.store.entities.has(drop.id)) {
-        unreachable.push({ id: drop.id, item, pos: drop.pos });
+
+  const collectVisiblePass = async (): Promise<RawExecutionResult | undefined> => {
+    const curSelf = ctx.store.self?.value;
+    if (!curSelf) return undefined;
+    const drops = ctx.store.entityList()
+      .filter((e) => !seenIds.has(e.id))
+      .filter((e) => (args.filter ? normalizeId(e.itemDrop?.item ?? '') === normalizeId(args.filter) : e.itemDrop !== undefined))
+      .filter((e) => Math.hypot(e.pos[0] - curSelf.pos[0], e.pos[1] - curSelf.pos[1], e.pos[2] - curSelf.pos[2]) <= radius)
+      .sort((a, b) => Math.hypot(a.pos[0] - curSelf.pos[0], a.pos[2] - curSelf.pos[2]) - Math.hypot(b.pos[0] - curSelf.pos[0], b.pos[2] - curSelf.pos[2]))
+      .slice(0, Math.max(0, max - picked));
+
+    const accounted = new Map<string, number>();
+    for (const drop of drops) {
+      if (drop.itemDrop) accounted.set(drop.itemDrop.item, itemCount(inventory(ctx), drop.itemDrop.item));
+    }
+    for (const drop of drops) {
+      checkActive(ctx);
+      seenIds.add(drop.id);
+      const item = drop.itemDrop?.item ?? '';
+      const present = ctx.store.entities.get(drop.id);
+      const before = present ? itemCount(inventory(ctx), item) : (accounted.get(item) ?? 0);
+      const gained = (inv: InvItemStack[]): boolean => itemCount(inv, item) > before;
+      if (present && !gained(inventory(ctx))) {
+        const until: Expr = { op: 'or', args: [
+          { op: '>', args: [{ query: { kind: 'inv_count', item } }, before] },
+          { op: 'not', args: [{ query: { kind: 'entity_alive', entityId: drop.id } }] },
+        ] };
+        const [x, y, z] = present.pos;
+        const cx = Math.floor(x);
+        const cz = Math.floor(z);
+        let cy = Math.floor(y);
+        // Freshly tossed/falling drops (e.g. Piglin barter, Blaze, tree leaves) may be mid-air:
+        // project down up to 4 blocks onto the first standable solid floor cell underneath.
+        for (let dropScan = 0; dropScan < 4 && ctx.store.solidAt([cx, cy - 1, cz]) !== true; dropScan += 1) {
+          cy -= 1;
+        }
+        const walked = await ctx.kernel.walk({ kind: 'cell', pos: [cx, cy, cz] }, 0.6, { until });
+        if (walked.controlStatus === 'cancelled' || walked.controlStatus === 'interrupted') return { ...walked, tool };
+        if (!succeeded(walked) && !gained(inventory(ctx)) && ctx.store.entities.has(drop.id)) {
+          unreachable.push({ id: drop.id, item, pos: drop.pos });
+          continue;
+        }
+      }
+      // If the ItemEntity already vanished (picked up OR merged into a sibling stack on the ground),
+      // use a brief 150ms sync window rather than stalling a full 1000ms per merged stack.
+      const stillAlive = ctx.store.entities.has(drop.id);
+      const waitMs = stillAlive ? 1000 : 150;
+      const got = item && (gained(inventory(ctx)) || await waitInventory(ctx, gained, waitMs));
+      checkActive(ctx);
+      if (!got) {
+        // When the drop vanished because it merged into another visible stack of the same item,
+        // do not treat it as unreachable — the loop will collect the merged stack next.
+        const mergedIntoSibling = !ctx.store.entities.has(drop.id) && ctx.store.entityList().some(
+          (e) => e.id !== drop.id && normalizeId(e.itemDrop?.item ?? '') === normalizeId(item),
+        );
+        if (!mergedIntoSibling) {
+          unreachable.push({ id: drop.id, item, pos: drop.pos });
+        }
         continue;
       }
+      accounted.set(item, before + Math.min(drop.itemDrop?.count ?? 1, itemCount(inventory(ctx), item) - before));
+      picked += 1;
     }
-    const got = item && (gained(inventory(ctx)) || await waitInventory(ctx, gained, 1000));
-    checkActive(ctx);
-    if (!got) {
-      unreachable.push({ id: drop.id, item, pos: drop.pos });
-      continue;
+    return undefined;
+  };
+
+  const firstAbort = await collectVisiblePass();
+  if (firstAbort) return firstAbort;
+
+  // Phase 2 (fair object permanence): peek near recently directly-observed drops that rolled out of LOS.
+  if (args.includeLostDrops !== false && picked < max && typeof ctx.store.recentLostDrops === 'function') {
+    const candidates = ctx.store.recentLostDrops(radius, args.filter);
+    for (const lost of candidates) {
+      if (picked >= max) break;
+      checkActive(ctx);
+      const beforeCount = itemCount(inventory(ctx), lost.item);
+      const [lx, ly, lz] = lost.lastPos;
+      const lostCell: Vec3 = [Math.floor(lx), Math.floor(ly), Math.floor(lz)];
+      // Physics check: if current line of sight to lost.lastPos is unobstructed and the drop is
+      // absent from entityList(), it genuinely despawned/was removed rather than being occluded.
+      const curSelf = ctx.store.self?.value;
+      if (curSelf && typeof ctx.store.raycast === 'function') {
+        const eye: Vec3 = [curSelf.pos[0], curSelf.pos[1] + curSelf.eyeHeight, curSelf.pos[2]];
+        const distToLost = Math.hypot(lx - eye[0], ly + 0.12 - eye[1], lz - eye[2]);
+        const ray = await ctx.store.raycast({ targetPos: lostCell, maxDistance: Math.max(4.5, distToLost + 1) });
+        if (!isUnknown(ray)) {
+          const hit = ray.value.block;
+          if (!hit || hit.dist >= distToLost - 0.35) {
+            ctx.store.forgetLostDrop(lost.id);
+            continue;
+          }
+        }
+      }
+      const walked = await ctx.kernel.walk({ kind: 'cell', pos: lostCell }, 2.0);
+      if (walked.controlStatus === 'cancelled' || walked.controlStatus === 'interrupted') return { ...walked, tool };
+      if (itemCount(inventory(ctx), lost.item) > beforeCount) {
+        ctx.store.forgetLostDrop(lost.id);
+        picked += 1;
+        continue;
+      }
+      // Re-run visible pass in case peeking over the ledge brought the drop back into lawful LOS.
+      const beforePicked = picked;
+      const secondAbort = await collectVisiblePass();
+      if (secondAbort) return secondAbort;
+      if (picked === beforePicked && !ctx.store.entities.has(lost.id)) {
+        ctx.store.forgetLostDrop(lost.id);
+        lostDrops.push({ id: lost.id, item: lost.item, count: lost.count, lastPos: lost.lastPos });
+      }
     }
-    accounted.set(item, before + Math.min(drop.itemDrop?.count ?? 1, itemCount(inventory(ctx), item) - before));
-    picked += 1;
   }
-  if (picked === 0) return noOp(tool, hud, { picked, unreachableDrops: unreachable });
-  return ok(tool, hud, { picked, unreachableDrops: unreachable });
+
+  const data = { picked, unreachableDrops: unreachable, ...(lostDrops.length > 0 ? { lostDrops } : {}) };
+  if (picked === 0) return noOp(tool, hud, data);
+  return ok(tool, hud, data);
+}
+
+export async function consume(
+  ctx: L2Context,
+  args: { item?: string | TagSelector; hand?: Hand; untilFull?: boolean; maxTicks?: number; budget?: ActionBudget },
+): Promise<RawExecutionResult> {
+  const tool = 'act.inv.consume';
+  const hud = ctx.hud();
+  const selfBefore = ctx.store.self?.value;
+  if (!selfBefore) return fail(tool, hud, 'insufficient_evidence', 'self not observed');
+  if (!ctx.kernel.hold) return fail(tool, hud, 'precondition_failed', 'kernel does not support hand.hold');
+
+  const inv = inventory(ctx);
+  const hand: Hand = args.hand ?? 'main';
+  const isConsumable = (s: InvItemStack): boolean =>
+    s.meta?.edible === true || s.meta?.useAnim === 'eat' || s.meta?.useAnim === 'drink';
+
+  const pickStack = (): InvItemStack | undefined => {
+    const cur = inventory(ctx).filter((s) => s.count > 0);
+    if (args.item !== undefined) {
+      return cur.find((s) => matchItem(s, args.item!, ctx));
+    }
+    return cur
+      .filter(isConsumable)
+      .sort((a, b) => (b.meta?.nutrition ?? 0) - (a.meta?.nutrition ?? 0) || a.invSlot - b.invSlot)[0];
+  };
+
+  const firstStack = pickStack();
+  if (!firstStack) {
+    return fail(tool, hud, 'precondition_failed', args.item ? `no ${describeSelector(args.item)} in inventory` : 'no edible or drinkable item in inventory');
+  }
+  const isFood = firstStack.meta?.edible === true || firstStack.meta?.useAnim === 'eat';
+  if (args.untilFull && isFood && selfBefore.food >= 20) {
+    return noOp(tool, hud, { consumed: 0, food: selfBefore.food, item: firstStack.item });
+  }
+
+  let consumed = 0;
+  const maxRounds = args.untilFull ? 10 : 1;
+  let lastItem = firstStack.item;
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    checkActive(ctx);
+    const curSelf = ctx.store.self?.value;
+    if (args.untilFull && isFood && curSelf && curSelf.food >= 20) break;
+    const stack = pickStack();
+    if (!stack) break;
+    lastItem = stack.item;
+    const itemId = normalizeId(stack.item);
+    const equipped = await equip(ctx, { item: itemId, dest: hand === 'off' ? 'offhand' : 'hand', invSlot: stack.invSlot });
+    if (!succeeded(equipped)) return equipped;
+
+    const beforeCount = itemCount(inventory(ctx), itemId);
+    const beforeFood = ctx.store.self?.value?.food ?? 0;
+    const beforeEffects = JSON.stringify(ctx.store.self?.value?.effects ?? []);
+    const holdTicks = Math.min(200, Math.max(10, args.maxTicks ?? ((stack.meta?.useDuration ?? 32) + 8)));
+    const until: Expr = { op: '<', args: [{ query: { kind: 'inv_count', item: itemId } }, beforeCount] };
+    const held = await ctx.kernel.hold(hand, holdTicks, until, args.budget);
+    if (held.controlStatus === 'interrupted' || held.controlStatus === 'cancelled') return { ...held, tool };
+
+    const didConsume = await waitForEvent(
+      ctx,
+      ['inventory_changed', 'self_tick'],
+      () => {
+        const s = ctx.store.self?.value;
+        return itemCount(inventory(ctx), itemId) < beforeCount
+          || (s !== undefined && s.food > beforeFood)
+          || (s !== undefined && JSON.stringify(s.effects) !== beforeEffects);
+      },
+      500,
+    );
+    if (!didConsume) {
+      if (consumed > 0) break;
+      const s = ctx.store.self?.value;
+      const hint = isFood && s && s.food >= 20 ? ' (hunger is already full at 20)' : '';
+      return fail(tool, hud, 'effect_not_observed', `item ${itemId} was not consumed${hint}`);
+    }
+    consumed += 1;
+  }
+
+  const finalSelf = ctx.store.self?.value;
+  return ok(tool, hud, {
+    item: lastItem,
+    consumed,
+    foodBefore: selfBefore.food,
+    foodAfter: finalSelf?.food ?? selfBefore.food,
+  });
+}
+
+export async function drop(
+  ctx: L2Context,
+  args: { item?: string | TagSelector; invSlot?: number; count?: number; all?: boolean; aim?: { yaw: number; pitch: number } | Vec3 | Target },
+): Promise<RawExecutionResult> {
+  const tool = 'act.inv.drop';
+  const hud = ctx.hud();
+  if (args.item === undefined && args.invSlot === undefined) {
+    return fail(tool, hud, 'precondition_failed', 'item or invSlot is required');
+  }
+  const win = windowState(ctx);
+  if (win && win.windowId > 0) {
+    const closed = await closeWindowCleanup(ctx, win.windowId);
+    if (!closed) return fail(tool, hud, 'precondition_failed', 'could not close open window before drop');
+  }
+  if (args.aim !== undefined) {
+    const aimed = await ctx.kernel.aim(args.aim);
+    if (!succeeded(aimed)) return fail(tool, hud, aimed.reason ?? 'precondition_failed', aimed.reasonDetail ?? 'aim failed before drop');
+  }
+
+  let dropped = 0;
+  let lastItem = '';
+  const targetCount = args.all ? Number.MAX_SAFE_INTEGER : Math.max(1, args.count ?? 1);
+
+  while (dropped < targetCount) {
+    checkActive(ctx);
+    const inv = inventory(ctx);
+    const stack = args.invSlot !== undefined
+      ? inv.find((s) => s.invSlot === args.invSlot && s.count > 0)
+      : inv.find((s) => s.count > 0 && matchItem(s, args.item!, ctx));
+    if (!stack) break;
+    lastItem = stack.item;
+    const itemId = normalizeId(stack.item);
+    const beforeTotal = itemCount(inv, itemId);
+    const remaining = targetCount - dropped;
+    const dropWholeStack = args.all === true || remaining >= stack.count;
+    const mode = dropWholeStack ? 'drop_stack' : 'drop_one';
+    const expectDelta = dropWholeStack ? stack.count : 1;
+
+    await click(ctx, stack.invSlot, mode, undefined, 0);
+    const confirmed = await waitInventory(ctx, (inv2) => itemCount(inv2, itemId) <= beforeTotal - expectDelta, 1000);
+    const actualDelta = Math.max(0, beforeTotal - itemCount(inventory(ctx), itemId));
+    if (!confirmed && actualDelta === 0) {
+      return fail(tool, hud, 'effect_not_observed', `drop of ${itemId} from slot ${stack.invSlot} was not confirmed`);
+    }
+    dropped += actualDelta > 0 ? actualDelta : expectDelta;
+    if (args.invSlot !== undefined && dropWholeStack) break;
+  }
+
+  if (dropped === 0) {
+    return fail(tool, hud, 'precondition_failed', `no matching item to drop (${args.item ? describeSelector(args.item) : `slot ${args.invSlot}`})`);
+  }
+  return ok(tool, hud, { item: lastItem, dropped });
 }

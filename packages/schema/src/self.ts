@@ -35,10 +35,13 @@ export interface SelfState {
   /** 0..15, getMaxLocalRawBrightness(feetCell): already darkened by skyDarken. */
   light: number;
   onGround: boolean;
+  fallDistance?: number;
   inLava: boolean;
   inWater: boolean;
   /** Authoritative server pose; risk policies read it, not the client input. */
   sneaking: boolean;
+  sleeping?: boolean;
+  selectedSlot?: number;
   /** Authoritative server game mode; consumption/planting semantics read it. */
   gameMode: 'survival' | 'creative' | 'adventure' | 'spectator';
   /** 0..1. */
@@ -60,6 +63,10 @@ export interface EntityFact {
   vel: Vec3;
   yaw: number;
   pitch: number;
+  bbWidth?: number;
+  bbHeight?: number;
+  aimPos?: Vec3;
+  partEntityId?: number;
   hp?: number;
   maxHp?: number;
   hostile: boolean;

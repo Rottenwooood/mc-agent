@@ -50,6 +50,15 @@ export interface ItemMeta {
   enchants?: Record<string, number>;
   customName?: string;
   potion?: string;
+  edible?: boolean;
+  nutrition?: number;
+  saturationModifier?: number;
+  useAnim?: string;
+  useDuration?: number;
+  equipSlot?: 'head' | 'chest' | 'legs' | 'feet' | 'offhand' | (string & {});
+  isBucket?: boolean;
+  attackDamage?: number;
+  attackSpeed?: number;
 }
 
 /** Slot-independent item data: window slots, cursor, recipes, events. */

@@ -149,59 +149,70 @@ describe('Session watch normalization', () => {
     steps: [{ op: 'call', action: 'watch.add', args: { id: 'rule', spec } as never }],
   });
 
-  it('preserves previous/current in rearm and validates the reflex flow', () => {
+  it('preserves previous/current in resetWhen and validates the reflex flow', () => {
     const program = wrap({
       kind: 'session',
+      description: 'low hp reflex',
       when: { op: '<=', args: [{ query: { kind: 'self', field: 'hp' } }, 4] },
-      rearm: { op: '<', args: [{ var: 'current.self.hp' }, { var: 'previous.self.hp' }] },
-      response: {
-        kind: 'reflex',
-        flow: 'lib.std.reflex_survival',
-        params: { threshold: { var: 'previous.self.hp' } },
-        whenBusy: 'preempt',
-      },
+      repeat: 'untilReset',
+      resetWhen: { op: '<', args: [{ var: 'current.self.hp' }, { var: 'previous.self.hp' }] },
+      onTrigger: 'runFlow',
+      ifBusy: 'interruptNow',
+      flow: 'lib.std.reflex_survival',
+      params: { threshold: { var: 'previous.self.hp' } },
     });
     const normalized = normalizeFlowProgram(program);
     const spec = (normalized.steps[0] as unknown as { args: { spec: unknown } }).args.spec;
-    expect(spec).toMatchObject({ kind: 'session', rearm: { op: '<' } });
+    expect(spec).toMatchObject({ kind: 'session', resetWhen: { op: '<' }, onTrigger: 'runFlow', ifBusy: 'interruptNow' });
     const validator = new StaticValidator(new Set(['watch.add', 'lib.std.reflex_survival']));
     expect(() => validator.validate(normalized)).not.toThrow();
   });
 
-  it('rejects unknown response kinds and illegal whenBusy instead of downgrading', () => {
+  it('rejects unknown onTrigger and illegal ifBusy instead of downgrading', () => {
     expect(() => normalizeFlowProgram(wrap({
       kind: 'session',
       when: true,
-      rearm: false,
-      response: { kind: 'dance', flow: 'lib.std.reflex_survival' },
-    }))).toThrow(/unknown session response kind/);
+      repeat: 'untilReset',
+      resetWhen: false,
+      onTrigger: 'dance',
+      flow: 'lib.std.reflex_survival',
+    }))).toThrow(/onTrigger/);
     expect(() => normalizeFlowProgram(wrap({
       kind: 'session',
       when: true,
-      rearm: false,
-      response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'sometimes' },
-    }))).toThrow(/whenBusy/);
+      repeat: 'untilReset',
+      resetWhen: false,
+      onTrigger: 'runFlow',
+      flow: 'lib.std.reflex_survival',
+      ifBusy: 'sometimes',
+    }))).toThrow(/ifBusy/);
     expect(() => normalizeFlowProgram(wrap({
       kind: 'session',
       when: true,
-      rearm: false,
-      response: { kind: 'reflex', flow: '', whenBusy: 'notify' },
+      repeat: 'untilReset',
+      resetWhen: false,
+      onTrigger: 'runFlow',
+      flow: '',
+      ifBusy: 'keepRunning',
     }))).toThrow(/flow/);
   });
 
-  it('rejects an unbound rearm variable while allowing previous/current', () => {
+  it('rejects an unbound resetWhen variable while allowing previous/current', () => {
     const validator = new StaticValidator(new Set(['watch.add', 'lib.std.reflex_survival']));
     const bad = wrap({
       kind: 'session',
       when: true,
-      rearm: { var: 'notLexical' },
-      response: { kind: 'reflex', flow: 'lib.std.reflex_survival', whenBusy: 'notify' },
+      repeat: 'untilReset',
+      resetWhen: { var: 'notLexical' },
+      onTrigger: 'runFlow',
+      ifBusy: 'keepRunning',
+      flow: 'lib.std.reflex_survival',
     });
     expect(() => validator.validate(bad)).toThrow(/unbound variable notLexical/);
   });
 });
 describe('Session watch lexical binding', () => {
-  it('keeps previous/current in response params for later Session evaluation', async () => {
+  it('keeps previous/current in runFlow params for later Session evaluation', async () => {
     let captured: unknown;
     const flow = new FlowEvaluator({
       store: {} as never,
@@ -224,19 +235,18 @@ describe('Session watch lexical binding', () => {
           spec: {
             kind: 'session',
             when: true,
-            rearm: true,
-            response: {
-              kind: 'reflex',
-              flow: 'lib.test',
-              params: { threshold: { var: 'previous.self.hp' } },
-              whenBusy: 'notify',
-            },
+            repeat: 'untilReset',
+            resetWhen: true,
+            onTrigger: 'runFlow',
+            ifBusy: 'keepRunning',
+            flow: 'lib.test',
+            params: { threshold: { var: 'previous.self.hp' } },
           },
         } as never,
       }],
     });
     expect(captured).toMatchObject({
-      response: { params: { threshold: { var: 'previous.self.hp' } } },
+      params: { threshold: { var: 'previous.self.hp' } },
     });
   });
 });

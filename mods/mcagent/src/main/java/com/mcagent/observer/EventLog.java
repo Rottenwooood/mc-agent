@@ -22,11 +22,16 @@ public final class EventLog {
     public record BlockChange(long seq, long tick, String dimension, int x, int y, int z,
                               BlockState before, BlockState after, String actor, Set<String> audience) {}
 
+    public record BlockMutation(long seq, String dimension, int x, int y, int z) {}
+
     private record Pending(long tick, String dimension, int x, int y, int z,
                            BlockState before, BlockState after, String actor) {}
 
+    private static final int MUTATION_RING_CAPACITY = 512;
+
     private final int capacity;
     private final ArrayDeque<BlockChange> buf = new ArrayDeque<>();
+    private final ArrayDeque<BlockMutation> mutations = new ArrayDeque<>(MUTATION_RING_CAPACITY);
     private final Map<String, Pending> pending = new LinkedHashMap<>();
     private long seq = 0L;
     /**
@@ -38,6 +43,10 @@ public final class EventLog {
     private long droppedThroughSeq = 0L;
     /** Last seq assigned to a block change (the global seq also advances on other frames). */
     private long latestBlockSeq = 0L;
+    /** Monotonic counter bumped on every recorded block mutation (even before endTick flush). */
+    private long blockMutationSeq = 0L;
+    /** Highest mutation seq evicted from the mutation ring; 0 means none evicted. */
+    private long droppedThroughMutationSeq = 0L;
 
     public EventLog(int capacity) {
         this.capacity = Math.max(1, capacity);
@@ -49,7 +58,10 @@ public final class EventLog {
         seq = 0L;
         droppedThroughSeq = 0L;
         latestBlockSeq = 0L;
+        blockMutationSeq = 0L;
+        droppedThroughMutationSeq = 0L;
         buf.clear();
+        mutations.clear();
         pending.clear();
         return epoch;
     }
@@ -77,10 +89,40 @@ public final class EventLog {
         return latestBlockSeq;
     }
 
+    /** Monotonic counter incremented on every recorded block state mutation. */
+    public synchronized long latestBlockMutationSeq() {
+        return blockMutationSeq;
+    }
+
+    /**
+     * Returns all block mutations in {@code dimension} strictly after {@code sinceSeq},
+     * or {@code null} if the ring evicted entries past {@code sinceSeq} (caller must rebuild).
+     */
+    public synchronized List<BlockMutation> mutationsSince(long sinceSeq, String dimension) {
+        if (sinceSeq < droppedThroughMutationSeq) {
+            return null;
+        }
+        if (sinceSeq >= blockMutationSeq) {
+            return List.of();
+        }
+        List<BlockMutation> out = new ArrayList<>();
+        for (BlockMutation m : mutations) {
+            if (m.seq() > sinceSeq && m.dimension().equals(dimension)) {
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
     public synchronized void record(long tick, String dimension, int x, int y, int z,
                                     BlockState before, BlockState after, String actor) {
         if (before == null || after == null || before.equals(after)) {
             return;
+        }
+        long mutSeq = ++blockMutationSeq;
+        mutations.addLast(new BlockMutation(mutSeq, dimension, x, y, z));
+        while (mutations.size() > MUTATION_RING_CAPACITY) {
+            droppedThroughMutationSeq = mutations.removeFirst().seq();
         }
         String key = dimension + '|' + x + ',' + y + ',' + z;
         Pending prev = pending.get(key);

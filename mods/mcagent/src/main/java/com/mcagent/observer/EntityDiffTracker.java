@@ -21,6 +21,14 @@ public final class EntityDiffTracker {
 
     private static final double MOVE_EPSILON = 0.15;
     private static final double RADIUS = 48.0;
+    private static final double LONG_RADIUS = 96.0;
+
+    static boolean isLongRangeEntity(Entity e) {
+        return e.getBbWidth() >= 3.0F
+                || e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon
+                || e instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal
+                || e instanceof net.minecraft.world.entity.boss.wither.WitherBoss;
+    }
 
     private record Snap(int id, String type, double x, double y, double z,
                         double hp, boolean onGround, int itemCount, JsonObject metadata) {}
@@ -32,8 +40,17 @@ public final class EntityDiffTracker {
         ServerLevel level = player.serverLevel();
         String dim = level.dimension().location().toString();
         String prevDim = dimensions.put(player.getUUID(), dim);
-        List<Entity> nearby = level.getEntities(player, player.getBoundingBox().inflate(RADIUS),
-                e -> e != player && e.isAlive());
+        List<Entity> nearby = level.getEntities(player, player.getBoundingBox().inflate(LONG_RADIUS),
+                e -> {
+                    if (e == player || !e.isAlive()) return false;
+                    double dx = Math.abs(e.getX() - player.getX());
+                    double dy = Math.abs(e.getY() - player.getY());
+                    double dz = Math.abs(e.getZ() - player.getZ());
+                    double lim = isLongRangeEntity(e) ? LONG_RADIUS : RADIUS;
+                    return dx <= lim && dy <= lim && dz <= lim;
+                });
+        long blockSeq = log.latestBlockSeq();
+        EntityVisibility.pruneMissing(player, nearby);
         Map<Integer, Snap> previous = dim.equals(prevDim)
                 ? snapshots.getOrDefault(player.getUUID(), Map.of())
                 : Map.of();
@@ -42,6 +59,9 @@ public final class EntityDiffTracker {
         JsonArray spawned = new JsonArray();
         JsonArray updated = new JsonArray();
         for (Entity e : nearby) {
+            if (!EntityVisibility.isVisibleTick(player, e, blockSeq)) {
+                continue;
+            }
             Snap now = snapshot(e, player);
             Snap old = previous.get(e.getId());
             if (old == null) {
@@ -56,9 +76,15 @@ public final class EntityDiffTracker {
             }
         }
         JsonArray removed = new JsonArray();
+        JsonArray died = new JsonArray();
         for (Integer id : previous.keySet()) {
             if (!published.containsKey(id)) {
                 removed.add(id);
+                // A dying mob stays in the level during its death animation. A missing
+                // or merely occluded entity gives us no evidence of death.
+                if (level.getEntity(id) instanceof LivingEntity living && living.getHealth() <= 0) {
+                    died.add(id);
+                }
             }
         }
         snapshots.put(player.getUUID(), published);
@@ -72,6 +98,7 @@ public final class EntityDiffTracker {
         frame.add("spawned", spawned);
         frame.add("updated", updated);
         frame.add("removed", removed);
+        if (died.size() > 0) frame.add("died", died);
         hub.sendToPlayer(player.getName().getString(), "entity_delta", frame.toString());
     }
 

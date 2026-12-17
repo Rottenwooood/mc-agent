@@ -6,11 +6,26 @@ export type SlotSection =
   | 'container' | 'craft_in' | 'craft_out' | 'input' | 'fuel' | 'output'
   | 'enchant_item' | 'enchant_lapis' | 'anvil_in1' | 'anvil_in2' | 'anvil_out'
   | 'trade_in1' | 'trade_in2' | 'trade_out'
-  | 'armor' | 'main' | 'hotbar' | 'offhand';
+  | 'brewing_bottle' | 'brewing_ingredient' | 'brewing_fuel'
+  | 'stonecutter_in' | 'stonecutter_out'
+  | 'grindstone_in1' | 'grindstone_in2' | 'grindstone_out'
+  | 'smithing_template' | 'smithing_base' | 'smithing_addition' | 'smithing_out'
+  | 'loom_banner' | 'loom_dye' | 'loom_pattern' | 'loom_out'
+  | 'cartography_map' | 'cartography_additional' | 'cartography_out'
+  | 'beacon_payment' | 'horse_saddle' | 'horse_armor'
+  | 'armor' | 'main' | 'hotbar' | 'offhand' | 'mod_extra';
+
+export type SlotRole =
+  | 'player_hotbar' | 'player_main' | 'armor' | 'offhand'
+  | 'output' | 'fuel' | 'restricted_input' | 'container' | 'mod_extra';
 
 export interface WindowSlot {
   menuSlot: number;
   section: SlotSection;
+  /** Generic slot role derived from server Slot/Container contracts (vanilla & modded). */
+  slotRole?: SlotRole;
+  /** False when a modded/tabbed GUI slot is currently hidden/inactive. */
+  active?: boolean;
   /** Only player-side slots carry this (0..40). */
   invIndex?: number;
   /** GUI coordinates from AbstractContainerMenu Slot (works for vanilla and modded UIs). */
@@ -36,6 +51,8 @@ export interface WindowState {
   /** Universal menu DataSlot values synced by any vanilla or modded AbstractContainerMenu. */
   dataSlots?: number[];
   furnace?: { litTime: number; litDuration: number; cookProgress: number; cookTotal: number };
+  brewing?: { brewTime: number; fuel: number };
+  stonecutter?: { selectedIndex: number; recipes: Array<{ index: number; result: ItemStackData | null }> };
   enchant?: { options: Array<{ cost: number; clueEnchant?: string; clueLevel?: number }> };
   merchant?: {
     offers: Array<{
